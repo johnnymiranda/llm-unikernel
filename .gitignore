@@ -1,0 +1,32 @@
+# Build products and firmware images. The ISO is reproducible; don't commit it.
+build/
+*.iso
+*.img
+*.qcow2
+*.raw
+*.vmdk
+*.vdi
+*.fd
+
+# Model weights and training artifacts. Download with scripts/fetch-model.sh.
+models/
+training/out/
+*.gguf
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.zappm
+
+# Local machine overrides. Copy the *.example files.
+local.mk
+.env
+proxmox.local.conf
+
+# Python
+.venv/
+**/.venv/
+**/__pycache__/
+*.pyc
+.uv/

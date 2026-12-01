@@ -1,0 +1,100 @@
+# Phase 1 image. `make run` boots it in QEMU. `make image` is the ISO
+# Proxmox and a USB stick both boot.
+
+-include local.mk
+
+ARCH    ?= x86_64
+BUILD   ?= build
+CC      ?= gcc
+NASM    ?= nasm
+QEMU    ?= qemu-system-x86_64
+QEMU_MEM ?= 512M
+QEMU_SMP ?= 2
+QEMU_EXTRA ?=
+
+ifeq ($(origin QEMU_DISPLAY), undefined)
+  ifneq ($(DISPLAY),)
+    QEMU_DISPLAY := -display gtk,zoom-to-fit=on
+  else
+    QEMU_DISPLAY := -display none
+  endif
+endif
+
+CFLAGS := -std=c11 -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
+	-fno-asynchronous-unwind-tables -fno-builtin -mno-red-zone \
+	-mgeneral-regs-only -m64 -Wall -Wextra -Werror -O2 \
+	-I include -I arch/$(ARCH) -MMD -MP
+
+LDFLAGS := -nostdlib -static -z max-page-size=0x1000 \
+	-T arch/$(ARCH)/linker.ld
+
+C_SRCS := \
+	kernel/main.c \
+	kernel/console.c \
+	kernel/shell.c \
+	kernel/printf.c \
+	kernel/string.c \
+	kernel/font.c \
+	arch/$(ARCH)/multiboot.c \
+	arch/$(ARCH)/paging.c \
+	arch/$(ARCH)/hal.c \
+	arch/$(ARCH)/serial.c \
+	arch/$(ARCH)/irq.c \
+	arch/$(ARCH)/idt.c \
+	arch/$(ARCH)/ps2.c
+
+C_OBJS := $(patsubst %.c,$(BUILD)/%.o,$(C_SRCS))
+ASM_OBJS := $(BUILD)/arch/$(ARCH)/boot.o $(BUILD)/arch/$(ARCH)/idt_asm.o
+OBJS := $(ASM_OBJS) $(C_OBJS)
+DEPS := $(C_OBJS:.o=.d)
+
+ELF := $(BUILD)/doomkern.elf
+ISO := $(BUILD)/doomkern.iso
+
+.PHONY: all image iso run test test-uefi clean
+
+all: iso
+
+image: iso
+
+iso: $(ISO)
+
+$(ISO): $(ELF) boot/grub/grub.cfg
+	rm -rf $(BUILD)/isodir
+	mkdir -p $(BUILD)/isodir/boot/grub
+	cp $(ELF) $(BUILD)/isodir/boot/doomkern.elf
+	cp boot/grub/grub.cfg $(BUILD)/isodir/boot/grub/grub.cfg
+	grub-mkrescue -o $(ISO) $(BUILD)/isodir
+
+$(ELF): $(OBJS) arch/$(ARCH)/linker.ld
+	ld $(LDFLAGS) -o $@ $(OBJS)
+	grub-file --is-x86-multiboot2 $@
+
+$(BUILD)/arch/$(ARCH)/boot.o: arch/$(ARCH)/boot.asm
+	@mkdir -p $(dir $@)
+	$(NASM) -f elf64 -o $@ $<
+
+$(BUILD)/arch/$(ARCH)/idt_asm.o: arch/$(ARCH)/idt.asm
+	@mkdir -p $(dir $@)
+	$(NASM) -f elf64 -o $@ $<
+
+$(BUILD)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+QEMU_BASE := -machine pc -cpu qemu64 -m $(QEMU_MEM) -smp $(QEMU_SMP) \
+	-vga std -nic none -boot order=d -no-reboot $(QEMU_EXTRA)
+
+run: iso
+	$(QEMU) $(QEMU_BASE) -cdrom $(ISO) -serial stdio $(QEMU_DISPLAY)
+
+test: iso
+	python3 scripts/boot_test.py --firmware bios
+
+test-uefi: iso
+	python3 scripts/boot_test.py --firmware uefi
+
+clean:
+	rm -rf $(BUILD)
+
+-include $(DEPS)

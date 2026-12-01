@@ -1,0 +1,77 @@
+#include "bootinfo.h"
+#include "console.h"
+#include "hal.h"
+
+const struct boot_info *g_boot;
+
+void shell(void);
+
+static void cpu_proof(void) {
+    uint64_t cr0, cr4, efer;
+    uint32_t lo, hi;
+    unsigned cs;
+    __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
+    __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xC0000080u));
+    __asm__ volatile("mov %%cs, %0" : "=r"(cs));
+    efer = ((uint64_t)hi << 32) | lo;
+    console_set_color(COL_GOOD);
+    kprintf("cpu        long mode  cs=0x%x  cr0.pg=%u  cr4.pae=%u  efer.lma=%u\n",
+            cs,
+            (unsigned)((cr0 >> 31) & 1u),
+            (unsigned)((cr4 >> 5) & 1u),
+            (unsigned)((efer >> 10) & 1u));
+    console_set_color(COL_FG);
+}
+
+void kernel_main(const struct boot_info *info) {
+    g_boot = info;
+    console_init(info);
+
+    console_set_color(COL_FG);
+    console_write("bsp entered 64-bit long mode.\n");
+    cpu_proof();
+
+    if (info->method == BOOT_MULTIBOOT2) {
+        console_write("boot       multiboot2\n");
+    } else {
+        console_write("boot       other\n");
+    }
+
+    if (info->fb.present) {
+        kprintf("framebuffer %u x %u x %u  pitch %u  phys 0x%llx\n",
+                info->fb.width, info->fb.height, (unsigned)info->fb.bpp,
+                info->fb.pitch, (unsigned long long)info->fb.addr);
+    } else {
+        console_set_color(COL_RED);
+        console_write("framebuffer absent\n");
+        console_set_color(COL_FG);
+    }
+
+    kprintf("memory     %llu MiB usable\n",
+            (unsigned long long)(info->usable_bytes / (1024ull * 1024ull)));
+    kprintf("modules    %d\n", info->module_count);
+    console_write("keyboard   ps/2 irq 1, scancode set 1; serial on com1\n");
+    console_write("model      not loaded\n");
+    console_putc('\n');
+    console_set_color(COL_DIM);
+    console_write("phase 1 scaffold. inference, the assembler, and the sandbox\n");
+    console_write("are specified in docs/DESIGN.md and are not in this image.\n");
+    console_set_color(COL_FG);
+    console_putc('\n');
+
+    hal_interrupts_init();
+    for (int i = 0; i < 5000000 && hal_ticks() == 0; i++) {
+        __asm__ volatile("pause");
+    }
+    if (hal_ticks() == 0) {
+        console_set_color(COL_RED);
+        console_write("timer      pit irq0 did not tick\n");
+        console_set_color(COL_FG);
+    } else {
+        console_write("timer      pit irq0 is running\n");
+    }
+    console_putc('\n');
+
+    shell();
+}

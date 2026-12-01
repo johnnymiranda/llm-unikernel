@@ -1,0 +1,144 @@
+#include "console.h"
+#include "hal.h"
+#include "string.h"
+
+static void prompt(void) {
+    console_set_color(COL_AMBER);
+    console_write("doomkern> ");
+    console_set_color(COL_FG);
+}
+
+static void cpu_line(void) {
+    uint64_t cr0, cr4, efer;
+    uint32_t lo, hi;
+    unsigned cs;
+    __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
+    __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xC0000080u));
+    __asm__ volatile("mov %%cs, %0" : "=r"(cs));
+    efer = ((uint64_t)hi << 32) | lo;
+    kprintf("cpu        cs=0x%x  cr0.pg=%u  cr4.pae=%u  efer.lme=%u  efer.lma=%u\n",
+            cs,
+            (unsigned)((cr0 >> 31) & 1u),
+            (unsigned)((cr4 >> 5) & 1u),
+            (unsigned)((efer >> 8) & 1u),
+            (unsigned)((efer >> 10) & 1u));
+}
+
+static void status(void) {
+    const struct boot_info *b = g_boot;
+    const char *method = "unknown";
+    if (b->method == BOOT_MULTIBOOT2) {
+        method = "multiboot2";
+    } else if (b->method == BOOT_UEFI) {
+        method = "uefi";
+    }
+    kprintf("boot       %s\n", method);
+    cpu_line();
+    if (b->fb.present) {
+        kprintf("framebuffer %u x %u x %u  pitch %u  phys 0x%llx\n",
+                b->fb.width, b->fb.height, (unsigned)b->fb.bpp, b->fb.pitch,
+                (unsigned long long)b->fb.addr);
+        kprintf("channels   R%u/%u G%u/%u B%u/%u\n",
+                (unsigned)b->fb.red_pos, (unsigned)b->fb.red_size,
+                (unsigned)b->fb.green_pos, (unsigned)b->fb.green_size,
+                (unsigned)b->fb.blue_pos, (unsigned)b->fb.blue_size);
+    } else {
+        console_write("framebuffer absent\n");
+    }
+    kprintf("memory     %llu MiB usable across %d regions\n",
+            (unsigned long long)(b->usable_bytes / (1024ull * 1024ull)),
+            b->mem_count);
+    kprintf("modules    %d\n", b->module_count);
+    console_write("input      ps/2 scancode set 1, serial 115200 8n1\n");
+    console_write("model      not loaded\n");
+}
+
+static void help(void) {
+    console_write("help     show this list\n");
+    console_write("status   firmware, cpu, framebuffer, memory\n");
+    console_write("clear    clear the screen\n");
+    console_write("echo     print the rest of the line\n");
+    console_write("reboot   pulse the 8042\n");
+    console_write("halt     stop the BSP\n");
+}
+
+static void run_command(char *line) {
+    while (*line == ' ') {
+        line++;
+    }
+    if (*line == 0) {
+        return;
+    }
+    char *cmd = line;
+    char *arg = line;
+    while (*arg && *arg != ' ') {
+        arg++;
+    }
+    if (*arg) {
+        *arg++ = 0;
+        while (*arg == ' ') {
+            arg++;
+        }
+    }
+    if (strcmp(cmd, "help") == 0) {
+        help();
+    } else if (strcmp(cmd, "status") == 0) {
+        status();
+    } else if (strcmp(cmd, "clear") == 0) {
+        console_clear();
+    } else if (strcmp(cmd, "echo") == 0) {
+        console_write(arg);
+        console_putc('\n');
+    } else if (strcmp(cmd, "reboot") == 0) {
+        console_write("rebooting\n");
+        hal_reboot();
+    } else if (strcmp(cmd, "halt") == 0) {
+        console_write("halted\n");
+        hal_halt();
+    } else {
+        console_set_color(COL_RED);
+        kprintf("unknown command \"%s\"\n", cmd);
+        console_set_color(COL_FG);
+    }
+}
+
+void shell(void) {
+    char line[192];
+    int n = 0;
+    int skip_lf = 0;
+    prompt();
+    for (;;) {
+        int c = hal_poll_char();
+        if (c < 0) {
+            console_blink();
+            __asm__ volatile("pause");
+            continue;
+        }
+        if (c == '\n' && skip_lf) {
+            skip_lf = 0;
+            continue;
+        }
+        skip_lf = 0;
+        if (c == '\r' || c == '\n') {
+            skip_lf = (c == '\r');
+            console_putc('\n');
+            line[n] = 0;
+            run_command(line);
+            n = 0;
+            prompt();
+            continue;
+        }
+        if (c == '\b' || c == 127) {
+            if (n > 0) {
+                n--;
+                console_putc('\b');
+            }
+            continue;
+        }
+        if (c >= 32 && c < 127 && n + 1 < (int)sizeof line) {
+            line[n++] = (char)c;
+            console_putc((char)c);
+        }
+    }
+}

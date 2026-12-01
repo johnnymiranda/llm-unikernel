@@ -1,0 +1,230 @@
+# doomkern
+
+A diskless x86-64 kernel that boots to a framebuffer prompt. The end state is a small model, running on the CPU inside that kernel, writing x86-64 assembly against a fixed app ABI. An in-kernel assembler turns the text into bytes, a ring-3 W^X sandbox runs it, and a fault is handed back to the model as a short patch. Playable Doom is the last milestone, and it is a staged Doom-like with original maps, not one generated listing and not id's game.
+
+Phase 1 is the boot scaffold. It is the image `make iso` builds. Inference, the assembler, and the sandbox are specified here and are not in the binary.
+
+## Language
+
+Freestanding C11 for the kernel, NASM for the Multiboot entry and the interrupt stubs.
+
+The boot stub has to be 32-bit protected-mode code. GRUB's Multiboot2 i386 entry is not in long mode, on BIOS or on UEFI. That stub is assembly no matter what the rest of the kernel is. C is the right language next to it: the console, the shell, the page-table editor, and later the assembler are byte-level and want a stable ABI, and the CI image is stock Ubuntu with `gcc`, `nasm`, and `qemu`. No nightly toolchain, no `build-std`.
+
+Rust is a reasonable language for the tensor code later, behind the C ABI this tree already has. It is not worth a second toolchain for the boot scaffold. Pure NASM is the point of the project this one is inspired by. It is the wrong constraint here. The thing we are trying to reach is a Doom-scale program plus a repair loop, and a 20,000-line assembler kernel makes that harder, not more impressive.
+
+One language until the assembler exists. `kernel/` does not include a port header. `arch/x86_64/` implements `include/hal.h` and fills `include/bootinfo.h`. An aarch64 port would replace `arch/x86_64/` and leave the console, the shell, and the future assembler alone. Nothing under `arch/aarch64/` is built. See the roadmap.
+
+## Tree
+
+```
+arch/x86_64/    Multiboot entry, long mode, page tables, IDT, PIC, PIT, PS/2, UART
+include/        hal.h and bootinfo.h, the porting surface
+kernel/         console, shell, printf. No ports, no page tables
+boot/grub/      grub.cfg for the hybrid ISO
+scripts/        QEMU boot test, model download, Proxmox command printer
+training/       fine-tune scaffold only. See docs/TRAINING.md
+docs/           this file, the training plan, the boot screenshot
+```
+
+`hal_poll_char`, `hal_ticks`, `hal_reboot`, and `hal_halt` are the whole interrupt-and-input surface the kernel sees. The shell does not know whether a byte came from the 8042 or the UART. A later xHCI HID driver pushes ASCII into the same queue.
+
+## Boot
+
+`arch/x86_64/boot.asm` is a Multiboot2 header plus a 32-bit stub. GRUB jumps to `_start` with paging off. The stub checks for long mode, zeros `.pages` and `.bss`, builds a 4 GiB identity map of 2 MiB pages, loads a 64-bit GDT, sets `EFER.LME` and `CR0.PG`, and far-jumps to 64-bit code. `kentry` parses the Multiboot2 info tags into a `struct boot_info` and calls `kernel_main`. The kernel never reads a Multiboot tag.
+
+The identity map covers the low 4 GiB, which is where QEMU's VGA linear framebuffer lives (`0xfd000000` under SeaBIOS in the phase-1 test). `arch_map_physical` can extend that map by 2 MiB pages, using four spare page directories, for a framebuffer or a module above 4 GiB. The OVMF GOP framebuffer in the same test landed at `0x80000000`, still inside the identity map. Addresses at or above 512 GiB (a non-zero PML4 index) are rejected. That is not a real firmware layout for this machine.
+
+Measured, both from `make test` and `make test-uefi`:
+
+| Firmware | Boot path | Framebuffer | Long mode |
+| --- | --- | --- | --- |
+| SeaBIOS, `qemu -cdrom` | GRUB Multiboot2 | 1024×768×32 at `0xfd000000`, R16/8 G8/8 B0/8 | `cs=0x8`, `cr0.pg=1`, `cr4.pae=1`, `efer.lma=1` |
+| OVMF, same ISO | GRUB Multiboot2, GOP behind the framebuffer tag | 1024×768×32 at `0x80000000`, same pixel format | same |
+
+GRUB on UEFI still enters an i386 Multiboot2 kernel in protected mode. The stub does not care that GRUB itself was a 64-bit EFI app. That is why one ELF boots both ways. It is also why a native EFI stub is a new entry, not a new kernel: `efi_main` is already in long mode, so it skips `boot.asm`, reads GOP, takes the EFI memory map, calls `ExitBootServices`, fills the same `boot_info`, and calls `kernel_main`. That stub is phase 2. Phase 1 already runs on UEFI firmware because GRUB is in the middle.
+
+The ISO is hybrid (`grub-mkrescue` with the i386-pc and x86_64-efi platforms). `dd` it to a USB stick and it is a bootable image. A native stub is for the day GRUB is in the way, not for the first time the machine powers on.
+
+ELF segments are split. Code is read-execute, rodata is read-only, data, page tables, and BSS are read-write. Nothing in the image is writable and executable. The page tables themselves still map the low 4 GiB as supervisor read-write-execute, because `EFER.NXE` is off. Phase 5 turns NX on before any guest runs. Phase 1's ELF flags are the habit; the page tables are the actual policy and they are not done.
+
+## Memory map
+
+```
+0x00000000  identity, supervisor. Real mode / firmware.
+0x00008000  reserved for the AP trampoline. Not used. Do not put data here.
+0x00100000  kernel link address. Linker asserts __image_end <= 16 MiB.
+0x00400000  still the identity map in phase 1.
+...
+4 GiB       end of the unconditional identity map.
+0x40000000  future guest code (RX, user). Not mapped as a guest window yet.
+            Trampoline, data, and stack sit in the same gigabyte, user-only.
+```
+
+The guest window is at 1 GiB so the kernel can keep living at 1 MiB. Splitting the 2 MiB pages that cover `0x40000000` is phase 5 work, in `arch/x86_64/paging.c`, which already edits the tables the stub built. Do not store kernel objects in that gigabyte.
+
+Low memory stays identity-mapped and supervisor. User pages are a different set of frames, with `U/S` set and `W`/`X` chosen per window. The kernel's identity PTEs lose `U/S` before the first `iretq`. If that step is skipped, the guest can write the kernel through the identity alias. That is the bug that would force a rewrite, so the map is fixed now.
+
+## Framebuffer and keyboard
+
+The console in `kernel/console.c` reads `boot_info.fb`: physical address, pitch, geometry, and the RGB shifts from the Multiboot framebuffer tag. Phase 1 requires 32 bpp. The font is a public-domain 8×8 set, drawn double-height, so a cell is 8×16. Output is mirrored to COM1 at 115200 8n1.
+
+Input is `hal_poll_char`. The PS/2 driver owns scancode set 1 and shift state. The UART is polled, not IRQ-driven, and the PIT at 100 Hz wakes the CPU so the cursor blinks and a serial byte is noticed without a UART interrupt. IRQ0 and IRQ1 come through the 8259, remapped to vectors 32 and 33, because that is the controller GRUB leaves behind on the PC machine. `hal_ticks` hides the PIT. The APIC timer replaces it behind the same function before any SMP work and before the Framework port. The shell does not change.
+
+On a laptop the internal keyboard is often an 8042 behind the embedded controller, and sometimes it is not there at all. Probe the 8042. Several Framework Laptop 13 firmware builds expose the internal keyboard that way. A missing 8042 is a normal result, not a bug, and USB HID over xHCI is the fallback for the ports and for those boards. The touchpad on that machine is I2C HID and is out of scope. Both drivers, when they exist, deliver ASCII to the queue the shell already reads.
+
+## Loading the model
+
+Phase 1 loads nothing. `modules` is 0. Weights are not in git. `scripts/fetch-model.sh` downloads the base GGUF into `models/`, which is gitignored.
+
+There is no filesystem in the early kernel, and there should not be one just to hold a weight file. A module is a physical range. A RAM disk is a filesystem driver plus a module. The driver does not pay for itself.
+
+Three ways in, in the order we will actually use them:
+
+1. **Multiboot2 module.** GRUB `module2`, or QEMU `-initrd` if a `-kernel` path is added later. Tag type 3 is already parsed into `boot_info.modules`. This is the right slot for Qwen3-0.6B Q8_0, about 610 MiB. Treat roughly 512 MiB as the comfortable ceiling for a module under SeaBIOS GRUB: the bootloader has to allocate the bytes in RAM it can address, and a multi-gigabyte module fails in boring ways. Measure it. If GRUB reports it is out of memory, stop. Do not pad the ISO with the weights.
+
+2. **NVDIMM**, for a blob past that ceiling. This is how the inspiration maps a 2.5 GiB Q8_0 file: a read-only `memory-backend-file` plus an `nvdimm` device, with `maxmem` large enough to cover RAM plus the device. The guest discovers the range from ACPI NFIT. Do not hardcode a guest physical address. Proxmox can pass the same device through `qm set <vmid> --args` once this exists. Phase 1 has no NFIT parser and no NVDIMM.
+
+3. **A GPT partition on USB or NVMe**, for the laptop, where there is no NVDIMM and a 610 MiB module may or may not survive GRUB. FAT32, so the file can be copied on from another OS. A tiny read-only FAT32 reader plus xHCI mass storage, then NVMe if the weights live on the internal drive. This is phase 12, and it is a lot of driver. It is not a reason to invent a RAM disk now.
+
+The kernel will not grow a full GGUF parser. A host packer, written when inference starts, turns the Q8_0 GGUF into a flat image: a header (layer counts, dimensions), the tensors in a fixed order, and a tokenizer blob. The in-kernel quantizer accepts one layout, **Q8_0**: groups of 32 int8 values with an fp16 scale, weight = int8 × scale. Q4_K is smaller and much more code. It is a later option if RAM forces it, not the first format.
+
+The block family is Qwen3: RMSNorm, grouped-query attention, SwiGLU. Qwen3-0.6B and Qwen3-1.7B share it, so a step up in size is not a second inference engine. The inspiration fine-tuned MiniCPM5-2B. That model is a different block, and supporting it doubles the kernel. We do not start there. See `docs/TRAINING.md` for the fine-tune.
+
+AVX2, FMA, and F16C are the fast path, turned on later: clear `CR0.EM` and `CR0.TS`, set `CR0.MP` and `CR0.NE`, set `CR4.OSFXSR`, `CR4.OSXMMEXCPT`, and `CR4.OSXSAVE`, then set `XCR0`. Phase 1 is compiled with `-mgeneral-regs-only` and does not touch XMM. One core first. SMP matmul is an optimization after the results match a host reference. The inspiration's ~37 tok/s decode is a hand-scheduled NASM kernel on a large EPYC. A C kernel on QEMU TCG will not post that number. On a host with AVX2, the same order of magnitude is the goal.
+
+RAM: the 0.6B Q8_0 weights are about 610 MiB, and a short assembly context does not need the model's 32k window. Cap the context (2k is plenty for a game listing) and a 2 GiB VM holds it. A 1.7B Q8_0 is around 2 GiB of weights and wants 4–8 GiB. A 7B model makes CPU decode in this kernel worse and does not fix a missing ABI. Don't plan one.
+
+## Assembler
+
+The assembler is a C translation unit that builds for Linux first (`make` on the host, golden tests) and later links into the kernel unchanged. Bugs in the encoder should show up as a diff against a checked-in byte string, not as a triple fault.
+
+The dialect the model is trained to emit:
+
+- One instruction per line. `;` comments. Blank lines ignored.
+- The entry label is `start`.
+- Names it may `call` are the ABI below, and nothing else. The assembler resolves them. The model does not emit raw trampoline addresses.
+- Registers: `rax`–`r15`. `rip`-relative only for labels the assembler emitted.
+- Addressing: `[reg]`, `[reg+disp8/32]`, `[reg+reg*scale+disp]`.
+- Mnemonics: `mov`, `lea`, `movzx`, `movsx`, `add`, `sub`, `and`, `or`, `xor`, `cmp`, `test`, `inc`, `dec`, `neg`, `not`, `shl`, `shr`, `sar` (immediate count only), `imul` (two- and three-operand), `div`, `idiv`, `jmp`, the common `jcc`, `call`, `ret`, `push`, `pop`, `nop`.
+- Data: `db` / `dw` / `dd` / `dq` and `resb` in a data area the assembler places in the guest data window.
+
+`div` and `idiv` stay legal because a raycaster needs them and `#DE` is a repair case we want in the training set.
+
+Rejected at encode time, even if a mnemonic sneaks through: `int`, `iret`, `syscall`, `sysret`, `sysenter`, `cli`, `sti`, `hlt`, `in`, `out`, `lgdt`, `lidt`, `ltr`, `mov` to or from a control or debug register, `wrmsr`, `rdmsr`, `invlpg`, `swapgs`, `ud2`, `int3`. The scan is on the bytes, after assembly, before the page loses write and gains execute. A hit is an assembler error returned to the model, not a guest that runs.
+
+The assembler records `{code_off, code_len, source line}` for every instruction. The fault handler binary-searches that table. Programs are small, so a patch reassembles the whole listing. We do not poke bytes in a live page.
+
+## Sandbox
+
+Ring 3, separate from the kernel by the page tables above, not by hoping the model behaves.
+
+- Code at `0x40000000`, up to 1 MiB, user, present, executable, not writable.
+- Data and BSS at `0x40100000`, up to 1 MiB, user, present, writable, not executable.
+- Stack at `0x40200000`, 64 KiB, same policy as data, growing down.
+- One RX page of trampolines, kernel-written, mapped user. Each slot is `mov eax, imm; int 0x80; ret`. The assembler points `call putpixel` at a slot. The model never emits `int`.
+
+Transition: assemble into the data pages (they are not executable), run the forbidden-encoding scan, copy the code into the code window, drop write on the code pages, set NX on the data pages, reload `CR3`, `iretq` into `start`. A TSS with `RSP0` is what makes the `int` and the faults land back in the kernel. The guest is preempted. If it runs for 2 seconds of ticks without calling `vsync`, that is a fault with a synthetic vector the repair prompt calls `timeout`. Games pace themselves by calling `vsync`. A tight loop is not a hang of the kernel.
+
+`EFER.NXE` is set before any of those PTEs exist. Phase 1 leaves it clear on purpose.
+
+## App ABI
+
+System V. Integer arguments in `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`. Return in `rax`. These numbers are the `int 0x80` service ids. They are stable, because the training set will hard-code the names.
+
+| Call | id | Arguments | Returns |
+| --- | --- | --- | --- |
+| `putpixel` | 0 | x, y, `0xRRGGBB` | |
+| `fillrect` | 1 | x, y, w, h, color | |
+| `getkey` | 2 | | ASCII, or 0 |
+| `vsync` | 3 | | |
+| `ticks` | 4 | | monotonic counter |
+| `rand` | 5 | | uint32 |
+| `fb_width` | 6 | | pixels |
+| `fb_height` | 7 | | pixels |
+| `halt_guest` | 8 | | does not return |
+
+`getkey` is non-blocking. The guest does not know the resolution; it asks. Colors are `0xRRGGBB` and the kernel packs them into the framebuffer format. A guest that writes the framebuffer pointer directly takes a page fault, which is the lesson the repair loop is for.
+
+```asm
+start:
+    mov rdi, 40
+    mov rsi, 40
+    mov rdx, 80
+    mov rcx, 24
+    mov r8, 0xF0A202
+    call fillrect
+    call vsync
+    call halt_guest
+```
+
+The smoke test for that program is a screendump with a count of amber pixels, not a human looking at it.
+
+## Repair loop
+
+On `#PF`, `#UD`, `#GP`, `#DE`, or the timeout, the kernel records the vector, the error code, `CR2` when it is a page fault, `RIP`, and the source line from the line table. It does not try to skip the instruction. The guest is dead. The prompt back to the model is short and concrete:
+
+```
+program failed.
+line 12: mov eax, [rbx]
+vector PF  cr2 0x0
+only the data window at 0x40100000 and the stack at 0x40200000 are writable.
+emit a replacement for line 12, nothing else.
+```
+
+Cap the loop at 6 rounds. If the sixth fault still fires, print the last fault and return to the shell. A patch is a line replacement, then a full reassembly, then the same W^X transition. The line table stays aligned with the bytes because nothing edits the bytes in place.
+
+The pairs this loop produces are the repair half of the training set. The shape is in `docs/TRAINING.md`. Until phase 5 exists, the host assembler can manufacture "this line did not assemble" pairs, and that is all. Real `#PF` and `#UD` pairs come from the sandbox, not from a Python guess.
+
+## Roadmap
+
+Generating a whole Doom as one assembly listing from a 0.6B model will not work. The inspiration's result is the calibration: a fine-tuned 2B model writes Flappy-sized programs, on the order of 200 instructions, after reinforcement learning against a live QEMU oracle, and supervised fine-tuning alone compiled none of a 32-prompt holdout. Pong is the first program the model is allowed to be proud of. Flappy is the second, and it wants the fine-tune, not the base checkpoint. A raycaster is several generations the kernel links. A Doom-like is that plus an entity and a weapon, on a map we drew. A 7B model does not repair a missing ABI, and it makes CPU inference in this kernel worse. Stay in the Qwen3 family.
+
+The corpus is original programs written against the ABI. It is not id's source and it is not a WAD.
+
+1. **Boot scaffold.** Done. Hybrid BIOS/UEFI ISO, long mode, framebuffer console, PS/2 and serial, prompt. `arch/x86_64` behind `hal.h`. Identity map plus `arch_map_physical`.
+2. **Boot protocol and memory.** A native UEFI entry that fills `boot_info` from GOP and the EFI memory map and calls `kernel_main`. Page allocator. Load a Multiboot module and print its size. APIC timer behind `hal_ticks`. The 8259 path stays for GRUB-on-BIOS until nothing uses it. The AP trampoline page at `0x8000` stays reserved.
+3. **Host assembler.** The dialect above, golden bytes for the seed programs, the forbidden-encoding scan. No kernel changes required to land this.
+4. **Ring-3 sandbox.** The windows, the TSS, the trampoline, `iretq`. A hand-written Pong runs for 60 seconds, paddles answer the keyboard, the ball is not a fault. This is the `run_ok` oracle. The model is not involved.
+5. **Repair loop.** Scripted patches, not a model. Faults print the line and `CR2`, the listing is reassembled, the cap is enforced. This is what emits real repair pairs.
+6. **CPU inference.** Qwen3-0.6B Q8_0, one core, AVX2, the flat image from the packer, loaded as a module if GRUB can hold it. Token stream on the console. No games yet.
+7. **Fine-tune.** `docs/TRAINING.md`. The oracle is phase 3 plus phase 4, and the repair pairs are phase 5. Do this before asking the base model to write Pong.
+8. **Model-written Pong.** Held-out prompt, `smoke_ok` as defined in the training doc.
+9. **Flappy.** Same bar. Expect to need the fine-tune. If `smoke_ok` is still ~0 after a real data flywheel, that is the signal to full-fine-tune Qwen3-1.7B, not to jump to a 7B.
+10. **Raycaster.** Staged. One generation for the map format the kernel owns, one for a DDA column, one for sprites, one for a door. The kernel links them. A single prompt that emits the whole thing is not the plan.
+11. **Doom-like.** Staged the same way: movement, a map, walls, one enemy, a hitscan weapon, a door. Original geometry. No IWAD loader. "Playable" means WASD, a wall you cannot walk through, something you can shoot, and a door that opens. It does not mean shareware Doom compatibility.
+12. **Bare metal: Framework Laptop 13.** Below.
+13. **Not scheduled: aarch64.** Below.
+
+### Bare metal: Framework Laptop 13
+
+The machine is a Framework Laptop 13, Intel or AMD. No serial number, no board revision, no claim about one CPU. The OS on it can be wiped. The first experiment is the phase-1 ISO on a USB stick, Secure Boot off, before any new driver. GRUB already programs GOP and hands us a framebuffer; the OVMF run is that path. If the internal keyboard shows up as an 8042, the prompt is usable that day. If it does not, we can see the prompt and cannot type, and that is the result that justifies xHCI rather than a surprise.
+
+There is no dependable UART on this laptop. The COM1 driver is for QEMU and for a Proxmox serial socket. A USB serial adapter is a debug aid that itself needs xHCI, so it is not the bring-up console. The bring-up console is the GOP framebuffer. Keep GRUB until a native stub has drawn a character to that same buffer.
+
+Drivers, in the order they unblock something:
+
+| Driver | Why |
+| --- | --- |
+| Native UEFI stub, GOP, `ExitBootServices` | Drops GRUB once the framebuffer path is proven. Do not call runtime services after installing our page tables. Skipping `SetVirtualAddressMap` and abandoning runtime services is the simple choice. |
+| 8042 probe | Internal keyboard on the EC, when the firmware exposes it. |
+| xHCI + HID boot protocol | The ports, and the keyboard when the 8042 is absent. One controller, one port, then the rest. |
+| xHCI mass storage | The USB stick that holds the model, once a module no longer fits. |
+| FAT32, read-only, on a GPT partition | Copy the GGUF on from another OS. No journal, no writes. |
+| ACPI: RSDP, XSDT, MADT, FADT, MCFG | LAPIC and I/O APIC from the MADT, reset register from the FADT, PCIe extended config from the MCFG. |
+| APIC timer, then SMP | Replaces the PIT behind `hal_ticks`. INIT-SIPI-SIPI from the page at `0x8000`. |
+| NVMe | The internal SSD. This machine is not AHCI. NVMe is how the weights survive without the stick. |
+
+Out of scope: Wi-Fi, audio, the I2C touchpad, Thunderbolt enumeration past the xHCI the keyboard and the stick need, suspend.
+
+Risks, in the order they will actually hurt:
+
+- A wrong GOP mode or a native stub that exits boot services and then cannot draw is a blind boot. There is no serial fallback. Land the stub by drawing through GOP before `ExitBootServices`, and keep the GRUB ISO as the known-good stick.
+- xHCI is the long pole, and a wedged controller takes the only boot device with it. Bring up HID on one port before mass storage, and do not put the only copy of the kernel on the device the driver is learning to read.
+- Assuming the 8042 exists. It might. Probe, and have the USB path before calling the laptop done.
+- The PIT and the 8259 are the wrong timers and the wrong interrupt controller on this SoC. The phase-1 code is allowed to keep them for QEMU. The laptop port uses the APIC. `hal_ticks` is the seam. Do not let the shell grow a PIT dependency.
+- PCIe extended config (MCFG) is how NVMe and xHCI are found. Port I/O config space is not enough on this machine.
+- Writing EFI variables, or calling runtime services, after our own `CR3` is installed. Don't.
+
+### Future ports: aarch64 (Jetson Orin Nano, Raspberry Pi)
+
+Out of scope for v1. The kernel stays x86-64. The porting surface is `include/hal.h` and `struct boot_info`: a framebuffer, a memory map, a module list, a poll for ASCII, a tick counter. Boot, the interrupt controller, and the assembler backend are arch code and live under `arch/`. An aarch64 port would be a new `arch/aarch64` (UEFI stub, GICv2 or GICv3, a generic timer, GPIO or USB for the keyboard) and a second assembler backend for AArch64, which is a different ISA and a different training set. The QEMU test, the sandbox, and the Qwen3 weights do not transfer to that backend. Nothing is built for the Jetson Orin Nano or the Raspberry Pi now. Do not put `#ifdef __aarch64__` in `kernel/`.

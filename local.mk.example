@@ -1,0 +1,5 @@
+# Copy to local.mk. That file is gitignored.
+# QEMU_EXTRA := -enable-kvm -cpu host
+# QEMU_MEM := 512M
+# QEMU_SMP := 2
+# QEMU_DISPLAY := -display gtk,zoom-to-fit=on
