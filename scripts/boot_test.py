@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Boot doomkern in QEMU and check the serial console, the keyboard, and the framebuffer."""
+"""Boot llm-unikernel in QEMU and check the serial console, the keyboard, and the framebuffer."""
 
 import argparse
 import os
@@ -13,7 +13,7 @@ import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(ROOT, "build")
-ISO = os.path.join(BUILD, "doomkern.iso")
+ISO = os.path.join(BUILD, "llm-unikernel.iso")
 OVMF_CODE = "/usr/share/OVMF/OVMF_CODE_4M.fd"
 OVMF_VARS_SRC = "/usr/share/OVMF/OVMF_VARS_4M.fd"
 
@@ -76,29 +76,79 @@ def write_png(path, w, h, rgb):
         f.write(png)
 
 
-def boot(firmware):
+# Proxmox's x86-64-v2-AES CPU type is not a QEMU model name. qemu-server
+# builds it from qemu64 plus these flags.
+PVE_V2_AES = "qemu64,+aes,+popcnt,+pni,+sse4.1,+sse4.2,+ssse3"
+PROFILES = ("qemu", "pve-i440fx", "pve-q35")
+
+
+def kvm_usable():
+    return os.access("/dev/kvm", os.R_OK | os.W_OK)
+
+
+def check_el_torito():
+    """The ISO must carry both a BIOS and a UEFI El Torito boot entry."""
+    out = subprocess.run(
+        ["xorriso", "-indev", ISO, "-report_el_torito", "plain"],
+        capture_output=True, text=True,
+    ).stdout
+    platforms = [line.split()[6] for line in out.splitlines()
+                 if line.startswith("El Torito boot img :") and len(line.split()) > 6]
+    for want in ("BIOS", "UEFI"):
+        if want not in platforms:
+            raise SystemExit(f"ISO has no {want} El Torito entry:\n{out}")
+
+
+def machine_args(profile, tag):
+    """QEMU flags for a profile. pve-* mimic what qemu-server starts for a
+    VM with ostype other, the CD-ROM on ide2, VGA std, and a blank scsi0
+    ahead of the CD in the boot order."""
+    if profile == "qemu":
+        return [
+            "-machine", "pc", "-cpu", "qemu64", "-m", "512M", "-smp", "2",
+            "-boot", "order=d", "-cdrom", ISO,
+        ]
+    accel = "kvm" if kvm_usable() else "tcg"
+    machine = "pc" if profile == "pve-i440fx" else "q35"
+    blank = os.path.join(BUILD, f"blank-{tag}.qcow2")
+    if os.path.exists(blank):
+        os.remove(blank)
+    subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", blank, "1G"], check=True)
+    return [
+        "-machine", f"{machine},accel={accel}",
+        "-cpu", PVE_V2_AES,
+        "-m", "2048M", "-smp", "1",
+        "-boot", "menu=on,strict=on,reboot-timeout=1000",
+        "-device", "usb-ehci,id=ehci",
+        "-device", "usb-tablet,bus=ehci.0",
+        "-device", "virtio-balloon-pci",
+        "-device", "virtio-scsi-pci,id=scsihw0",
+        "-drive", f"file={blank},if=none,id=drive-scsi0,format=qcow2",
+        "-device", "scsi-hd,bus=scsihw0.0,drive=drive-scsi0,bootindex=100",
+        # ide2 = secondary channel, master. On q35 this is the ICH9 AHCI port.
+        "-drive", f"file={ISO},if=none,id=drive-ide2,media=cdrom,readonly=on",
+        "-device", "ide-cd,bus=ide.1,drive=drive-ide2,bootindex=101"
+        + (",unit=0" if machine == "pc" else ""),
+    ]
+
+
+def boot(firmware, profile="qemu"):
     os.makedirs(BUILD, exist_ok=True)
-    serial_path = os.path.join(BUILD, f"serial-{firmware}.sock")
-    mon_path = os.path.join(BUILD, f"mon-{firmware}.sock")
-    ppm_path = os.path.join(BUILD, f"boot-{firmware}.ppm")
-    png_path = os.path.join(BUILD, f"boot-{firmware}.png")
-    log_path = os.path.join(BUILD, f"serial-{firmware}.log")
+    tag = firmware if profile == "qemu" else f"{firmware}-{profile}"
+    serial_path = os.path.join(BUILD, f"serial-{tag}.sock")
+    mon_path = os.path.join(BUILD, f"mon-{tag}.sock")
+    ppm_path = os.path.join(BUILD, f"boot-{tag}.ppm")
+    png_path = os.path.join(BUILD, f"boot-{tag}.png")
+    log_path = os.path.join(BUILD, f"serial-{tag}.log")
     for path in (serial_path, mon_path, ppm_path):
         if os.path.exists(path):
             os.remove(path)
 
-    cmd = [
-        "qemu-system-x86_64",
-        "-machine", "pc",
-        "-cpu", "qemu64",
-        "-m", "512M",
-        "-smp", "2",
+    cmd = ["qemu-system-x86_64"] + machine_args(profile, tag) + [
         "-vga", "std",
         "-nic", "none",
-        "-boot", "order=d",
         "-no-reboot",
         "-display", "none",
-        "-cdrom", ISO,
         "-chardev", f"socket,id=ser,path={serial_path},server=on,wait=on",
         "-serial", "chardev:ser",
         "-monitor", f"unix:{mon_path},server,nowait",
@@ -106,14 +156,16 @@ def boot(firmware):
     if firmware == "uefi":
         if not os.path.exists(OVMF_CODE):
             raise SystemExit(f"missing {OVMF_CODE}")
-        vars_path = os.path.join(BUILD, f"ovmf-vars-{firmware}.fd")
+        # Blank vars: no enrolled keys, so Secure Boot is off. That matches a
+        # Proxmox efidisk created with pre-enrolled-keys=0.
+        vars_path = os.path.join(BUILD, f"ovmf-vars-{tag}.fd")
         shutil.copy(OVMF_VARS_SRC, vars_path)
         cmd.extend([
             "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
             "-drive", f"if=pflash,format=raw,file={vars_path}",
         ])
 
-    err_path = os.path.join(BUILD, f"qemu-{firmware}.log")
+    err_path = os.path.join(BUILD, f"qemu-{tag}.log")
     err_file = open(err_path, "w")
     proc = subprocess.Popen(cmd, stdout=err_file, stderr=subprocess.STDOUT)
     try:
@@ -135,9 +187,9 @@ def boot(firmware):
         if ser is None:
             raise SystemExit("serial socket never came up")
 
-        banner = wait_for(ser, "doomkern> ", 40 if firmware == "uefi" else 20)
+        banner = wait_for(ser, "llm-unikernel> ", 90)
         ser.sendall(b"status\r")
-        after_status = wait_for(ser, "doomkern> ", 10)
+        after_status = wait_for(ser, "llm-unikernel> ", 10)
         text = (banner + after_status).decode(errors="replace")
 
         mon = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -150,7 +202,7 @@ def boot(firmware):
         text += after_help.decode(errors="replace")
         # Drain until the prompt returns so the framebuffer includes the help text.
         try:
-            text += wait_for(ser, "doomkern> ", 5).decode(errors="replace")
+            text += wait_for(ser, "llm-unikernel> ", 5).decode(errors="replace")
         except TimeoutError:
             pass
 
@@ -170,7 +222,7 @@ def boot(firmware):
             "framebuffer",
             "multiboot2",
             "timer      pit irq0 is running",
-            "doomkern> ",
+            "llm-unikernel> ",
             "ps/2",
             "show this list",
             "pulse the 8042",
@@ -191,7 +243,7 @@ def boot(firmware):
         if max(sample) == min(sample):
             raise SystemExit(f"framebuffer looks blank ({w}x{h})")
         write_png(png_path, w, h, rgb)
-        print(f"{firmware}: ok  fb {w}x{h}  log {log_path}  png {png_path}")
+        print(f"{tag}: ok  fb {w}x{h}  log {log_path}  png {png_path}")
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -202,10 +254,14 @@ def boot(firmware):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--firmware", choices=("bios", "uefi"), default="bios")
+    p.add_argument("--profile", choices=PROFILES + ("all",), default="all")
     args = p.parse_args()
     if not os.path.exists(ISO):
         raise SystemExit(f"missing {ISO}; run make iso")
-    boot(args.firmware)
+    check_el_torito()
+    profiles = PROFILES if args.profile == "all" else (args.profile,)
+    for profile in profiles:
+        boot(args.firmware, profile)
 
 
 if __name__ == "__main__":

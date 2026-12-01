@@ -91,7 +91,7 @@ void kentry(uint32_t magic, uint32_t info_phys) {
     info.method = BOOT_MULTIBOOT2;
 
     if (magic != 0x36d76289u) {
-        const char *msg = "doomkern: bad multiboot2 magic\r\n";
+        const char *msg = "llm-unikernel: bad multiboot2 magic\r\n";
         while (*msg) {
             hal_serial_putc(*msg++);
         }
@@ -103,7 +103,7 @@ void kentry(uint32_t magic, uint32_t info_phys) {
     if (info.fb.present) {
         uint64_t bytes = (uint64_t)info.fb.height * (uint64_t)info.fb.pitch;
         if (info.fb.bpp != 32 || arch_map_physical(info.fb.addr, bytes) != 0) {
-            const char *msg = "doomkern: framebuffer unusable\r\n";
+            const char *msg = "llm-unikernel: framebuffer unusable\r\n";
             while (*msg) {
                 hal_serial_putc(*msg++);
             }

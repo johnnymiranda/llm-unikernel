@@ -1,5 +1,5 @@
-#ifndef DOOMKERN_BOOTINFO_H
-#define DOOMKERN_BOOTINFO_H
+#ifndef LLM_UNIKERNEL_BOOTINFO_H
+#define LLM_UNIKERNEL_BOOTINFO_H
 
 #include <stdint.h>
 

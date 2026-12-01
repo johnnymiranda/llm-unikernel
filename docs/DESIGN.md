@@ -1,4 +1,4 @@
-# doomkern
+# llm-unikernel
 
 A diskless x86-64 kernel that boots to a framebuffer prompt. The end state is a small model, running on the CPU inside that kernel, writing x86-64 assembly against a fixed app ABI. An in-kernel assembler turns the text into bytes, a ring-3 W^X sandbox runs it, and a fault is handed back to the model as a short patch. Playable Doom is the last milestone, and it is a staged Doom-like with original maps, not one generated listing and not id's game.
 
@@ -43,7 +43,7 @@ Measured, both from `make test` and `make test-uefi`:
 
 GRUB on UEFI still enters an i386 Multiboot2 kernel in protected mode. The stub does not care that GRUB itself was a 64-bit EFI app. That is why one ELF boots both ways. It is also why a native EFI stub is a new entry, not a new kernel: `efi_main` is already in long mode, so it skips `boot.asm`, reads GOP, takes the EFI memory map, calls `ExitBootServices`, fills the same `boot_info`, and calls `kernel_main`. That stub is phase 2. Phase 1 already runs on UEFI firmware because GRUB is in the middle.
 
-The ISO is hybrid (`grub-mkrescue` with the i386-pc and x86_64-efi platforms). `dd` it to a USB stick and it is a bootable image. A native stub is for the day GRUB is in the way, not for the first time the machine powers on.
+The ISO is hybrid (`grub-mkrescue` with the i386-pc and x86_64-efi platforms). `dd` it to a USB stick and it is a bootable image. A native stub is for the day GRUB is in the way, not for the first time the machine powers on. The image is unsigned, so Secure Boot has to be off on every UEFI target: OVMF with enrolled keys (the Proxmox web UI default for a new EFI disk) refuses it with `Access Denied`.
 
 ELF segments are split. Code is read-execute, rodata is read-only, data, page tables, and BSS are read-write. Nothing in the image is writable and executable. The page tables themselves still map the low 4 GiB as supervisor read-write-execute, because `EFER.NXE` is off. Phase 5 turns NX on before any guest runs. Phase 1's ELF flags are the habit; the page tables are the actual policy and they are not done.
 

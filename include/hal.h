@@ -1,5 +1,5 @@
-#ifndef DOOMKERN_HAL_H
-#define DOOMKERN_HAL_H
+#ifndef LLM_UNIKERNEL_HAL_H
+#define LLM_UNIKERNEL_HAL_H
 
 #include <stdint.h>
 

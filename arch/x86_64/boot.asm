@@ -32,9 +32,9 @@ mb_magic: dd 0
 mb_info:  dd 0
 
 section .rodata
-msg_boot: db "doomkern: multiboot entry", 13, 10, 0
-msg_lm:   db "doomkern: long mode", 13, 10, 0
-msg_no64: db "doomkern: CPU has no long mode", 13, 10, 0
+msg_boot: db "llm-unikernel: multiboot entry", 13, 10, 0
+msg_lm:   db "llm-unikernel: long mode", 13, 10, 0
+msg_no64: db "llm-unikernel: CPU has no long mode", 13, 10, 0
 
 section .boot
 global _start

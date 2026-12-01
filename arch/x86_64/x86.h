@@ -1,5 +1,5 @@
-#ifndef DOOMKERN_X86_H
-#define DOOMKERN_X86_H
+#ifndef LLM_UNIKERNEL_X86_H
+#define LLM_UNIKERNEL_X86_H
 
 #include <stdint.h>
 

@@ -1,5 +1,5 @@
-#ifndef DOOMKERN_CONSOLE_H
-#define DOOMKERN_CONSOLE_H
+#ifndef LLM_UNIKERNEL_CONSOLE_H
+#define LLM_UNIKERNEL_CONSOLE_H
 
 #include <stdint.h>
 

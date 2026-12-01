@@ -1,5 +1,5 @@
-#ifndef DOOMKERN_STRING_H
-#define DOOMKERN_STRING_H
+#ifndef LLM_UNIKERNEL_STRING_H
+#define LLM_UNIKERNEL_STRING_H
 
 #include <stddef.h>
 

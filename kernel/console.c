@@ -96,7 +96,7 @@ static void paint_status(void) {
         return;
     }
     fill_rect(0, 0, (int)fb->width, 36, packed_bar);
-    const char *left = "DOOMKERN";
+    const char *left = "LLM-UNIKERNEL";
     int x = ORIGIN_X;
     for (int i = 0; left[i]; i++, x += CELL_W) {
         draw_glyph(x, 10, (unsigned char)left[i], pack(COL_AMBER), packed_bar);

@@ -48,8 +48,8 @@ ASM_OBJS := $(BUILD)/arch/$(ARCH)/boot.o $(BUILD)/arch/$(ARCH)/idt_asm.o
 OBJS := $(ASM_OBJS) $(C_OBJS)
 DEPS := $(C_OBJS:.o=.d)
 
-ELF := $(BUILD)/doomkern.elf
-ISO := $(BUILD)/doomkern.iso
+ELF := $(BUILD)/llm-unikernel.elf
+ISO := $(BUILD)/llm-unikernel.iso
 
 .PHONY: all image iso run test test-uefi clean
 
@@ -62,7 +62,7 @@ iso: $(ISO)
 $(ISO): $(ELF) boot/grub/grub.cfg
 	rm -rf $(BUILD)/isodir
 	mkdir -p $(BUILD)/isodir/boot/grub
-	cp $(ELF) $(BUILD)/isodir/boot/doomkern.elf
+	cp $(ELF) $(BUILD)/isodir/boot/llm-unikernel.elf
 	cp boot/grub/grub.cfg $(BUILD)/isodir/boot/grub/grub.cfg
 	grub-mkrescue -o $(ISO) $(BUILD)/isodir
 

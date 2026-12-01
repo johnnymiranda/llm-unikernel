@@ -75,7 +75,7 @@ Smoke predicates, checked by the harness, not by eye:
 - **Flappy.** An injected key changes the bird's y. A collision ends in `halt_guest`, not a fault.
 - **Repair.** `patch_at_1` on a fixed set of broken programs: a null dereference, an illegal opcode, a divide by zero.
 
-The harness is headless QEMU on `build/doomkern.iso`, the same image `make test` boots. It injects the listing (a module, or a serial protocol once one exists), injects keys with the monitor, and reads the serial fault line. The screendump path is the one `scripts/boot_test.py` already uses.
+The harness is headless QEMU on `build/llm-unikernel.iso`, the same image `make test` boots. It injects the listing (a module, or a serial protocol once one exists), injects keys with the monitor, and reads the serial fault line. The screendump path is the one `scripts/boot_test.py` already uses.
 
 ## Tooling
 
@@ -88,6 +88,6 @@ uv sync
 
 `uv sync` on the committed `pyproject.toml` will pull a default torch build, which may be CPU-only. Install the CUDA build of torch that matches the driver WSL reports before a real run. Outputs go to `training/out/` and stay gitignored.
 
-Export, when there is a checkpoint worth exporting: the Hugging Face BF16 weights, then `llama.cpp`'s convert and quantize to Q8_0 GGUF, then the packer the inference phase adds. Point `DOOMKERN_MODEL_PATH` at that GGUF. The kernel still does not load it until phase 6.
+Export, when there is a checkpoint worth exporting: the Hugging Face BF16 weights, then `llama.cpp`'s convert and quantize to Q8_0 GGUF, then the packer the inference phase adds. Point `LLM_UNIKERNEL_MODEL_PATH` at that GGUF. The kernel still does not load it until phase 6.
 
 There is no trainer, no dataset writer, and no packer in this commit. Adding one is the work of roadmap phases 3, 5, and 7, in that order.

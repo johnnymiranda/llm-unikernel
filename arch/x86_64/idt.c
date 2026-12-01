@@ -84,7 +84,7 @@ void isr_dispatch(struct isr_frame *frame) {
     if (frame->vec == 14) {
         __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
     }
-    const char *msg = "\r\ndoomkern: exception ";
+    const char *msg = "\r\nllm-unikernel: exception ";
     while (*msg) {
         hal_serial_putc(*msg++);
     }

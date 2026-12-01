@@ -1,7 +1,7 @@
 [project]
-name = "doomkern-train"
+name = "llm-unikernel-train"
 version = "0.0.0"
-description = "Fine-tuning scaffold for the model that will emit doomkern's assembly dialect."
+description = "Fine-tuning scaffold for the model that will emit llm-unikernel's assembly dialect."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }

@@ -4,7 +4,7 @@
 
 static void prompt(void) {
     console_set_color(COL_AMBER);
-    console_write("doomkern> ");
+    console_write("llm-unikernel> ");
     console_set_color(COL_FG);
 }
 
