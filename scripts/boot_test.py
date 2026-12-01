@@ -86,6 +86,23 @@ def kvm_usable():
     return os.access("/dev/kvm", os.R_OK | os.W_OK)
 
 
+def pick_accel():
+    """BOOT_TEST_ACCEL=tcg forces the emulator, which is what CI runners
+    without /dev/kvm get. Otherwise KVM when it is writable."""
+    want = os.environ.get("BOOT_TEST_ACCEL", "")
+    if want:
+        return want
+    return "kvm" if kvm_usable() else "tcg"
+
+
+def tail(path, lines):
+    try:
+        with open(path, errors="replace") as f:
+            return "".join(f.readlines()[-lines:])
+    except OSError:
+        return ""
+
+
 def check_el_torito():
     """The ISO must carry both a BIOS and a UEFI El Torito boot entry."""
     out = subprocess.run(
@@ -103,12 +120,12 @@ def machine_args(profile, tag):
     """QEMU flags for a profile. pve-* mimic what qemu-server starts for a
     VM with ostype other, the CD-ROM on ide2, VGA std, and a blank scsi0
     ahead of the CD in the boot order."""
+    accel = pick_accel()
     if profile == "qemu":
         return [
-            "-machine", "pc", "-cpu", "qemu64", "-m", "512M", "-smp", "2",
+            "-machine", f"pc,accel={accel}", "-cpu", "qemu64", "-m", "512M", "-smp", "2",
             "-boot", "order=d", "-cdrom", ISO,
         ]
-    accel = "kvm" if kvm_usable() else "tcg"
     machine = "pc" if profile == "pve-i440fx" else "q35"
     blank = os.path.join(BUILD, f"blank-{tag}.qcow2")
     if os.path.exists(blank):
@@ -166,6 +183,10 @@ def boot(firmware, profile="qemu"):
         ])
 
     err_path = os.path.join(BUILD, f"qemu-{tag}.log")
+    trace_path = os.path.join(BUILD, f"trace-{tag}.log")
+    # Exceptions, resets, and guest errors. A triple fault shows up here as a
+    # CPU Reset right after the last exception, and -no-reboot then exits.
+    cmd.extend(["-d", "int,cpu_reset,guest_errors", "-D", trace_path])
     err_file = open(err_path, "w")
     proc = subprocess.Popen(cmd, stdout=err_file, stderr=subprocess.STDOUT)
     try:
@@ -187,7 +208,16 @@ def boot(firmware, profile="qemu"):
         if ser is None:
             raise SystemExit("serial socket never came up")
 
-        banner = wait_for(ser, "llm-unikernel> ", 90)
+        try:
+            banner = wait_for(ser, "llm-unikernel> ", 90)
+        except TimeoutError as exc:
+            time.sleep(0.5)
+            err_file.flush()
+            raise TimeoutError(
+                f"{tag} ({pick_accel()}): {exc}\n"
+                f"--- {err_path}\n{tail(err_path, 20)}"
+                f"--- {trace_path} (tail)\n{tail(trace_path, 80)}"
+            ) from None
         ser.sendall(b"status\r")
         after_status = wait_for(ser, "llm-unikernel> ", 10)
         text = (banner + after_status).decode(errors="replace")
