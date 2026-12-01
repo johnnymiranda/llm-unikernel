@@ -8,6 +8,10 @@ jobs:
   boot:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      # TCG enforces the guest CPU model (qemu64, x86-64-v2-AES), so code the
+      # model lacks faults here instead of slipping through on a host CPU.
+      BOOT_TEST_ACCEL: tcg
     steps:
       - uses: actions/checkout@v4
       - name: install build tools
@@ -22,6 +26,7 @@ jobs:
       - name: tool versions
         run: |
           gcc --version | head -1
+          gcc -Q --help=target | grep -E '^\s+-march='
           nasm -v
           ld -v
           qemu-system-x86_64 --version | head -1

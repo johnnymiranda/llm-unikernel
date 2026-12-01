@@ -20,9 +20,13 @@ ifeq ($(origin QEMU_DISPLAY), undefined)
   endif
 endif
 
+# Pin the baseline ISA. Some distro compilers default to x86-64-v3 and emit
+# BMI2/AVX2, which faults with #UD on QEMU's qemu64 and Proxmox's
+# x86-64-v2-AES CPU types before the IDT exists, so the guest triple faults.
 CFLAGS := -std=c11 -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
 	-fno-asynchronous-unwind-tables -fno-builtin -mno-red-zone \
-	-mgeneral-regs-only -m64 -Wall -Wextra -Werror -O2 \
+	-mgeneral-regs-only -m64 -march=x86-64 -mtune=generic \
+	-Wall -Wextra -Werror -O2 \
 	-I include -I arch/$(ARCH) -MMD -MP
 
 LDFLAGS := -nostdlib -static -z max-page-size=0x1000 \

@@ -106,7 +106,7 @@ qm set 9000 --ide2 local:iso/llm-unikernel.iso,media=cdrom
 qm start 9000
 ```
 
-`make test` and `make test-uefi` boot the ISO three ways each: plain QEMU, and two Proxmox-shaped VMs (i440fx and q35, the `x86-64-v2-AES` CPU flags, CD-ROM on ide2, VGA std, a blank scsi0 ahead of the CD). They use KVM when `/dev/kvm` is writable and TCG otherwise.
+`make test` and `make test-uefi` boot the ISO three ways each: plain QEMU, and two Proxmox-shaped VMs (i440fx and q35, the `x86-64-v2-AES` CPU flags, CD-ROM on ide2, VGA std, a blank scsi0 ahead of the CD). They use KVM when `/dev/kvm` is writable and TCG otherwise. `BOOT_TEST_ACCEL=tcg make test` forces the emulator, which is what CI runs; TCG enforces the guest CPU model strictly, so it catches instructions a real CPU under KVM would quietly run. Each boot writes QEMU's exception trace to `build/trace-*.log`.
 
 ## Layout
 
