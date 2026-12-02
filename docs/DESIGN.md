@@ -80,7 +80,20 @@ There is no filesystem in the early kernel, and there should not be one just to 
 
 Three ways in, in the order we will actually use them:
 
-1. **Multiboot2 module.** GRUB `module2`, or QEMU `-initrd` if a `-kernel` path is added later. Tag type 3 is already parsed into `boot_info.modules`. This is the right slot for Qwen3-0.6B Q8_0, about 610 MiB. Treat roughly 512 MiB as the comfortable ceiling for a module under SeaBIOS GRUB: the bootloader has to allocate the bytes in RAM it can address, and a multi-gigabyte module fails in boring ways. Measure it. If GRUB reports it is out of memory, stop. Do not pad the ISO with the weights.
+1. **Multiboot2 module.** GRUB `module2`, or QEMU `-initrd` if a `-kernel` path is added later. Tag type 3 is already parsed into `boot_info.modules`. This is the right slot for Qwen3-0.6B Q8_0, about 610 MiB. Measured, not assumed: `boot_test.py --module-mib N` boots a copy of the ISO with a stamped module, and the kernel checks the stamp on every 4 KiB page. In a 3 GiB guest under TCG, all of these loaded intact:
+
+   | Module | SeaBIOS: GRUB load, long mode | OVMF: GRUB load, long mode | Placed at (1 GiB run) |
+   | --- | --- | --- | --- |
+   | 64 MiB | 2.9 s, 3.3 s | 3.4 s, 5.5 s | |
+   | 640 MiB | 35.2 s, 35.5 s | 47.3 s, 50.1 s | |
+   | 1024 MiB | 45.4 s, 45.7 s | 55.4 s, 57.6 s | `0x12a000` (BIOS), `0x1780000` (UEFI) |
+
+   So the module path holds the 0.6B Q8_0 with room, on both firmwares. Two consequences for the phases that follow:
+
+   - GRUB puts the module right after the kernel image, so anything past about 1 GiB of module crosses `0x40000000`. Today that is only the identity map. When phase 4 remaps that gigabyte for the guest window, the kernel loses its identity view of those module bytes. Either the guest window moves (it is virtual, it does not have to sit inside the identity map), or the module is mapped at its own virtual range before the window exists.
+   - The Multiboot2 memory map reports module bytes as usable RAM (3071 of 3072 MiB in the run above). The phase-2 page allocator must carve out every module range, the kernel image, and the Multiboot info before it hands out a frame.
+
+   Do not pad the ISO with the weights. A ceiling above 1 GiB has not been measured.
 
 2. **NVDIMM**, for a blob past that ceiling. This is how the inspiration maps a 2.5 GiB Q8_0 file: a read-only `memory-backend-file` plus an `nvdimm` device, with `maxmem` large enough to cover RAM plus the device. The guest discovers the range from ACPI NFIT. Do not hardcode a guest physical address. Proxmox can pass the same device through `qm set <vmid> --args` once this exists. Phase 1 has no NFIT parser and no NVDIMM.
 
