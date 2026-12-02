@@ -1,8 +1,59 @@
 #include "bootinfo.h"
 #include "console.h"
 #include "hal.h"
+#include "string.h"
 
 const struct boot_info *g_boot;
+
+/* scripts/boot_test.py --module-mib builds a module with this name. Every
+   4 KiB page starts with the magic, its own page index, and the page count,
+   so a truncated, shifted, or partly loaded module fails on the first bad
+   page instead of looking fine because the first bytes are right. */
+#define TEST_MODULE_NAME "llm-unikernel-test"
+#define TEST_MODULE_MAGIC 0x0047504b554d4c4cull /* "LLMUKPG\0" little-endian */
+#define TEST_MODULE_PAGE 4096ull
+
+static void module_selftest(const struct boot_module *m) {
+    uint64_t bytes = m->end - m->start;
+    if (bytes == 0 || bytes % TEST_MODULE_PAGE != 0) {
+        console_set_color(COL_RED);
+        kprintf("modtest    FAIL size %llu is not a whole number of pages\n",
+                (unsigned long long)bytes);
+        console_set_color(COL_FG);
+        return;
+    }
+    uint64_t pages = bytes / TEST_MODULE_PAGE;
+    /* Modules sit below 4 GiB, inside the boot identity map. */
+    const uint8_t *base = (const uint8_t *)(uintptr_t)m->start;
+    for (uint64_t p = 0; p < pages; p++) {
+        const volatile uint64_t *hdr = (const volatile uint64_t *)(base + p * TEST_MODULE_PAGE);
+        if (hdr[0] != TEST_MODULE_MAGIC || hdr[1] != p || hdr[2] != pages) {
+            console_set_color(COL_RED);
+            kprintf("modtest    FAIL page %llu of %llu: magic 0x%llx index %llu count %llu\n",
+                    (unsigned long long)p, (unsigned long long)pages,
+                    (unsigned long long)hdr[0], (unsigned long long)hdr[1],
+                    (unsigned long long)hdr[2]);
+            console_set_color(COL_FG);
+            return;
+        }
+    }
+    console_set_color(COL_GOOD);
+    kprintf("modtest    ok %llu pages\n", (unsigned long long)pages);
+    console_set_color(COL_FG);
+}
+
+static void module_report(const struct boot_info *info) {
+    for (int i = 0; i < info->module_count; i++) {
+        const struct boot_module *m = &info->modules[i];
+        uint64_t bytes = m->end - m->start;
+        kprintf("module %d   %s  phys 0x%llx-0x%llx  %llu MiB\n", i, m->name,
+                (unsigned long long)m->start, (unsigned long long)m->end,
+                (unsigned long long)(bytes >> 20));
+        if (strcmp(m->name, TEST_MODULE_NAME) == 0) {
+            module_selftest(m);
+        }
+    }
+}
 
 void shell(void);
 
@@ -51,6 +102,7 @@ void kernel_main(const struct boot_info *info) {
     kprintf("memory     %llu MiB usable\n",
             (unsigned long long)(info->usable_bytes / (1024ull * 1024ull)));
     kprintf("modules    %d\n", info->module_count);
+    module_report(info);
     console_write("keyboard   ps/2 irq 1, scancode set 1; serial on com1\n");
     console_write("model      not loaded\n");
     console_putc('\n');

@@ -49,3 +49,41 @@ jobs:
             build/llm-unikernel.elf
             build/llm-unikernel.iso
           if-no-files-found: ignore
+
+  # Can GRUB hand the kernel a model-sized Multiboot2 module? 640 MiB is the
+  # Qwen3-0.6B Q8_0 GGUF. 1024 MiB looks for the ceiling. The kernel checks a
+  # stamp on every 4 KiB page, so a truncated or shifted module fails.
+  module:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        mib: [64, 640, 1024]
+        firmware: [bios, uefi]
+    env:
+      BOOT_TEST_ACCEL: tcg
+    steps:
+      - uses: actions/checkout@v4
+      - name: install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            nasm gcc make binutils \
+            grub-pc-bin grub-efi-amd64-bin grub-common \
+            xorriso mtools \
+            qemu-system-x86 qemu-utils ovmf \
+            python3
+      - name: build
+        run: make iso
+      - name: boot with a ${{ matrix.mib }} MiB module on ${{ matrix.firmware }}
+        run: python3 scripts/boot_test.py --firmware ${{ matrix.firmware }} --profile qemu --module-mib ${{ matrix.mib }}
+      - name: upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: module-${{ matrix.mib }}-${{ matrix.firmware }}
+          path: |
+            build/*.log
+            build/*.png
+          if-no-files-found: ignore

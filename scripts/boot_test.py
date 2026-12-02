@@ -17,8 +17,22 @@ ISO = os.path.join(BUILD, "llm-unikernel.iso")
 OVMF_CODE = "/usr/share/OVMF/OVMF_CODE_4M.fd"
 OVMF_VARS_SRC = "/usr/share/OVMF/OVMF_VARS_4M.fd"
 
+# --module-mib changes these: a bigger VM, a longer boot, and extra lines the
+# serial log must contain.
+MEM_OVERRIDE = None
+BOOT_TIMEOUT = 90
+MODULE_MIB = 0
+EXTRA_REQUIRED = []
 
-def wait_for(sock, needle, timeout):
+TEST_MODULE_NAME = "llm-unikernel-test"
+TEST_MODULE_MAGIC = b"LLMUKPG\0"
+TEST_MODULE_PAGE = 4096
+# GRUB prints these when it cannot load the kernel or a module. Fail at once
+# instead of waiting out the boot timeout.
+GRUB_FAILURES = (b"error: ", b"out of memory")
+
+
+def wait_for(sock, needle, timeout, fail=()):
     data = b""
     end = time.time() + timeout
     while time.time() < end:
@@ -30,10 +44,88 @@ def wait_for(sock, needle, timeout):
         if not chunk:
             raise TimeoutError(f"serial closed before {needle!r}; have {data!r}")
         data += chunk
+        for bad in fail:
+            if bad in data:
+                raise TimeoutError(f"saw {bad!r} while waiting for {needle!r}; have {data[-600:]!r}")
         if needle.encode() in data:
             return data
     tail = data[-400:]
     raise TimeoutError(f"timed out waiting for {needle!r}; have {tail!r}")
+
+
+def wait_seq(sock, needles, timeout, fail=()):
+    """Wait for each needle in order on one buffer, so a needle that arrives in
+    the same chunk as the previous one is not lost. Returns the bytes and the
+    seconds from the call to each needle."""
+    data = b""
+    pos = 0
+    start = time.time()
+    end = start + timeout
+    times = {}
+    for needle in needles:
+        want = needle.encode()
+        while data.find(want, pos) < 0:
+            if time.time() >= end:
+                raise TimeoutError(f"timed out waiting for {needle!r}; have {data[-600:]!r}")
+            sock.settimeout(max(0.1, end - time.time()))
+            try:
+                chunk = sock.recv(4096)
+            except socket.timeout:
+                continue
+            if not chunk:
+                raise TimeoutError(f"serial closed before {needle!r}; have {data[-600:]!r}")
+            data += chunk
+            for bad in fail:
+                if bad in data:
+                    raise TimeoutError(f"saw {bad!r} while waiting for {needle!r}; have {data[-600:]!r}")
+        pos = data.find(want, pos) + len(want)
+        times[needle] = time.time() - start
+    return data, times
+
+
+def write_test_module(path, mib):
+    """MiB of pages, each starting with magic, page index, page count."""
+    pages = mib * 1024 * 1024 // TEST_MODULE_PAGE
+    pad = b"\0" * (TEST_MODULE_PAGE - 24)
+    with open(path, "wb") as f:
+        for p in range(pages):
+            f.write(TEST_MODULE_MAGIC + struct.pack("<QQ", p, pages) + pad)
+
+
+def build_module_iso(mib):
+    """A copy of the phase-1 ISO with a module2 line and GRUB on COM1, so a
+    GRUB error shows up in the serial log."""
+    elf = os.path.join(BUILD, "llm-unikernel.elf")
+    if not os.path.exists(elf):
+        raise SystemExit(f"missing {elf}; run make iso")
+    work = os.path.join(BUILD, f"mod-{mib}")
+    isodir = os.path.join(work, "isodir")
+    if os.path.exists(work):
+        shutil.rmtree(work)
+    os.makedirs(os.path.join(isodir, "boot", "grub"))
+    shutil.copy(elf, os.path.join(isodir, "boot", "llm-unikernel.elf"))
+    write_test_module(os.path.join(isodir, "boot", "test.mod"), mib)
+    with open(os.path.join(isodir, "boot", "grub", "grub.cfg"), "w") as f:
+        f.write(
+            "set timeout=0\n"
+            "set default=0\n"
+            "serial --unit=0 --speed=115200\n"
+            "terminal_output --append serial\n"
+            "insmod all_video\n"
+            "set gfxpayload=1024x768x32\n"
+            "\n"
+            'menuentry "llm-unikernel module test" {\n'
+            "    multiboot2 /boot/llm-unikernel.elf\n"
+            f'    echo "grub: loading {mib} MiB module"\n'
+            f"    module2 /boot/test.mod {TEST_MODULE_NAME}\n"
+            '    echo "grub: module loaded"\n'
+            "    boot\n"
+            "}\n"
+        )
+    iso = os.path.join(BUILD, f"llm-unikernel-mod-{mib}.iso")
+    subprocess.run(["grub-mkrescue", "-o", iso, isodir], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return iso
 
 
 def mon_cmd(sock, cmd):
@@ -123,7 +215,7 @@ def machine_args(profile, tag):
     accel = pick_accel()
     if profile == "qemu":
         return [
-            "-machine", f"pc,accel={accel}", "-cpu", "qemu64", "-m", "512M", "-smp", "2",
+            "-machine", f"pc,accel={accel}", "-cpu", "qemu64", "-m", MEM_OVERRIDE or "512M", "-smp", "2",
             "-boot", "order=d", "-cdrom", ISO,
         ]
     machine = "pc" if profile == "pve-i440fx" else "q35"
@@ -134,7 +226,7 @@ def machine_args(profile, tag):
     return [
         "-machine", f"{machine},accel={accel}",
         "-cpu", PVE_V2_AES,
-        "-m", "2048M", "-smp", "1",
+        "-m", MEM_OVERRIDE or "2048M", "-smp", "1",
         "-boot", "menu=on,strict=on,reboot-timeout=1000",
         "-device", "usb-ehci,id=ehci",
         "-device", "usb-tablet,bus=ehci.0",
@@ -152,6 +244,8 @@ def machine_args(profile, tag):
 def boot(firmware, profile="qemu"):
     os.makedirs(BUILD, exist_ok=True)
     tag = firmware if profile == "qemu" else f"{firmware}-{profile}"
+    if MODULE_MIB:
+        tag = f"mod{MODULE_MIB}-{tag}"
     serial_path = os.path.join(BUILD, f"serial-{tag}.sock")
     mon_path = os.path.join(BUILD, f"mon-{tag}.sock")
     ppm_path = os.path.join(BUILD, f"boot-{tag}.ppm")
@@ -227,10 +321,13 @@ def boot(firmware, profile="qemu"):
             # Press a key while the kernel is still booting, before IRQ1 is
             # unmasked. A scancode left in the 8042 across the PIC remap must
             # not leave the keyboard dead.
-            banner = wait_for(ser, "llm-unikernel: long mode", 90)
+            needles = ["llm-unikernel: long mode"]
+            if MODULE_MIB:
+                needles = ["grub: loading", "grub: module loaded"] + needles
+            banner, times = wait_seq(ser, needles, BOOT_TIMEOUT, fail=GRUB_FAILURES)
             mon_cmd(mon, "sendkey x")
             if b"llm-unikernel> " not in banner:
-                banner += wait_for(ser, "llm-unikernel> ", 90)
+                banner += wait_for(ser, "llm-unikernel> ", BOOT_TIMEOUT)
         except TimeoutError as exc:
             time.sleep(0.5)
             err_file.flush()
@@ -281,7 +378,7 @@ def boot(firmware, profile="qemu"):
             "ps/2",
             "show this list",
             "pulse the 8042",
-        ]
+        ] + EXTRA_REQUIRED
         missing = [s for s in required if s not in text]
         if firmware == "bios" and "1024 x 768 x 32" not in text:
             missing.append("1024 x 768 x 32")
@@ -298,7 +395,12 @@ def boot(firmware, profile="qemu"):
         if max(sample) == min(sample):
             raise SystemExit(f"framebuffer looks blank ({w}x{h})")
         write_png(png_path, w, h, rgb)
-        print(f"{tag}: ok  fb {w}x{h}  log {log_path}  png {png_path}")
+        timing = ""
+        if MODULE_MIB:
+            load = times["grub: module loaded"] - times["grub: loading"]
+            timing = (f"  module {MODULE_MIB} MiB loaded by grub in {load:.1f}s,"
+                      f" long mode at {times['llm-unikernel: long mode']:.1f}s")
+        print(f"{tag}: ok  fb {w}x{h}{timing}  log {log_path}  png {png_path}")
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -310,7 +412,21 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--firmware", choices=("bios", "uefi"), default="bios")
     p.add_argument("--profile", choices=PROFILES + ("all",), default="all")
+    p.add_argument("--module-mib", type=int, default=0,
+                   help="boot a copy of the ISO with a GRUB module2 of this many MiB "
+                        "and check every page of it in the kernel")
+    p.add_argument("--mem", help="guest RAM, e.g. 3072M (default 512M/2048M by profile)")
     args = p.parse_args()
+    global ISO, MEM_OVERRIDE, BOOT_TIMEOUT, MODULE_MIB
+    MEM_OVERRIDE = args.mem
+    if args.module_mib:
+        MODULE_MIB = args.module_mib
+        ISO = build_module_iso(args.module_mib)
+        MEM_OVERRIDE = MEM_OVERRIDE or "3072M"
+        # GRUB reads the module through the firmware disk services, and TCG
+        # is slow at that. The point is to measure it, not to race it.
+        BOOT_TIMEOUT = 1800
+        EXTRA_REQUIRED.extend([f"modules    1", TEST_MODULE_NAME, "modtest    ok"])
     if not os.path.exists(ISO):
         raise SystemExit(f"missing {ISO}; run make iso")
     check_el_torito()
