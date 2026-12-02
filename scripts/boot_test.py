@@ -208,8 +208,19 @@ def boot(firmware, profile="qemu"):
         if ser is None:
             raise SystemExit("serial socket never came up")
 
-        mon = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        mon.connect(mon_path)
+        # QEMU creates the monitor socket only after the serial client connects.
+        mon = None
+        deadline = time.time() + 10
+        while mon is None and time.time() < deadline:
+            try:
+                mon = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                mon.connect(mon_path)
+            except OSError:
+                mon.close()
+                mon = None
+                time.sleep(0.02)
+        if mon is None:
+            raise SystemExit("monitor socket never came up")
         wait_for(mon, "(qemu)", 5)
 
         try:
