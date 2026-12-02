@@ -47,6 +47,9 @@ extern __pages_end
 _start:
     cli
     cld
+    ; Multiboot2 leaves ESP undefined, so take our own stack before the first
+    ; call. Zeroing .bss below clears this stack too; no frame is live then.
+    mov esp, stack_top
     mov [mb_magic], eax
     mov [mb_info], ebx
 
