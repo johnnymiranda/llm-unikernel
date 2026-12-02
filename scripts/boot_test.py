@@ -208,8 +208,18 @@ def boot(firmware, profile="qemu"):
         if ser is None:
             raise SystemExit("serial socket never came up")
 
+        mon = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        mon.connect(mon_path)
+        wait_for(mon, "(qemu)", 5)
+
         try:
-            banner = wait_for(ser, "llm-unikernel> ", 90)
+            # Press a key while the kernel is still booting, before IRQ1 is
+            # unmasked. A scancode left in the 8042 across the PIC remap must
+            # not leave the keyboard dead.
+            banner = wait_for(ser, "llm-unikernel: long mode", 90)
+            mon_cmd(mon, "sendkey x")
+            if b"llm-unikernel> " not in banner:
+                banner += wait_for(ser, "llm-unikernel> ", 90)
         except TimeoutError as exc:
             time.sleep(0.5)
             err_file.flush()
@@ -218,13 +228,17 @@ def boot(firmware, profile="qemu"):
                 f"--- {err_path}\n{tail(err_path, 20)}"
                 f"--- {trace_path} (tail)\n{tail(trace_path, 80)}"
             ) from None
+        # Enter on the PS/2 keyboard flushes the early key (or an empty line)
+        # and proves IRQ1 still fires.
+        mon_cmd(mon, "sendkey ret")
+        try:
+            banner += wait_for(ser, "llm-unikernel> ", 10)
+        except TimeoutError as exc:
+            raise TimeoutError(f"{tag}: ps/2 dead after a key pressed during boot: {exc}") from None
         ser.sendall(b"status\r")
         after_status = wait_for(ser, "llm-unikernel> ", 10)
         text = (banner + after_status).decode(errors="replace")
 
-        mon = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        mon.connect(mon_path)
-        wait_for(mon, "(qemu)", 5)
         for key in ("h", "e", "l", "p", "ret"):
             mon_cmd(mon, f"sendkey {key}")
             time.sleep(0.03)
