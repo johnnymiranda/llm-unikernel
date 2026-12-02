@@ -41,5 +41,6 @@ void pic_eoi(int irq) {
 void irq_init(void) {
     pic_remap();
     pit_init();
+    ps2_drain();
     __asm__ volatile("sti");
 }

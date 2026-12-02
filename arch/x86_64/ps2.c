@@ -30,6 +30,21 @@ void ps2_init(void) {
     extended = 0;
 }
 
+/* Read out whatever the 8042 is holding. IRQ1 is edge-triggered at the 8259,
+   and remapping the PIC forgets an edge that already happened, so a byte left
+   in the output buffer keeps the line high and the keyboard never interrupts
+   again. Call this after the remap and before sti. A missing 8042 reads 0xFF
+   and is left alone. */
+void ps2_drain(void) {
+    for (int i = 0; i < 64; i++) {
+        uint8_t status = inb(0x64);
+        if (status == 0xFF || (status & 0x01) == 0) {
+            return;
+        }
+        (void)inb(0x60);
+    }
+}
+
 void ps2_push_scancode(uint8_t sc) {
     uint32_t next = (head + 1u) % KB_CAP;
     if (next == tail) {

@@ -34,6 +34,7 @@ void serial_putc(char c);
 int serial_poll(void);
 
 void ps2_init(void);
+void ps2_drain(void);
 void ps2_push_scancode(uint8_t sc);
 int ps2_poll_ascii(void);
 
