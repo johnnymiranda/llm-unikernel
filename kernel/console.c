@@ -23,6 +23,10 @@ static int ready;
 static char cells[CON_ROWS][CON_COLS];
 static uint32_t cell_fg[CON_ROWS][CON_COLS];
 static int cursor_phase = -1;
+/* Cell the blinking cursor bar is painted on, or -1. Output moves col/row
+   without repainting that cell, so every write erases the bar first;
+   otherwise a newline or backspace leaves a stray bar behind. */
+static int cursor_r = -1, cursor_c = -1;
 
 static uint32_t pack(uint32_t rgb) {
     uint32_t r = (rgb >> 16) & 0xFFu;
@@ -89,6 +93,15 @@ static void paint_cell(int r, int c, int cursor) {
     if (cursor) {
         fill_rect(x, y + CELL_H - 3, CELL_W, 3, pack(COL_AMBER));
     }
+}
+
+static void cursor_hide(void) {
+    if (cursor_r >= 0) {
+        paint_cell(cursor_r, cursor_c, 0);
+    }
+    cursor_r = -1;
+    cursor_c = -1;
+    cursor_phase = -1;
 }
 
 static void paint_status(void) {
@@ -163,6 +176,8 @@ void console_clear(void) {
     col = 0;
     row = 0;
     cursor_phase = -1;
+    cursor_r = -1;
+    cursor_c = -1;
     for (int r = 0; r < CON_ROWS; r++) {
         memset(cells[r], ' ', CON_COLS);
         for (int c = 0; c < CON_COLS; c++) {
@@ -184,6 +199,9 @@ void console_set_color(uint32_t rgb) {
 void console_putc(char c) {
     if (c == '\r') {
         return;
+    }
+    if (ready) {
+        cursor_hide();
     }
     if (c == '\n') {
         hal_serial_putc('\r');
@@ -254,4 +272,6 @@ void console_blink(void) {
         c = cols - 1;
     }
     paint_cell(r, c, phase == 0);
+    cursor_r = r;
+    cursor_c = c;
 }

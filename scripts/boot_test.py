@@ -191,6 +191,25 @@ def write_png(path, w, h, rgb):
 PVE_V2_AES = "qemu64,+aes,+popcnt,+pni,+sse4.1,+sse4.2,+ssse3"
 PROFILES = ("qemu", "pve-i440fx", "pve-q35")
 
+# kernel/console.c geometry and include/console.h COL_AMBER. The blinking
+# cursor is an amber bar over the bottom 3 pixel rows of one cell.
+CON_ORIGIN_X, CON_ORIGIN_Y, CELL_W, CELL_H = 20, 44, 8, 16
+AMBER = bytes((0xF0, 0xA2, 0x02))
+
+
+def cursor_bars(w, h, rgb):
+    """Cells that carry a full cursor bar. Only the live cursor may, and it
+    blinks, so more than one means a bar was left behind when output moved."""
+    found = []
+    for r in range((h - CON_ORIGIN_Y - 8) // CELL_H):
+        for c in range((w - CON_ORIGIN_X * 2) // CELL_W):
+            x = CON_ORIGIN_X + c * CELL_W
+            y = CON_ORIGIN_Y + r * CELL_H
+            if all(rgb[((y + yy) * w + x) * 3:((y + yy) * w + x + CELL_W) * 3] == AMBER * CELL_W
+                   for yy in range(CELL_H - 3, CELL_H)):
+                found.append((r, c))
+    return found
+
 
 def kvm_usable():
     return os.access("/dev/kvm", os.R_OK | os.W_OK)
@@ -342,10 +361,14 @@ def boot(firmware, profile="qemu"):
             needles = ["llm-unikernel: long mode"]
             if MODULE_MIB:
                 needles = ["grub: loading", "grub: module loaded"] + needles
+            seq_start = time.time()
             banner, times = wait_seq(ser, needles, BOOT_TIMEOUT, fail=GRUB_FAILURES)
             mon_cmd(mon, "sendkey x")
             if b"llm-unikernel> " not in banner:
                 banner += wait_for(ser, "llm-unikernel> ", BOOT_TIMEOUT)
+            # QEMU holds the guest until the serial client connects, so this
+            # is close to power-on to prompt.
+            prompt_at = time.time() - seq_start
         except TimeoutError as exc:
             time.sleep(0.5)
             err_file.flush()
@@ -375,6 +398,14 @@ def boot(firmware, profile="qemu"):
             text += wait_for(ser, "llm-unikernel> ", 5).decode(errors="replace")
         except TimeoutError:
             pass
+
+        # Empty lines spread over more than one cursor blink period (0.6 s at
+        # 100 Hz), so at least one Enter lands while the bar is showing. A bar
+        # that is not erased on newline then stays behind on a prompt line.
+        for _ in range(6):
+            mon_cmd(mon, "sendkey ret")
+            time.sleep(0.15)
+        time.sleep(0.3)
 
         mon_cmd(mon, f"screendump {ppm_path}")
         time.sleep(0.2)
@@ -412,13 +443,17 @@ def boot(firmware, profile="qemu"):
         sample = rgb[::97]
         if max(sample) == min(sample):
             raise SystemExit(f"framebuffer looks blank ({w}x{h})")
+        bars = cursor_bars(w, h, rgb)
+        if len(bars) > 1:
+            write_png(png_path, w, h, rgb)
+            raise SystemExit(f"{tag}: cursor bar left behind; bars at (row, col) {bars}; see {png_path}")
         write_png(png_path, w, h, rgb)
-        timing = ""
+        timing = (f"  long mode at {times['llm-unikernel: long mode']:.2f}s,"
+                  f" prompt at {prompt_at:.2f}s")
         if MODULE_MIB:
             load = times["grub: module loaded"] - times["grub: loading"]
-            timing = (f"  module {MODULE_MIB} MiB loaded by grub in {load:.1f}s,"
-                      f" long mode at {times['llm-unikernel: long mode']:.1f}s")
-        print(f"{tag}: ok  fb {w}x{h}{timing}  log {log_path}  png {png_path}")
+            timing = f"  module {MODULE_MIB} MiB loaded by grub in {load:.1f}s," + timing[1:]
+        print(f"{tag} [{pick_accel()}]: ok  fb {w}x{h}{timing}  log {log_path}  png {png_path}")
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -434,6 +469,8 @@ def main():
                    help="boot a copy of the ISO with a GRUB module2 of this many MiB "
                         "and check every page of it in the kernel")
     p.add_argument("--mem", help="guest RAM, e.g. 3072M (default 512M/2048M by profile)")
+    p.add_argument("--clean", action="store_true",
+                   help="delete the module ISO and its staging tree afterwards")
     args = p.parse_args()
     global ISO, MEM_OVERRIDE, BOOT_TIMEOUT, MODULE_MIB
     MEM_OVERRIDE = args.mem
@@ -451,8 +488,15 @@ def main():
         raise SystemExit(f"missing {ISO}; run make iso")
     check_el_torito()
     profiles = PROFILES if args.profile == "all" else (args.profile,)
-    for profile in profiles:
-        boot(args.firmware, profile)
+    try:
+        for profile in profiles:
+            boot(args.firmware, profile)
+    finally:
+        if args.clean and MODULE_MIB:
+            # A 2 GiB module is about 4 GiB on disk with its ISO.
+            shutil.rmtree(os.path.join(BUILD, f"mod-{MODULE_MIB}"), ignore_errors=True)
+            if os.path.exists(ISO):
+                os.remove(ISO)
 
 
 if __name__ == "__main__":
