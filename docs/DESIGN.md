@@ -80,20 +80,25 @@ There is no filesystem in the early kernel, and there should not be one just to 
 
 Three ways in, in the order we will actually use them:
 
-1. **Multiboot2 module.** GRUB `module2`, or QEMU `-initrd` if a `-kernel` path is added later. Tag type 3 is already parsed into `boot_info.modules`. This is the right slot for Qwen3-0.6B Q8_0, about 610 MiB. Measured, not assumed: `boot_test.py --module-mib N` boots a copy of the ISO with a stamped module, and the kernel checks the stamp on every 4 KiB page. In a 3 GiB guest under TCG, all of these loaded intact:
+1. **Multiboot2 module.** GRUB `module2`, or QEMU `-initrd` if a `-kernel` path is added later. Tag type 3 is already parsed into `boot_info.modules`. This is the right slot for Qwen3-0.6B Q8_0, about 610 MiB. Measured, not assumed: `boot_test.py --module-mib N` boots a copy of the ISO with a stamped module, and the kernel checks the stamp on every 4 KiB page. CI runs this under TCG with guest RAM of the module size plus 2 GiB (at least 3 GiB). Load times vary by about a third between runs on shared runners; these are one run each:
 
-   | Module | SeaBIOS: GRUB load, long mode | OVMF: GRUB load, long mode | Placed at (1 GiB run) |
-   | --- | --- | --- | --- |
-   | 64 MiB | 2.9 s, 3.3 s | 3.4 s, 5.5 s | |
-   | 640 MiB | 35.2 s, 35.5 s | 47.3 s, 50.1 s | |
-   | 1024 MiB | 45.4 s, 45.7 s | 55.4 s, 57.6 s | `0x12a000` (BIOS), `0x1780000` (UEFI) |
+   | Module | SeaBIOS (GRUB i386-pc) | OVMF (GRUB x86_64-efi) |
+   | --- | --- | --- |
+   | 64 MiB | ok, 2.9 s | ok, 3.4 s |
+   | 640 MiB (Qwen3-0.6B Q8_0) | ok, 35.2 s | ok, 47.3 s |
+   | 1024 MiB | ok, 45.4 s | ok, 55.4 s |
+   | 1536 MiB | ok, 85.6 s | ok, 62.2 s |
+   | 2047 MiB | ok, 117.7 s | |
+   | 2048 MiB | **fails**: `error: premature end of file /boot/test.mod.` | ok, 109.7 s |
 
-   So the module path holds the 0.6B Q8_0 with room, on both firmwares. Two consequences for the phases that follow:
+   GRUB on BIOS cannot load a module of 2 GiB or more. It fails as a short read, not as out of memory, which fits a signed 32-bit read size in the i386-pc build (not confirmed in GRUB's source). The EFI build loads 2048 MiB. A 1 GiB module was placed at `0x12a000` (BIOS) and `0x1780000` (UEFI), right after the kernel.
+
+   So the module path holds the 0.6B Q8_0 with room on both firmwares. Anything at or past 2 GiB needs UEFI, a native EFI stub, or the NVDIMM path. Two consequences for the phases that follow:
 
    - GRUB puts the module right after the kernel image, so anything past about 1 GiB of module crosses `0x40000000`. Today that is only the identity map. When phase 4 remaps that gigabyte for the guest window, the kernel loses its identity view of those module bytes. Either the guest window moves (it is virtual, it does not have to sit inside the identity map), or the module is mapped at its own virtual range before the window exists.
-   - The Multiboot2 memory map reports module bytes as usable RAM (3071 of 3072 MiB in the run above). The phase-2 page allocator must carve out every module range, the kernel image, and the Multiboot info before it hands out a frame.
+   - The Multiboot2 memory map reports module bytes as usable RAM (3071 of 3072 MiB usable in the 1 GiB run). The phase-2 page allocator must carve out every module range, the kernel image, and the Multiboot info before it hands out a frame.
 
-   Do not pad the ISO with the weights. A ceiling above 1 GiB has not been measured.
+   Do not pad the ISO with the weights. Sizes above 2048 MiB have not been measured on UEFI.
 
 2. **NVDIMM**, for a blob past that ceiling. This is how the inspiration maps a 2.5 GiB Q8_0 file: a read-only `memory-backend-file` plus an `nvdimm` device, with `maxmem` large enough to cover RAM plus the device. The guest discovers the range from ACPI NFIT. Do not hardcode a guest physical address. Proxmox can pass the same device through `qm set <vmid> --args` once this exists. Phase 1 has no NFIT parser and no NVDIMM.
 
