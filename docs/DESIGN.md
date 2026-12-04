@@ -82,14 +82,16 @@ Three ways in, in the order we will actually use them:
 
 1. **Multiboot2 module.** GRUB `module2`, or QEMU `-initrd` if a `-kernel` path is added later. Tag type 3 is already parsed into `boot_info.modules`. This is the right slot for Qwen3-0.6B Q8_0, about 610 MiB. Measured, not assumed: `boot_test.py --module-mib N` boots a copy of the ISO with a stamped module, and the kernel checks the stamp on every 4 KiB page. CI runs this under TCG with guest RAM of the module size plus 2 GiB (at least 3 GiB). Load times vary by about a third between runs on shared runners; these are one run each:
 
-   | Module | SeaBIOS (GRUB i386-pc) | OVMF (GRUB x86_64-efi) |
-   | --- | --- | --- |
-   | 64 MiB | ok, 2.9 s | ok, 3.4 s |
-   | 640 MiB (Qwen3-0.6B Q8_0) | ok, 35.2 s | ok, 47.3 s |
-   | 1024 MiB | ok, 45.4 s | ok, 55.4 s |
-   | 1536 MiB | ok, 85.6 s | ok, 62.2 s |
-   | 2047 MiB | ok, 117.7 s | |
-   | 2048 MiB | **fails**: `error: premature end of file /boot/test.mod.` | ok, 109.7 s |
+   | Module | SeaBIOS, TCG (CI) | SeaBIOS, KVM | OVMF, TCG (CI) | OVMF, KVM |
+   | --- | --- | --- | --- | --- |
+   | 64 MiB | ok, 2.9 s | ok, 4.1 s | ok, 3.4 s | ok, 3.9 s |
+   | 640 MiB (Qwen3-0.6B Q8_0) | ok, 35.2 s | ok, 41.2 s | ok, 47.3 s | ok, 38.4 s |
+   | 1024 MiB | ok, 45.4 s | ok, 66.1 s | ok, 55.4 s | ok, 61.6 s |
+   | 1536 MiB | ok, 85.6 s | ok, 99.3 s | ok, 62.2 s | ok, 92.1 s |
+   | 2047 MiB | ok, 117.7 s | ok, 132.2 s | | |
+   | 2048 MiB | **fails**: `error: premature end of file /boot/test.mod.` | not run | ok, 109.7 s | ok, 123.1 s |
+
+   The KVM columns are `scripts/pve-kvm-test.sh` on a Ryzen 7 3800X Proxmox node, guest in plain QEMU (`--profile qemu`), the time between GRUB's "loading" and "loaded" echoes. KVM does not make the module load faster: both firmwares read the CD-ROM a sector at a time through port I/O, and under KVM every port access is a VM exit to QEMU, which costs about what TCG spends emulating it. The load runs at about 16 MiB/s either way. The kernel itself reaches the prompt 0.24 s after power-on (SeaBIOS, KVM) when there is no module. So GRUB is the slow part of boot with a model, and the fix is not a faster CPU: load the weights with a DMA-capable driver (virtio-blk, NVMe) or through NVDIMM, below.
 
    GRUB on BIOS cannot load a module of 2 GiB or more. It fails as a short read, not as out of memory, which fits a signed 32-bit read size in the i386-pc build (not confirmed in GRUB's source). The EFI build loads 2048 MiB. A 1 GiB module was placed at `0x12a000` (BIOS) and `0x1780000` (UEFI), right after the kernel.
 

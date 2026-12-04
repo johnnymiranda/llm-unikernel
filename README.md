@@ -108,6 +108,10 @@ qm start 9000
 
 `make test` and `make test-uefi` boot the ISO three ways each: plain QEMU, and two Proxmox-shaped VMs (i440fx and q35, the `x86-64-v2-AES` CPU flags, CD-ROM on ide2, VGA std, a blank scsi0 ahead of the CD). They use KVM when `/dev/kvm` is writable and TCG otherwise. `BOOT_TEST_ACCEL=tcg make test` forces the emulator, which is what CI runs; TCG enforces the guest CPU model strictly, so it catches instructions a real CPU under KVM would quietly run. Each boot writes QEMU's exception trace to `build/trace-*.log`.
 
+### KVM on the Proxmox node
+
+`scripts/pve-kvm-test.sh` runs the same boot and module tests with KVM on real hardware, so load times sit next to the TCG numbers from CI. It copies the working tree (uncommitted changes included) into a container on the node that has `/dev/kvm`, runs `scripts/kvm-test.sh` there, and copies the logs and screenshots back to `build/pve-kvm/`. Set `PVE_HOST` and `PVE_TEST_CT` in `proxmox.local.conf`; the script header has the one-time container setup. `KVM_TEST_MODULES="64 640"` picks module sizes, and `KVM_TEST_MODULES=` skips them. `scripts/kvm-test.sh` runs on any Linux host with a writable `/dev/kvm`, and it fails instead of falling back to TCG.
+
 ## Layout
 
 | Path | What |
@@ -118,6 +122,8 @@ qm start 9000
 | `docs/TRAINING.md` | Fine-tune plan for one 32 GB GPU |
 | `training/` | `pyproject.toml` only |
 | `scripts/boot_test.py` | The QEMU test `make test` runs |
+| `scripts/kvm-test.sh` | Boot and module tests with KVM required |
+| `scripts/pve-kvm-test.sh` | Runs `kvm-test.sh` in a Proxmox container |
 
 ## License
 
