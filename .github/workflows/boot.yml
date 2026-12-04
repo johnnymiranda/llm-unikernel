@@ -61,6 +61,14 @@ jobs:
       matrix:
         mib: [64, 640, 1024, 1536, 2048]
         firmware: [bios, uefi]
+        # GRUB i386-pc stops at 2 GiB: "premature end of file" on a 2048 MiB
+        # module, which x86_64-efi loads. 2047 MiB holds the BIOS edge instead.
+        exclude:
+          - mib: 2048
+            firmware: bios
+        include:
+          - mib: 2047
+            firmware: bios
     env:
       BOOT_TEST_ACCEL: tcg
     steps:
