@@ -422,7 +422,9 @@ def main():
     if args.module_mib:
         MODULE_MIB = args.module_mib
         ISO = build_module_iso(args.module_mib)
-        MEM_OVERRIDE = MEM_OVERRIDE or "3072M"
+        # Room for the module plus the kernel, GRUB, and firmware. GRUB keeps
+        # modules below 4 GiB, so past about 3 GiB more RAM does not help.
+        MEM_OVERRIDE = MEM_OVERRIDE or f"{max(3072, args.module_mib + 2048)}M"
         # GRUB reads the module through the firmware disk services, and TCG
         # is slow at that. The point is to measure it, not to race it.
         BOOT_TIMEOUT = 1800

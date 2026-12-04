@@ -51,7 +51,7 @@ jobs:
           if-no-files-found: ignore
 
   # Can GRUB hand the kernel a model-sized Multiboot2 module? 640 MiB is the
-  # Qwen3-0.6B Q8_0 GGUF. 1024 MiB looks for the ceiling. The kernel checks a
+  # Qwen3-0.6B Q8_0 GGUF. 2048 MiB is about Qwen3-1.7B Q8_0. The kernel checks a
   # stamp on every 4 KiB page, so a truncated or shifted module fails.
   module:
     runs-on: ubuntu-latest
@@ -59,7 +59,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mib: [64, 640, 1024]
+        mib: [64, 640, 1024, 2048]
         firmware: [bios, uefi]
     env:
       BOOT_TEST_ACCEL: tcg
