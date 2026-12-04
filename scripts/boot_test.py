@@ -32,6 +32,22 @@ TEST_MODULE_PAGE = 4096
 GRUB_FAILURES = (b"error: ", b"out of memory")
 
 
+def drain_after_failure(sock, data, seconds=2.0):
+    """After a GRUB error shows up, keep reading briefly so the report has the
+    whole message, not the first few bytes of it."""
+    end = time.time() + seconds
+    while time.time() < end and b"\n" not in data[data.rfind(b"error"):]:
+        sock.settimeout(max(0.1, end - time.time()))
+        try:
+            chunk = sock.recv(4096)
+        except socket.timeout:
+            continue
+        if not chunk:
+            break
+        data += chunk
+    return data
+
+
 def wait_for(sock, needle, timeout, fail=()):
     data = b""
     end = time.time() + timeout
@@ -46,6 +62,7 @@ def wait_for(sock, needle, timeout, fail=()):
         data += chunk
         for bad in fail:
             if bad in data:
+                data = drain_after_failure(sock, data)
                 raise TimeoutError(f"saw {bad!r} while waiting for {needle!r}; have {data[-600:]!r}")
         if needle.encode() in data:
             return data
@@ -77,6 +94,7 @@ def wait_seq(sock, needles, timeout, fail=()):
             data += chunk
             for bad in fail:
                 if bad in data:
+                    data = drain_after_failure(sock, data)
                     raise TimeoutError(f"saw {bad!r} while waiting for {needle!r}; have {data[-600:]!r}")
         pos = data.find(want, pos) + len(want)
         times[needle] = time.time() - start
