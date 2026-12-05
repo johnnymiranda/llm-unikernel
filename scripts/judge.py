@@ -110,15 +110,19 @@ def judge_loop(vm, listing, frames=300):
     return parse_report(text)
 
 
-def judge_pong_live(vm, listing, spec):
-    loaded = vm.load(listing)
-    if "loaded" not in loaded:
-        rep = parse_report(loaded)
-        rep["smoke_ok"] = False
-        rep["detail"] = "load did not return"
-        return rep
-    vm.start_run()
-    pending = vm.pump(0.35)
+def judge_pong_live(vm, listing, spec, builtin=None):
+    if builtin:
+        vm.start_builtin(builtin)
+        pending = vm.pump(0.35)
+    else:
+        loaded = vm.load(listing)
+        if "loaded" not in loaded:
+            rep = parse_report(loaded)
+            rep["smoke_ok"] = False
+            rep["detail"] = "load did not return"
+            return rep
+        vm.start_run()
+        pending = vm.pump(0.35)
     early = parse_report(pending.decode(errors="replace"))
     if early["exit"] == "asm" or (b"asm " in pending and b"guest-exit" not in pending):
         text = vm.release(pending)

@@ -6,6 +6,7 @@ BOOT_TEST_ACCEL is set (CI forces tcg).
 """
 
 import os
+import re
 import socket
 import subprocess
 import tempfile
@@ -86,22 +87,65 @@ class GuestVM:
         self._send(self.ser, line.encode() + b"\r")
         return self._until(self.ser, "llm-unikernel> ", timeout).decode(errors="replace")
 
+    def _drain(self):
+        """Drop bytes already queued, so a stale prompt cannot end the next wait."""
+        self.ser.settimeout(0.05)
+        try:
+            while self.ser.recv(1 << 16):
+                pass
+        except socket.timeout:
+            pass
+
     def _send_paced(self, data):
-        """8 bytes a burst. A 16550 FIFO is 16 bytes and one line of pong is
-        longer than that, so a single sendall drops bytes under TCG."""
+        """8 bytes, then 8 ms. A 16550 FIFO is 16 bytes. On a slow TCG runner
+        the guest may not drain it inside 2 ms, and qemu drops the overrun."""
         for i in range(0, len(data), 8):
             self._send(self.ser, data[i:i + 8])
-            time.sleep(0.002)
+            time.sleep(0.008)
 
     def load(self, listing):
-        self._send_paced(b"load\r")
-        time.sleep(0.02)
-        for line in listing.split("\n"):
-            if line.endswith("\r"):
-                line = line[:-1]
-            self._send_paced(line.encode() + b"\r")
-        self._send_paced(b".end\r")
-        return self._until(self.ser, "llm-unikernel> ", 60).decode(errors="replace")
+        lines = listing.split("\n")
+        text = ""
+        for _ in range(3):
+            self._drain()
+            self._send_paced(b"load\r")
+            time.sleep(0.05)
+            for line in lines:
+                if line.endswith("\r"):
+                    line = line[:-1]
+                self._send_paced(line.encode() + b"\r")
+            self._send_paced(b".end\r")
+            text = self._until(self.ser, "llm-unikernel> ", 90).decode(errors="replace")
+            got = re.search(r"loaded\s+(\d+) lines", text)
+            if got and int(got.group(1)) == len(lines):
+                return text
+        return text
+
+    def run_line(self, command, timeout=60):
+        """Run program user. Returns the serial text through the next prompt.
+
+        A guest that actually runs prints guest-exit and waits for a key.
+        An assemble error returns to the prompt immediately.
+        """
+        self._send(self.ser, command.encode() + b"\r")
+        data = b""
+        end = time.time() + timeout
+        dismissed = False
+        while b"llm-unikernel> " not in data:
+            self.ser.settimeout(max(0.05, min(1.0, end - time.time())))
+            try:
+                chunk = self.ser.recv(1 << 16)
+            except socket.timeout:
+                if time.time() > end:
+                    raise TimeoutError(data.decode(errors="replace")[-800:])
+                continue
+            if not chunk:
+                raise EOFError(data.decode(errors="replace")[-800:])
+            data += chunk
+            if b"guest-exit: press a key" in data and not dismissed:
+                self.sendkey("spc")
+                dismissed = True
+        return data.decode(errors="replace")
 
     def run(self, frames=0, timeout=60):
         """Run program user. Returns the serial text through the next prompt.
@@ -110,31 +154,26 @@ class GuestVM:
         An assemble error returns to the prompt immediately.
         """
         if frames:
-            self._send(self.ser, f"runframes {frames} user\r".encode())
-        else:
-            self._send(self.ser, b"run user\r")
-        data = b""
-        end = time.time() + timeout
-        while b"llm-unikernel> " not in data:
-            self.ser.settimeout(max(0.05, min(1.0, end - time.time())))
-            try:
-                chunk = self.ser.recv(1 << 16)
-            except socket.timeout:
-                if time.time() > end:
-                    raise TimeoutError(data.decode(errors="replace")[-800:])
-                # Still drawing. The caller may screendump between polls;
-                # this method is the blocking form.
-                continue
-            if not chunk:
-                raise EOFError(data.decode(errors="replace")[-800:])
-            data += chunk
-            if b"guest-exit: press a key" in data and b"llm-unikernel> " not in data:
-                self.sendkey("spc")
-        return data.decode(errors="replace")
+            return self.run_line(f"runframes {frames} user", timeout)
+        return self.run_line("run user", timeout)
+
+    def run_builtin(self, name, frames=0, timeout=60):
+        """Run a program already linked into the image. No UART listing."""
+        if frames:
+            return self.run_line(f"runframes {frames} {name}", timeout)
+        if name == "pong":
+            return self.run_line("pong", timeout)
+        return self.run_line(f"run {name}", timeout)
 
     def start_run(self):
         """Begin `run user` and return control while the guest is on screen."""
         self._send(self.ser, b"run user\r")
+
+    def start_builtin(self, name):
+        if name == "pong":
+            self._send(self.ser, b"pong\r")
+        else:
+            self._send(self.ser, f"run {name}\r".encode())
 
     def pump(self, seconds):
         """Read serial for up to `seconds`, stopping early on guest-exit or the prompt."""
