@@ -15,5 +15,8 @@ void model_test(const char *arg);
 void model_agent(void);
 void model_toolcall(const char *json);
 void model_agentprompt(void);
+/* Called while the top-level shell waits for a key: computes the agent's
+   system prompt a few tokens at a time, so `agent` starts at once. */
+void model_idle(void);
 
 #endif

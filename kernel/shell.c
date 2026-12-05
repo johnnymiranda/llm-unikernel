@@ -155,12 +155,17 @@ static void run_command(char *line) {
 
 /* Read one line with echo, backspace, and the blinking cursor. Returns its
    length, or -1 if Esc was pressed on an empty line. */
+static int top_level;
+
 int shell_readline(char *line, int cap) {
     int n = 0;
     static int skip_lf;
     for (;;) {
         int c = hal_poll_char();
         if (c < 0) {
+            if (top_level) {
+                model_idle();
+            }
             console_blink();
             __asm__ volatile("pause");
             continue;
@@ -201,7 +206,10 @@ void shell(void) {
     static char line[1024];
     for (;;) {
         prompt();
-        if (shell_readline(line, sizeof line) >= 0) {
+        top_level = 1;
+        int n = shell_readline(line, sizeof line);
+        top_level = 0;
+        if (n >= 0) {
             run_command(line);
         }
     }

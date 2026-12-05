@@ -9,6 +9,8 @@
 #include "console.h"
 #include "hal.h"
 #include "llm.h"
+#include "asm.h"
+#include "json.h"
 #include "mem.h"
 #include "string.h"
 #include "tools.h"
@@ -22,6 +24,7 @@ static uint32_t special_id[NSPECIAL];
 static const char *why = "no module named model";
 static const struct boot_module *mod;
 static uint32_t pos; /* tokens in the KV cache */
+static int kv_dirty; /* something other than the agent warm-up wrote the KV cache */
 static uint32_t temp_milli = 700, top_k = 20, top_p_milli = 800; /* Qwen3's non-thinking defaults */
 static uint64_t rng;
 static char status_text[64];
@@ -200,6 +203,7 @@ static int feed(const uint32_t *ids, int n) {
     if (pos + (uint32_t)n > llm_ctx_len(M)) {
         return -1;
     }
+    kv_dirty = 1;
     llm_prefill(M, ids, (uint32_t)n, pos);
     pos += (uint32_t)n;
     return 0;
@@ -375,6 +379,7 @@ static int generate(struct calls *calls) {
             stopped = 2;
             break;
         }
+        kv_dirty = 1;
         llm_forward(M, tok, pos++);
     }
     last_made = made;
@@ -507,12 +512,17 @@ void model_test(const char *arg) {
         int32_t lm;
         uint32_t tok = llm_argmax(M, &lm);
         kprintf(" %u:%d", tok, lm);
+        kv_dirty = 1;
         llm_forward(M, tok, pos++);
     }
     console_putc('\n');
 }
 
 /* ------------------------------------------------------------ agent */
+
+#define SNAP_CAP 2048
+static void *snap_buf;
+static uint32_t snap_ids[SNAP_CAP], snap_n;
 
 static const char *const AGENT_TEXT =
     "You are an assistant running inside llm-unikernel, a small x86-64 kernel with no "
@@ -526,10 +536,10 @@ static const char *const AGENT_TEXT =
     "start:\n    mov rax, rdi\n    add rax, rsi\n    mov rdi, rax\n    call halt_guest\n\n"
     "Give define_tool examples, a list of [a, b, c, expected], so a wrong tool is caught. "
     "If define_tool returns an error, fix the listing and call define_tool again. "
-    "Report the result the tool returned, not your own arithmetic. "
+    "Report the result the tool returned, not your own arithmetic. Answer the user in plain "
+    "sentences; JSON belongs only inside <tool_call></tool_call>. "
     "When the user tells you something about themselves (their name, what they like) or asks "
-    "you to remember something, call remember with a short note, for example "
-    "{\"note\": \"The user's name is Ada.\"}. Your notes carry into later conversations; "
+    "you to remember something, call remember with a short note in the third person. Your notes carry into later conversations; "
     "when the user asks about themselves (\"what's my name?\", \"who am I?\"), answer "
     "from your notes; if no note tells you, say you do not know yet. You can rewrite your own standing "
     "instructions with set_instructions. You can read the C and "
@@ -571,13 +581,13 @@ static void agent_system_text(char *buf, uint32_t cap) {
    ones the model has defined so far. The model's own notes and instructions
    are its words, and tool schemas are data: neither may smuggle in template
    tokens, so only the fixed frame is template text. */
-static int agent_system(void) {
-    static uint32_t ids[8192];
+/* The agent's system prompt as token ids. */
+static int agent_prompt_ids(struct seq *s_) {
     static char self[4096];
-    struct seq s = {ids, 0, 8192};
+    struct seq s = *s_;
+    s.n = 0;
     tools_schema(schema, sizeof schema);
     tools_self(self, sizeof self);
-    pos = 0;
     tmpl(&s, "<|im_start|>system\n");
     tmpl(&s, AGENT_TEXT);
     tmpl(&s, "\n\n# Tools\n\nYou may call one or more functions to assist with the user query."
@@ -591,10 +601,87 @@ static int agent_system(void) {
        reads what is closest. */
     plain(&s, self);
     tmpl(&s, "<|im_end|>\n");
+    return s.n;
+}
+
+/* Keys and values of the system prompt, kept between conversations. */
+static uint32_t warm_n; /* positions of the prompt the warm-up has computed */
+static int warm_done;
+
+static void snap_alloc(void) {
+    if (!snap_buf && llm_ctx_len(M) >= SNAP_CAP) {
+        snap_buf = page_alloc((llm_kv_bytes(M, SNAP_CAP) + PAGE_SIZE - 1) / PAGE_SIZE);
+    }
+}
+
+void model_idle(void) {
+    static uint32_t ids[SNAP_CAP + 64];
+    static int n;
+    if (!M || warm_done) {
+        return;
+    }
+    snap_alloc();
+    if (!snap_buf) {
+        warm_done = 1;
+        return;
+    }
+    if (n == 0) {
+        struct seq s = {ids, 0, SNAP_CAP + 64};
+        n = agent_prompt_ids(&s);
+        if (n > SNAP_CAP || snap_n) {
+            warm_done = 1; /* too long, or agent already ran and saved it */
+            return;
+        }
+    }
+    if (kv_dirty && warm_n) {
+        llm_kv_copy(M, snap_buf, SNAP_CAP, 0, warm_n, 1); /* ask or chat ran meanwhile */
+    }
+    kv_dirty = 0;
+    uint32_t k = (uint32_t)n - warm_n < 8 ? (uint32_t)n - warm_n : 8;
+    llm_prefill(M, ids + warm_n, k, warm_n);
+    llm_kv_copy(M, snap_buf, SNAP_CAP, warm_n, warm_n + k, 0);
+    memcpy(snap_ids + warm_n, ids + warm_n, k * sizeof ids[0]);
+    warm_n += k;
+    snap_n = warm_n;
+    if (warm_n == (uint32_t)n) {
+        warm_done = 1;
+    }
+}
+
+static int agent_system(void) {
+    static uint32_t ids[8192];
+    struct seq s = {ids, 0, 8192};
+    s.n = agent_prompt_ids(&s);
+    warm_done = 1;
+    kv_dirty = 1;
+    /* The prompt barely changes between conversations, so its keys and
+       values are kept: restore the longest saved prefix (a memcpy) and
+       prefill only the rest, at least one token. */
+    uint32_t same = 0;
+    snap_alloc();
+    if (snap_buf) {
+        while (same < snap_n && same + 1 < (uint32_t)s.n && snap_ids[same] == ids[same]) {
+            same++;
+        }
+        llm_kv_copy(M, snap_buf, SNAP_CAP, 0, same, 1);
+    }
+    pos = same;
+    struct seq rest = {ids + same, s.n - (int)same, 0};
     console_set_color(COL_DIM);
-    kprintf("system prompt: %d tokens, %d tools of its own\n", s.n, tools_count());
+    kprintf("system prompt: %d tokens (%u kept from last time), %d tools of its own\n", s.n, same,
+            tools_count());
     console_set_color(COL_FG);
-    return prefill(&s);
+    if (prefill(&rest) != 0) {
+        return -1;
+    }
+    if (snap_buf && (uint32_t)s.n <= SNAP_CAP) {
+        llm_kv_copy(M, snap_buf, SNAP_CAP, same, (uint32_t)s.n, 0);
+        memcpy(snap_ids, ids, (size_t)s.n * sizeof ids[0]);
+        snap_n = (uint32_t)s.n;
+    } else {
+        snap_n = 0;
+    }
+    return 0;
 }
 
 void model_agentprompt(void) {
@@ -613,7 +700,123 @@ void model_agentprompt(void) {
     }
 }
 
+static void hex2(uint8_t b) {
+    console_putc("0123456789abcdef"[b >> 4]);
+    console_putc("0123456789abcdef"[b & 15]);
+}
+
+/* The line a failure names ("line 8: ..."), or 0. */
+static uint32_t failed_line(const char *result) {
+    const char *p = strstr_(result, "line ");
+    uint32_t n = 0;
+    if (!p) {
+        return 0;
+    }
+    for (p += 5; *p >= '0' && *p <= '9'; p++) {
+        n = n * 10 + (uint32_t)(*p - '0');
+    }
+    return n;
+}
+
+/* define_tool, shown as the build it is: the listing the model wrote, line
+   by line, beside the machine code each line assembles to, then its
+   examples, then what the kernel made of it. */
+static int show_define(const char *json, const char *result) {
+    static char listing[4096];
+    static uint8_t code[4096], data[4096];
+    static struct asm_line lt[512];
+    static struct asm_out out;
+    struct json_val call, args, v;
+    char name[40], desc[120];
+    if (json_value(json, (uint32_t)strlen(json), &call) != 0 ||
+        json_get(&call, "arguments", &args) != 0 || json_get(&args, "listing", &v) != 0 ||
+        json_string(&v, listing, sizeof listing) <= 0) {
+        return -1;
+    }
+    name[0] = desc[0] = 0;
+    if (json_get(&args, "name", &v) == 0) {
+        json_string(&v, name, sizeof name);
+    }
+    if (json_get(&args, "description", &v) == 0) {
+        json_string(&v, desc, sizeof desc);
+    }
+    memset(&out, 0, sizeof out);
+    out.code = code;
+    out.code_cap = sizeof code;
+    out.data = data;
+    out.data_cap = sizeof data;
+    out.lines = lt;
+    out.lines_cap = 512;
+    asm_assemble(listing, &out); /* for display; define_tool did the real build */
+    uint32_t fault = strncmp(result, "error", 5) == 0 ? failed_line(result) : 0;
+    console_set_color(COL_AMBER);
+    kprintf("tool>  define_tool  ");
+    console_set_color(COL_FG);
+    kprintf("%s", name);
+    console_set_color(COL_DIM);
+    kprintf("  %s\n", desc);
+    const char *p = listing;
+    for (uint32_t ln = 1; *p && ln <= 48; ln++) {
+        const char *e = p;
+        while (*e && *e != '\n') {
+            e++;
+        }
+        int bad = out.err_line == (int)ln || fault == ln;
+        console_set_color(COL_DIM);
+        kprintf("       %2u  ", ln);
+        console_set_color(bad ? COL_RED : COL_FG);
+        int w = 0;
+        for (const char *c = p; c < e && w < 40; c++, w++) {
+            console_putc(*c == '\t' ? ' ' : *c);
+        }
+        for (; w < 40; w++) {
+            console_putc(' ');
+        }
+        console_set_color(COL_DIM);
+        for (uint32_t i = 0; i < out.nlines; i++) {
+            if (lt[i].line == ln) {
+                for (uint32_t b = 0; b < lt[i].len && b < 12; b++) {
+                    hex2(code[lt[i].off + b]);
+                    console_putc(' ');
+                }
+            }
+        }
+        if (bad && out.err_line == (int)ln) {
+            console_set_color(COL_RED);
+            kprintf(" <- %s", out.err);
+        } else if (bad) {
+            console_set_color(COL_RED);
+            console_write(" <- failed here");
+        }
+        console_putc('\n');
+        p = *e ? e + 1 : e;
+    }
+    console_set_color(COL_DIM);
+    if (out.err_line == 0) {
+        kprintf("           %u bytes of x86-64", out.code_len);
+    }
+    if (json_get(&args, "examples", &v) == 0) {
+        struct json_val row, cell;
+        console_write(out.err_line == 0 ? "   examples " : "           examples ");
+        for (uint32_t i = 0; i < 8 && json_index(&v, i, &row) == 0; i++) {
+            int64_t x[4] = {0, 0, 0, 0};
+            for (uint32_t k = 0; k < 4; k++) {
+                if (json_index(&row, k, &cell) == 0) {
+                    json_int(&cell, &x[k]);
+                }
+            }
+            kprintf(" (%lld,%lld,%lld)->%lld", (long long)x[0], (long long)x[1], (long long)x[2],
+                    (long long)x[3]);
+        }
+    }
+    console_putc('\n');
+    return 0;
+}
+
 static void show_call(const char *name, const char *json, const char *result) {
+    if (strcmp(name, "define_tool") == 0 && show_define(json, result) == 0) {
+        goto verdict;
+    }
     console_set_color(COL_AMBER);
     kprintf("tool>  %s", name[0] ? name : "?");
     console_set_color(COL_DIM);
@@ -631,6 +834,7 @@ static void show_call(const char *name, const char *json, const char *result) {
         console_write("...");
     }
     console_putc('\n');
+verdict:
     console_set_color(strncmp(result, "error", 5) == 0 ? COL_RED : COL_GOOD);
     int lines = 0;
     console_write("       ");
@@ -788,14 +992,31 @@ static int note_from(const char *text, char *note, uint32_t cap) {
             k++;
         }
         name[k] = 0;
-        if (name[0] >= 'a' && name[0] <= 'z') {
-            name[0] = (char)(name[0] - 32);
-        }
-        /* "I'm fine", "I am going": only a capitalised word is a name */
-        if (n[0] < 'A' || n[0] > 'Z') {
-            if (i != 0 && i != 1) {
+        /* "I'm fine", "I am going home": after I'm / I am, a lower-case word
+           is a name only if it ends the message ("i am john"). */
+        if ((n[0] < 'A' || n[0] > 'Z') && i != 0 && i != 1) {
+            const char *e = n + k;
+            while (*e == ' ' || *e == '.' || *e == '!' || *e == ',') {
+                e++;
+            }
+            static const char *const not_names[] = {"fine", "good", "ok", "okay", "here", "back",
+                                                    "ready", "done", "sure", "tired", "new", "well",
+                                                    "great", "sorry", "lost", "confused", "bored"};
+            int common = 0;
+            for (unsigned w = 0; w < sizeof not_names / sizeof not_names[0]; w++) {
+                if (strcmp(name, not_names[w]) == 0) {
+                    common = 1;
+                }
+            }
+            if (*e || common) {
                 continue;
             }
+            if (name[0] >= 'a' && name[0] <= 'z') {
+                name[0] = (char)(name[0] - 32);
+            }
+        }
+        if (name[0] >= 'a' && name[0] <= 'z') {
+            name[0] = (char)(name[0] - 32);
         }
         copy_str(note, cap, "The user's name is ", name);
         copy_str(note + strlen(note), cap - strlen(note), ".", 0);
@@ -818,6 +1039,8 @@ static int note_from(const char *text, char *note, uint32_t cap) {
 /* The model is small and often answers "my name is John" without calling
    remember. Then the kernel saves the note through the same tool, shown on
    screen, so it is still there after /reset. */
+static char last_reply[2048];
+
 static void remember_fallback(const char *text) {
     char note[200], esc[420], call[480], result[256], name[32];
     if (turn_remembered || !note_from(text, note, sizeof note)) {
@@ -835,9 +1058,70 @@ static void remember_fallback(const char *text) {
 static void agent_turn(const char *text) {
     uint32_t saved = temp_milli;
     turn_remembered = 0;
+    last_reply[0] = 0;
     agent_turn_rounds(text);
     temp_milli = saved;
     remember_fallback(text);
+}
+
+/* The model sometimes writes a call without the <tool_call> tags: a bare
+   {"name": ..., "arguments": {...}} in its reply. That is a call; run it. */
+static void untagged_call(struct calls *c) {
+    for (const char *p = c->reply; *p; p++) {
+        struct json_val obj, nm, args;
+        char name[40];
+        if (*p != '{' || json_value(p, (uint32_t)strlen(p), &obj) != 0) {
+            continue;
+        }
+        if (json_get(&obj, "name", &nm) == 0 && json_string(&nm, name, sizeof name) > 0 &&
+            json_get(&obj, "arguments", &args) == 0 && args.p[0] == '{' && obj.len < CALL_CAP) {
+            memcpy(c->text[0], obj.p, obj.len);
+            c->text[0][obj.len] = 0;
+            c->len[0] = obj.len;
+            c->n = 1;
+            return;
+        }
+        p += obj.len - 1;
+    }
+}
+
+/* One tool call from the model, with the agent's own rules around the
+   registry: a note about the user is kept in the third person (a note
+   reading "I am John" is later read as the model's own name), standing
+   instructions change only when the user asked for that, and after a saved
+   note the model is told to answer instead of reaching for more tools. */
+static void agent_call(const char *user, const char *json, uint32_t len, char *result,
+                       uint32_t cap, char *name, uint32_t name_cap) {
+    static char fixed[CALL_CAP + 256];
+    struct json_val call, nm, args, v;
+    char tool[32], note[200], esc[420];
+    tool[0] = 0;
+    if (json_value(json, len, &call) == 0 && json_get(&call, "name", &nm) == 0) {
+        json_string(&nm, tool, sizeof tool);
+    }
+    if (strcmp(tool, "set_instructions") == 0 && !find_ci(user, "instruction")) {
+        copy_str(name, name_cap, "set_instructions", 0);
+        copy_str(result, cap,
+                 "error: not done. set_instructions rewrites your standing instructions; use it only "
+                 "when the user asks you to change your instructions. answer the user instead.", 0);
+        return;
+    }
+    if (strcmp(tool, "remember") == 0 && json_get(&call, "arguments", &args) == 0 &&
+        json_get(&args, "note", &v) == 0 && json_string(&v, note, sizeof note) > 0) {
+        char third[200];
+        if (note_from(note, third, sizeof third) && strncmp(third, "The user's name", 15) == 0) {
+            json_escape(esc, sizeof esc, third);
+            copy_str(fixed, sizeof fixed, "{\"name\": \"remember\", \"arguments\": {\"note\": \"", esc);
+            copy_str(fixed + strlen(fixed), sizeof fixed - strlen(fixed), "\"}}", 0);
+            json = fixed;
+            len = (uint32_t)strlen(fixed);
+        }
+    }
+    tools_call(json, len, result, cap, name, name_cap);
+    if (strcmp(tool, "remember") == 0 && strncmp(result, "saved", 5) == 0) {
+        copy_str(result + strlen(result), cap - (uint32_t)strlen(result),
+                 ". no more tool calls are needed: answer the user in one short sentence.", 0);
+    }
 }
 
 static void agent_turn_rounds(const char *text) {
@@ -864,7 +1148,11 @@ static void agent_turn_rounds(const char *text) {
         int stopped = generate(&calls);
         console_putc('\n');
         stats(stopped);
+        if (!stopped && calls.n == 0) {
+            untagged_call(&calls);
+        }
         if (stopped || calls.n == 0) {
+            copy_str(last_reply, sizeof last_reply, calls.reply, 0);
             if (!stopped) {
                 tl_emit(calls.reply);
             }
@@ -890,7 +1178,7 @@ static void agent_turn_rounds(const char *text) {
                 copy_str(result + strlen(result), sizeof result - strlen(result),
                          "\nchange the listing before calling define_tool again.", 0);
             } else {
-                tools_call(calls.text[i], calls.len[i], result, sizeof result, name, sizeof name);
+                agent_call(text, calls.text[i], calls.len[i], result, sizeof result, name, sizeof name);
             }
             if (strcmp(name, "remember") == 0 && strncmp(result, "saved", 5) == 0) {
                 turn_remembered = 1;

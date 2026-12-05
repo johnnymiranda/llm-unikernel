@@ -84,12 +84,15 @@ jobs:
         mib: [64, 640, 1024, 1536, 2048]
         firmware: [bios, uefi]
         # GRUB i386-pc stops at 2 GiB: "premature end of file" on a 2048 MiB
-        # module, which x86_64-efi loads. 2047 MiB holds the BIOS edge instead.
+        # module, which x86_64-efi loads. Below that, the BIOS edge moves with
+        # the kernel image (GRUB's heap sits above kernel + module): 2047 MiB
+        # broke GRUB ("free magic is broken") once the image passed ~450 KB.
+        # 2000 MiB holds the edge with room, and covers Qwen3-1.7B (1852 MiB).
         exclude:
           - mib: 2048
             firmware: bios
         include:
-          - mib: 2047
+          - mib: 2000
             firmware: bios
     env:
       BOOT_TEST_ACCEL: tcg

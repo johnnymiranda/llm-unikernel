@@ -106,7 +106,11 @@ static void add_hole(uint64_t base, uint64_t length, const char *name) {
     nholes++;
 }
 
+#define MAX_HIGH 16
+
 void mem_init(const struct boot_info *info) {
+    struct range high[MAX_HIGH];
+    int nhigh = 0;
     nfree = 0;
     nholes = 0;
     for (int i = 0; i < info->reserved_count; i++) {
@@ -132,11 +136,10 @@ void mem_init(const struct boot_info *info) {
         if (end > HIGH_LIMIT) {
             uint64_t hb = base > HIGH_LIMIT ? base : HIGH_LIMIT;
             uint64_t he = end > HAL_MAP_LIMIT ? HAL_MAP_LIMIT : end;
-            if (he > hb && hal_map_ram(hb, he - hb) == 0) {
-                add_free(hb, he);
-                if (he > mapped_limit) {
-                    mapped_limit = he;
-                }
+            if (he > hb && nhigh < MAX_HIGH) {
+                high[nhigh].base = hb; /* mapped below, once low pages exist */
+                high[nhigh].end = he;
+                nhigh++;
             }
             end = HIGH_LIMIT;
         }
@@ -152,6 +155,28 @@ void mem_init(const struct boot_info *info) {
     }
     for (int i = 0; i < nholes; i++) {
         carve(holes[i].base, holes[i].end);
+    }
+    /* RAM above 4 GiB: its page directories come from the low free list,
+       which exists now. */
+    for (int i = 0; i < nhigh; i++) {
+        if (hal_map_ram(high[i].base, high[i].end - high[i].base) == 0) {
+            add_free(high[i].base, high[i].end);
+            if (high[i].end > mapped_limit) {
+                mapped_limit = high[i].end;
+            }
+        }
+    }
+    if (nhigh) {
+        /* the same reserved ranges and holes, now that high RAM is listed */
+        for (int i = 0; i < info->mem_count; i++) {
+            const struct mem_region *r = &info->mem[i];
+            if (r->type != 1) {
+                carve(align_down(r->base, PAGE_SIZE), align_up(r->base + r->length, PAGE_SIZE));
+            }
+        }
+        for (int i = 0; i < nholes; i++) {
+            carve(holes[i].base, holes[i].end);
+        }
     }
 }
 

@@ -645,3 +645,30 @@ uint32_t llm_sample(struct llm *m, uint32_t temp_milli, uint32_t top_k, uint32_t
     }
     return idx[keep - 1];
 }
+
+uint64_t llm_kv_bytes(const struct llm *m, uint32_t cap) {
+    uint64_t kv_dim = (uint64_t)m->h->n_kv_heads * m->h->head_dim;
+    return 2ull * m->h->n_layers * cap * kv_dim * sizeof(uint16_t);
+}
+
+void llm_kv_copy(struct llm *m, void *buf, uint32_t cap, uint32_t from, uint32_t to, int into_model) {
+    uint64_t kv_dim = (uint64_t)m->h->n_kv_heads * m->h->head_dim;
+    if (to > cap || to > m->ctx || from >= to) {
+        return;
+    }
+    uint16_t *b = buf;
+    uint64_t rows = (uint64_t)(to - from) * kv_dim * sizeof(uint16_t);
+    for (uint32_t l = 0; l < m->h->n_layers; l++) {
+        uint16_t *mk = m->kcache + ((uint64_t)l * m->ctx + from) * kv_dim;
+        uint16_t *mv = m->vcache + ((uint64_t)l * m->ctx + from) * kv_dim;
+        uint16_t *bk = b + ((uint64_t)l * cap + from) * kv_dim;
+        uint16_t *bv = b + ((uint64_t)(m->h->n_layers + l) * cap + from) * kv_dim;
+        if (into_model) {
+            memcpy(mk, bk, rows);
+            memcpy(mv, bv, rows);
+        } else {
+            memcpy(bk, mk, rows);
+            memcpy(bv, mv, rows);
+        }
+    }
+}

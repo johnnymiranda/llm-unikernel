@@ -324,7 +324,7 @@ global spare_pd
 pml4:     resq 512
 pdpt:     resq 512
 pd:       resq 512 * 4
-spare_pd: resq 512 * 60   ; arch/x86_64/paging.c SPARE_PDS
+spare_pd: resq 512 * 4
 
 section .bss nobits align=16
 global stack_bottom

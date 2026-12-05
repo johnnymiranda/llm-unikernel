@@ -90,6 +90,11 @@ void llm_forward(struct llm *m, uint32_t token, uint32_t pos);
    prompt reads each weight once per batch; logits for the last token. Gives
    the same logits as n llm_forward calls. */
 void llm_prefill(struct llm *m, const uint32_t *ids, uint32_t n, uint32_t pos);
+/* A saved stretch of the KV cache: positions [from, to) copied between the
+   model and buf, which holds cap positions (llm_kv_bytes(m, cap) bytes).
+   Restoring a prompt's keys and values is a memcpy, not a prefill. */
+uint64_t llm_kv_bytes(const struct llm *m, uint32_t cap);
+void llm_kv_copy(struct llm *m, void *buf, uint32_t cap, uint32_t from, uint32_t to, int into_model);
 /* Pick the next token from the last logits. temp_milli 0 is greedy;
    otherwise temperature temp_milli/1000 with top-k and top-p
    (top_p_milli/1000). rng is a caller-owned xorshift state. */
