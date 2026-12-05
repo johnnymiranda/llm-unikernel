@@ -105,7 +105,7 @@ $(ISO): $(ELF) boot/grub/grub.cfg
 # about a minute over i440fx IDE.
 MODEL_GGUF ?= models/Qwen3-0.6B-Q8_0.gguf
 MODEL_BIN ?= $(BUILD)/model.bin
-MODEL_ISO := $(BUILD)/llm-unikernel-model.iso
+MODEL_ISO ?= $(BUILD)/llm-unikernel-model.iso
 
 model-bin: $(MODEL_BIN)
 
@@ -133,11 +133,12 @@ $(BUILD)/host/llm_host: $(LLM_SRCS) tools/llm_host.c include/llm.h kernel/llm/ll
 		-I include -I kernel/llm -o $@ $(LLM_SRCS) tools/llm_host.c
 
 # The engine in the kernel against the engine on the host, on a tiny random
-# model: no download, fast enough for CI under TCG.
+# model: no download, fast enough for CI under TCG. Its ISO has its own name
+# so it never replaces the real model's.
 test-llm: $(BUILD)/host/llm_host $(ELF)
 	python3 tools/pack_model.py --synthetic $(BUILD)/tiny.bin
 	$(BUILD)/host/llm_host $(BUILD)/tiny.bin prefillcheck 70
-	$(MAKE) iso-model MODEL_BIN=$(BUILD)/tiny.bin MODEL_GGUF=
+	$(MAKE) iso-model MODEL_BIN=$(BUILD)/tiny.bin MODEL_GGUF= MODEL_ISO=$(BUILD)/llm-unikernel-tiny.iso
 	python3 scripts/llm_test.py
 
 efi: $(EFI)

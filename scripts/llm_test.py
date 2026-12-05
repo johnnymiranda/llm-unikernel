@@ -9,7 +9,7 @@ the kernel side: SSE/AVX enabled, the module bound, the KV cache allocated,
 and the engine's arithmetic unchanged by the freestanding build. The
 engine itself is checked against llama.cpp on the real model (docs/DESIGN.md).
 
-Needs make iso-model MODEL_BIN=build/tiny.bin and build/host/llm_host.
+Needs build/llm-unikernel-tiny.iso (make test-llm builds it) and build/host/llm_host.
 Under TCG it uses -cpu max, which has AVX2 and FMA.
 """
 
@@ -22,7 +22,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(ROOT, "build")
 TINY = os.path.join(BUILD, "tiny.bin")
-ISO = os.path.join(BUILD, "llm-unikernel-model.iso")
+ISO = os.path.join(BUILD, "llm-unikernel-tiny.iso")
 IDS = "1,2,3,256,257,40,41,42"
 STEPS = 24
 
