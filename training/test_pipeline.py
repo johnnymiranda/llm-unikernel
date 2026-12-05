@@ -111,6 +111,17 @@ def test_export_and_pack():
     print(r.stdout.strip())
 
 
+def test_parse_generation():
+    out = "prompt 1\ngen 9\ntext start:\n    call halt_guest\nprefill 4 tok 1.0 tok/s, decode 1 tok 1.0 tok/s\nstop im_end\n"
+    text, stop, rate = dialect.parse_generation(out)
+    if stop != "im_end" or "halt_guest" not in text or not rate.startswith("prefill"):
+        fail(f"parse_generation: {text!r} {stop!r} {rate!r}")
+    text, stop, _rate = dialect.parse_generation("\ntext abc\nprefill 1\n")
+    if stop != "cap" or text != "abc":
+        fail(f"missing stop should be a cap: {text!r} {stop!r}")
+    print("generation stop ok")
+
+
 def test_extract():
     text = "Sure.\nstart:\n    mov rdi, 1\n    call halt_guest\n"
     got = dialect.extract_listing(text)
@@ -279,6 +290,7 @@ def main():
     test_leak_detects()
     test_semantic_color_plant()
     test_phrase_boundary()
+    test_parse_generation()
     test_extract()
     test_assemble_and_mutate()
     test_export_and_pack()

@@ -64,16 +64,18 @@ int main(int argc, char **argv) {
     struct llm_alloc a = {xalloc, xfree};
     struct llm *m;
     const char *why;
-    /* Clamped to the rope table. 2048 matches a 4 GiB guest's context. */
-    if (llm_open(&m, img, st.st_size, 2048, 0, &a, &why) != 0) {
+    /* Clamped to the rope table. 4096 is what a 4 GiB guest keeps: the KV
+       cache is f16, so that context costs what 2048 floats used to. */
+#define HOST_CTX 4096
+    if (llm_open(&m, img, st.st_size, HOST_CTX, 0, &a, &why) != 0) {
         fprintf(stderr, "llm_open: %s\n", why);
         return 1;
     }
     const struct llm_header *h = llm_info(m);
-    static uint32_t ids[4096];
+    static uint32_t ids[HOST_CTX];
     int n = 0;
     if (strcmp(argv[2], "tokenize") == 0) {
-        n = llm_encode(m, argv[3], ids, 4096);
+        n = llm_encode(m, argv[3], ids, HOST_CTX);
         for (int i = 0; i < n; i++) {
             printf("%u%s", ids[i], i + 1 < n ? " " : "\n");
         }
@@ -179,19 +181,43 @@ int main(int argc, char **argv) {
     uint32_t temp_milli = sample && argc > 5 ? (uint32_t)atoi(argv[5]) : 0;
     uint64_t rng = (uint64_t)time(0) ^ (uint64_t)getpid() << 17;
     if (strcmp(argv[2], "generate") == 0 || sample) {
+        if (n >= HOST_CTX) {
+            fprintf(stderr, "prompt does not fit in %d tokens\n", HOST_CTX);
+            return 1;
+        }
         ids[n++] = h->tok_im_start;
-        n += llm_encode(m, "user\n", ids + n, 4096 - n);
-        n += llm_encode(m, argv[3], ids + n, 4096 - n);
+        n += llm_encode(m, "user\n", ids + n, HOST_CTX - n);
+        n += llm_encode(m, argv[3], ids + n, HOST_CTX - n);
+        if (n >= HOST_CTX) {
+            fprintf(stderr, "prompt does not fit in %d tokens\n", HOST_CTX);
+            return 1;
+        }
         ids[n++] = h->tok_im_end;
-        n += llm_encode(m, "\n", ids + n, 4096 - n);
+        n += llm_encode(m, "\n", ids + n, HOST_CTX - n);
+        if (n >= HOST_CTX) {
+            fprintf(stderr, "prompt does not fit in %d tokens\n", HOST_CTX);
+            return 1;
+        }
         ids[n++] = h->tok_im_start;
-        n += llm_encode(m, "assistant\n", ids + n, 4096 - n);
+        n += llm_encode(m, "assistant\n", ids + n, HOST_CTX - n);
+        if (n >= HOST_CTX) {
+            fprintf(stderr, "prompt does not fit in %d tokens\n", HOST_CTX);
+            return 1;
+        }
         ids[n++] = h->tok_think;
-        n += llm_encode(m, "\n\n", ids + n, 4096 - n);
+        n += llm_encode(m, "\n\n", ids + n, HOST_CTX - n);
+        if (n >= HOST_CTX) {
+            fprintf(stderr, "prompt does not fit in %d tokens\n", HOST_CTX);
+            return 1;
+        }
         ids[n++] = h->tok_think_end;
-        n += llm_encode(m, "\n\n", ids + n, 4096 - n);
+        n += llm_encode(m, "\n\n", ids + n, HOST_CTX - n);
     } else {
         for (char *p = argv[3]; *p;) {
+            if (n >= HOST_CTX) {
+                fprintf(stderr, "prompt does not fit in %d tokens\n", HOST_CTX);
+                return 1;
+            }
             ids[n++] = (uint32_t)strtoul(p, &p, 10);
             if (*p == ',') {
                 p++;
@@ -207,9 +233,17 @@ int main(int argc, char **argv) {
     llm_prefill(m, ids, (uint32_t)n, 0);
     double t1 = now();
     int pos = n;
+    if (pos > (int)llm_ctx_len(m)) {
+        fprintf(stderr, "prompt %d tokens exceeds context %u\n", pos, llm_ctx_len(m));
+        return 1;
+    }
     printf("gen");
     fflush(stdout);
+    const char *why_stop = "cap";
     for (int s = 0; s < steps; s++) {
+        if (pos >= (int)llm_ctx_len(m) || pos >= HOST_CTX) {
+            break;
+        }
         int32_t lm = 0;
         uint32_t tok = sample ? llm_sample(m, temp_milli, 20, 800, &rng) : llm_argmax(m, &lm);
         if (getenv("LLM_MARGIN")) {
@@ -224,11 +258,17 @@ int main(int argc, char **argv) {
             printf(" %u", tok);
         }
         fflush(stdout);
-        if (tok == h->tok_im_end || tok == h->tok_endoftext) {
+        if (tok == h->tok_im_end) {
+            why_stop = "im_end";
             break;
         }
-        llm_forward(m, tok, pos++);
-        ids[pos - 1] = tok;
+        if (tok == h->tok_endoftext) {
+            why_stop = "eot";
+            break;
+        }
+        llm_forward(m, tok, (uint32_t)pos);
+        ids[pos] = tok;
+        pos++;
     }
     double t2 = now();
     printf("\ntext ");
@@ -238,7 +278,8 @@ int main(int argc, char **argv) {
         fwrite(b, 1, len, stdout);
     }
     printf("\nprefill %d tok %.1f tok/s, decode %d tok %.1f tok/s\n", n, n / (t1 - t0), pos - n,
-           (pos - n) / (t2 - t1));
+           (pos - n) / (t2 - t1 > 0 ? t2 - t1 : 1));
+    printf("stop %s\n", why_stop);
     llm_close(m);
     return 0;
 }

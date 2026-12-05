@@ -126,7 +126,7 @@ The block family is Qwen3: RMSNorm, grouped-query attention, SwiGLU. Qwen3-0.6B 
 
 AVX2, FMA, and F16C are the fast path, turned on later: clear `CR0.EM` and `CR0.TS`, set `CR0.MP` and `CR0.NE`, set `CR4.OSFXSR`, `CR4.OSXMMEXCPT`, and `CR4.OSXSAVE`, then set `XCR0`. Phase 1 is compiled with `-mgeneral-regs-only` and does not touch XMM. One core first. SMP matmul is an optimization after the results match a host reference. The inspiration's ~37 tok/s decode is a hand-scheduled NASM kernel on a large EPYC. A C kernel on QEMU TCG will not post that number. On a host with AVX2, the same order of magnitude is the goal.
 
-RAM: the 0.6B Q8_0 weights are about 610 MiB, and a short assembly context does not need the model's 32k window. Cap the context (2k is plenty for a game listing) and a 2 GiB VM holds it. A 1.7B Q8_0 is around 2 GiB of weights and wants 4–8 GiB. A 7B model makes CPU decode in this kernel worse and does not fix a missing ABI. Don't plan one.
+RAM: the 0.6B Q8_0 weights are about 610 MiB. The context cap is the rope table, 4096, which holds a full Pong listing plus the chat prefix. A 2 GiB VM holds the weights. A 1.7B Q8_0 is around 2 GiB of weights and wants 4–8 GiB. A 7B model makes CPU decode in this kernel worse and does not fix a missing ABI. Don't plan one.
 
 ## Inference
 
@@ -134,9 +134,9 @@ RAM: the 0.6B Q8_0 weights are about 610 MiB, and a short assembly context does 
 
 - **Weights in place.** The image is a boot module; nothing is copied. Each matrix product quantizes the activations to Q8 per 32-block (scale rounded to fp16, as GGML does) and runs AVX2 integer dot products: `|x|` is computed once per activation, so a weight block costs one `sign`, one `maddubs`, one `madd`, a convert, and an FMA. Decode goes one weight row at a time with two accumulators, which keeps the hardware prefetcher on one sequential stream (16.4 GB/s of weights from one core; four rows per pass managed 11.8, and software prefetch made every variant slower).
 - **Batched prefill.** A prompt goes through in batches of 32 tokens, so each weight row is fetched from memory once per batch and reused from L1; four tokens share each weight-block load. Every token keeps decode's accumulation order, so a batch produces bit-identical logits to one token at a time (`llm_host prefillcheck`, also in `make test-llm`). SiLU and the softmax use an eight-lane `exp` that matches the scalar one bit for bit.
-- **The block.** RMSNorm, Q/K/V, per-head RMSNorm on Q and K (Qwen3's `q_norm`/`k_norm`), NeoX RoPE from the table, grouped-query attention (16 query heads over 8 KV heads) with an f32 KV cache, output projection, SwiGLU. Tied embeddings are the output head.
+- **The block.** RMSNorm, Q/K/V, per-head RMSNorm on Q and K (Qwen3's `q_norm`/`k_norm`), NeoX RoPE from the table, grouped-query attention (16 query heads over 8 KV heads) with an f16 KV cache, output projection, SwiGLU. Tied embeddings are the output head.
 - **Tokenizer.** Qwen2's byte-level BPE: the pre-tokenizer regex done as hand-written rules (UTF-8 bytes count as letters), then merges by rank through a binary search of the merge table.
-- **Context.** Chosen at boot from free memory, up to the RoPE table (4096): a 4 GiB VM gets 2048 positions and a 448 MiB KV cache. The allocator only hands out memory below 4 GiB for now, so RAM above that is unused.
+- **Context.** Chosen at boot from free memory, up to the RoPE table (4096). The cache stores f16, so 4096 positions cost the 448 MiB that 2048 floats used to, and a 4 GiB VM gets the full 4096. The allocator only hands out memory below 4 GiB for now, so RAM above that is unused.
 
 Checked three ways:
 

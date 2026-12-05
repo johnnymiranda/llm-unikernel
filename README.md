@@ -40,12 +40,12 @@ scripts/fetch-model.sh   # models/Qwen3-0.6B-Q8_0.gguf, about 610 MiB
 make iso-model           # packs it (needs python3-numpy) into build/llm-unikernel-model.iso
 ```
 
-Boot that ISO with at least 2 GiB of RAM (4 GiB gives a 2048-token context) on a CPU with AVX2 and FMA. On Proxmox: machine `q35` (the module loads in about a second over AHCI, against a minute over i440fx IDE), CPU type `host`, the ISO on `ide2`. Then, at the prompt:
+Boot that ISO with at least 2 GiB of RAM (4 GiB gives a 4096-token context) on a CPU with AVX2 and FMA. On Proxmox: machine `q35` (the module loads in about a second over AHCI, against a minute over i440fx IDE), CPU type `host`, the ISO on `ide2`. Then, at the prompt:
 
 ```
 llm-unikernel> ask What is the capital of France?
 The capital of France is Paris.
-[prefill 24 tok, 71.87 tok/s, decode 7 tok, 23.35 tok/s, ctx 32/2048]
+[prefill 24 tok, 71.87 tok/s, decode 7 tok, 23.35 tok/s, ctx 32/4096]
 llm-unikernel> chat
 you> ...
 ```

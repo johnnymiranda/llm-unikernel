@@ -333,7 +333,7 @@ def emit(path, shape, tokens, types, merges, weights):
     g.add("qwen3.feed_forward_length", V_U32, shape["hidden"])
     g.add("qwen3.rope.freq_base", V_F32, shape["rope_theta"])
     g.add("qwen3.attention.layer_norm_rms_epsilon", V_F32, shape["rms_eps"])
-    g.add("qwen3.context_length", V_U32, 2048)
+    g.add("qwen3.context_length", V_U32, 4096)
     g.add("tokenizer.ggml.model", V_STR, "gpt2")
     g.add("tokenizer.ggml.tokens", V_ARR, (V_STR, tokens))
     g.add("tokenizer.ggml.token_type", V_ARR, (V_U32, [int(t) for t in types]))
