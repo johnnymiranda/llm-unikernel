@@ -697,7 +697,44 @@ static void tl_emit(const char *reply) {
     hal_serial_putc('\n');
 }
 
+/* A small model at low temperature tends to send a call that just failed
+   again, word for word, until the rounds run out. The loop refuses an exact
+   repeat of a failed call (saying so), and after a failure it samples the
+   retry at a temperature of at least RETRY_TEMP, so the next attempt can
+   differ. */
+#define RETRY_TEMP 700
+
+static uint64_t fnv(const char *p, uint32_t n) {
+    uint64_t h = 1469598103934665603ull;
+    for (uint32_t i = 0; i < n; i++) {
+        h = (h ^ (uint8_t)p[i]) * 1099511628211ull;
+    }
+    return h;
+}
+
+static void copy_str(char *dst, uint32_t cap, const char *a, const char *b) {
+    uint32_t k = 0;
+    for (; *a && k + 1 < cap; a++) {
+        dst[k++] = *a;
+    }
+    for (; b && *b && *b != '\n' && k + 1 < cap; b++) {
+        dst[k++] = *b;
+    }
+    dst[k] = 0;
+}
+
+static void agent_turn_rounds(const char *text);
+
 static void agent_turn(const char *text) {
+    uint32_t saved = temp_milli;
+    agent_turn_rounds(text);
+    temp_milli = saved;
+}
+
+static void agent_turn_rounds(const char *text) {
+    static uint64_t failed[AGENT_ROUNDS * 8];
+    static char failed_why[AGENT_ROUNDS * 8][160];
+    int nfailed = 0;
     static uint32_t ids[16384];
     static struct calls calls;
     static char result[8192];
@@ -726,9 +763,35 @@ static void agent_turn(const char *text) {
         }
         s.n = 0;
         tmpl(&s, "\n<|im_start|>user");
+        int any_failed = 0;
         for (int i = 0; i < calls.n; i++) {
             char name[32];
-            tools_call(calls.text[i], calls.len[i], result, sizeof result, name, sizeof name);
+            uint64_t h = fnv(calls.text[i], calls.len[i]);
+            int seen = -1;
+            for (int k = 0; k < nfailed; k++) {
+                if (failed[k] == h) {
+                    seen = k;
+                }
+            }
+            if (seen >= 0) {
+                copy_str(name, sizeof name, "repeat", 0);
+                copy_str(result, sizeof result,
+                         "error: this is the same call that already failed, unchanged. it failed "
+                         "because: ", failed_why[seen]);
+                copy_str(result + strlen(result), sizeof result - strlen(result),
+                         "\nchange the listing before calling define_tool again.", 0);
+            } else {
+                tools_call(calls.text[i], calls.len[i], result, sizeof result, name, sizeof name);
+            }
+            if (strncmp(result, "error", 5) == 0) {
+                any_failed = 1;
+                if (seen < 0 && nfailed < AGENT_ROUNDS * 8) {
+                    const char *w = result + 7; /* after "error: " */
+                    const char *nl = strstr_(w, "example");
+                    copy_str(failed_why[nfailed], sizeof failed_why[nfailed], "", nl ? nl : w);
+                    failed[nfailed++] = h;
+                }
+            }
             show_call(name, calls.text[i], result);
             tl_raw(", {\"role\": \"assistant\", \"tool_call\": ");
             tl_raw(calls.text[i]); /* tools_call parsed it: it is JSON */
@@ -751,6 +814,9 @@ static void agent_turn(const char *text) {
             tmpl(&s, "\n</tool_response>");
         }
         tmpl(&s, ASSISTANT_OPEN);
+        if (any_failed && temp_milli < RETRY_TEMP) {
+            temp_milli = RETRY_TEMP;
+        }
     }
     console_set_color(COL_DIM);
     console_write("[stopped after 6 rounds of tool calls]\n");
