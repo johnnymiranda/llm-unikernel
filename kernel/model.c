@@ -652,10 +652,14 @@ static int tlog_defined, tlog_called;
 static char tlog_result[32];
 
 static void tl_raw(const char *t) {
-    while (*t && tlog_len + 1 < sizeof tlog) {
-        tlog[tlog_len++] = *t++;
+    uint32_t n = tlog_len;
+    while (*t && n + 1 < sizeof tlog) {
+        tlog[n++] = *t++;
     }
-    tlog[tlog_len] = 0;
+    if (n < sizeof tlog) {
+        tlog[n] = 0;
+    }
+    tlog_len = n;
 }
 
 static void tl_str(const char *t) {
@@ -671,7 +675,6 @@ static void tl_str(const char *t) {
             tlog[tlog_len++] = (char)c;
         }
     }
-    tlog[tlog_len] = 0;
     tl_raw("\"");
 }
 
