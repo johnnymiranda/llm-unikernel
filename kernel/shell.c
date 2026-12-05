@@ -124,15 +124,23 @@ static void run_command(char *line) {
                 sp++;
             }
             ok = *sp != 0;
+            /* 1000000 is 7 digits. A longer digit string is rejected before
+               the multiply, so a huge N cannot wrap a uint32. */
+            if (strlen(arg) > 7) {
+                ok = 0;
+            }
             for (char *q = arg; ok && *q; q++) {
                 if (*q < '0' || *q > '9') {
+                    ok = 0;
+                } else if (n > 1000000u / 10u ||
+                           (n == 1000000u / 10u && (uint32_t)(*q - '0') > 1000000u % 10u)) {
                     ok = 0;
                 } else {
                     n = n * 10u + (uint32_t)(*q - '0');
                 }
             }
         }
-        if (!ok || n == 0) {
+        if (!ok || n == 0 || n > 1000000u) {
             console_write("usage: runframes N NAME\n");
         } else {
             guest_command_frames(sp, n);

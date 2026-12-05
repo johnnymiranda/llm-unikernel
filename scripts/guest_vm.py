@@ -104,6 +104,9 @@ class GuestVM:
             time.sleep(0.008)
 
     def load(self, listing):
+        # guest_load_user counts every CR-terminated line, including the empty
+        # one split() leaves when the text ends in "\n". The two lengths match,
+        # so a good load is not retried.
         lines = listing.split("\n")
         text = ""
         for _ in range(3):
