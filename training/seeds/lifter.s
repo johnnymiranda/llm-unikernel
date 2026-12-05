@@ -1,4 +1,4 @@
-; a block that falls, rises on space, and stops on a column or the bottom
+; a block that falls, rises on c, and stops on a column or the bottom
 BLOCK equ 0xC0A030
 COLUMN equ 0x2060E0
 FIELD equ 0x181410
@@ -25,7 +25,7 @@ frame:
     call fillrect
 
     call getkey
-    cmp rax, ' '
+    cmp rax, 'c'
     jne no_lift
     mov qword [rise], 12
 no_lift:

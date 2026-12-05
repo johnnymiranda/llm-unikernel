@@ -1,9 +1,9 @@
-; a square that falls, rises on space, and stops on the ground or a bar
-BIRD equ 0xF0C020
+; a square that falls, rises on c, and stops on the ground or a bar
+BIRD equ 0xC060D0
 PIPE equ 0x3A7A3A
 BG   equ 0x101218
-BIRD_W equ 16
-BIRD_H equ 16
+BIRD_W equ 24
+BIRD_H equ 20
 PIPE_W equ 24
 GAP  equ 140
 GAPY equ 200
@@ -25,7 +25,7 @@ frame:
     call fillrect
 
     call getkey
-    cmp rax, ' '
+    cmp rax, 'c'
     jne noflap
     mov qword [rise], 10
 noflap:

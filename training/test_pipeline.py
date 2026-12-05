@@ -48,6 +48,25 @@ def test_leak_detects():
     print("leak detects a planted prompt")
 
 
+def test_semantic_color_plant():
+    planted = dialect.leak_report(holdout.leak_texts(), ["BIRD equ 0xF0C020\n"])
+    if planted["clean"] or "color:0xF0C020" not in planted["semantic"]:
+        fail(f"planted holdout color was not detected: {planted}")
+    quoted = dialect.leak_report(holdout.leak_texts(), ["    cmp rax, 'x'\n"])
+    if "key:x" not in quoted["semantic"]:
+        fail(f"quoted holdout key was not detected: {quoted}")
+    coord = dialect.leak_report(holdout.leak_texts(), ["Draw a block at x=16, y=24 and stop.\n"])
+    if any(hit == "key:x" for hit in coord["semantic"]) or not coord["clean"]:
+        fail(f"a coordinate was treated as the holdout quit key: {coord}")
+    label = dialect.leak_report(holdout.leak_texts(), ["x: dq 0\n    mov qword [x], 20\n"])
+    if any(hit == "key:x" for hit in label["semantic"]):
+        fail(f"a label named x was treated as the holdout quit key: {label}")
+    space = dialect.leak_report(holdout.leak_texts(), ["rises on space\n"])
+    if "key:spc" not in space["semantic"]:
+        fail(f"the word space was not detected: {space}")
+    print("leak detects a planted holdout color")
+
+
 def test_phrase_boundary():
     # A longer token must not count as the shorter phrase.
     if dialect.phrase_in("mov rax, 70", "mov rax, 7"):
@@ -258,6 +277,7 @@ def main():
     test_key_mutations_not_starved()
     test_leak_clean()
     test_leak_detects()
+    test_semantic_color_plant()
     test_phrase_boundary()
     test_extract()
     test_assemble_and_mutate()

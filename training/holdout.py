@@ -3,7 +3,9 @@
 Nothing in this file may be copied into a training prompt, a seed comment,
 or a mutated program. scripts/flywheel.py and scripts/eval_holdout.py both
 refuse a corpus that shares a 5-word gram or a verbatim string with the
-texts `leak_texts` returns.
+texts `leak_texts` returns. They also refuse a corpus that contains a color
+or a key from `spec_colors` / `spec_keys`. Wording can change and still
+carry the same held-out color.
 
 Repair references are the line a correct patch would emit. They are the
 judge's self-test, not a training target.
@@ -114,6 +116,32 @@ def leak_texts():
         out.append((r["id"], r["prompt"]))
         out.append((r["id"] + ":src", r["source"]))
         out.append((r["id"] + ":fix", r["reference"]))
+    return out
+
+
+SPEC_COLOR_FIELDS = ("color", "ball", "paddle", "score", "bird")
+SPEC_KEY_FIELDS = ("up", "down", "quit", "key")
+
+
+def spec_colors():
+    """Colors named on a held-out task. None of these may be trained."""
+    out = set()
+    for prog in PROGRAMS:
+        for field in SPEC_COLOR_FIELDS:
+            value = prog.get(field)
+            if isinstance(value, int):
+                out.add(value)
+    return out
+
+
+def spec_keys():
+    """Keys named on a held-out task. `spc` is the space bar."""
+    out = set()
+    for prog in PROGRAMS:
+        for field in SPEC_KEY_FIELDS:
+            value = prog.get(field)
+            if isinstance(value, str) and value:
+                out.add(value)
     return out
 
 

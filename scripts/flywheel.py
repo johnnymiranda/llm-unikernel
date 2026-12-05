@@ -5,8 +5,8 @@ A program enters training/out/sft.jsonl only when the host assembler accepts
 it and, unless --no-qemu, the sandbox halts cleanly or reaches the frame cap
 with at least one vsync. Samples come from the packed model at temperature
 when --model-bin is set; everything else is dropped. Held-out text from
-training/holdout.py is rejected if a 5-word gram or a verbatim phrase lands
-in the corpus.
+training/holdout.py is rejected if a 5-word gram, a verbatim phrase, or a
+held-out color or key lands in the corpus.
 
     python3 scripts/flywheel.py                  # needs build/llm-unikernel.iso
     python3 scripts/flywheel.py --no-qemu        # assemble filter only
@@ -92,7 +92,7 @@ def mutate(prog, rng, n):
     so the model only ever saw w/s/q.
     """
     del rng  # the variants are deterministic; the caller owns the shuffle
-    banned = {0x2244AA, 0x10C040, 0xE23B2F, 0x3DDC97, 0xF4E409}
+    banned = set(holdout.spec_colors())
     colors = _colors(prog["source"])
     palette = [c for c in catalog.PALETTE if c not in banned]
     keys, speeds, recolors, shifts = [], [], [], []
@@ -202,14 +202,10 @@ def sample_model(bin_path, prompts, n_tok, temp_milli):
         user = dialect.user_text(prompt)
         r = subprocess.run([host, bin_path, "sample", user, str(n_tok), str(temp_milli)],
                            capture_output=True, text=True)
-        text = ""
-        out = r.stdout or ""
-        i = out.find("\ntext ")
-        j = out.find("\nprefill ", i if i >= 0 else 0)
-        if i >= 0:
-            text = out[i + 6: j if j > i else None]
+        text, stop, _rate = dialect.parse_generation(r.stdout)
         listing = dialect.extract_listing(text)
-        rows.append({"prompt": prompt, "text": text, "listing": listing, "rc": r.returncode})
+        rows.append({"prompt": prompt, "text": text, "listing": listing,
+                     "stop": stop, "rc": r.returncode})
     return rows
 
 
@@ -315,12 +311,15 @@ def main():
                     "task_kind": prog["kind"],
                 })
 
-    sample_kept = sample_drop = 0
+    sample_kept = sample_drop = cap_hits = 0
+    sample_stops = []
     sample_note = "no model bin; sample stage skipped"
     if a.model_bin:
         sample_note = "ran"
         prompts = sample_prompts(programs, rng, a.sample_prompts)
         rows = sample_model(a.model_bin, prompts, a.sample_tokens, a.temp_milli)
+        sample_stops = [row["stop"] for row in rows]
+        cap_hits = sum(1 for stop in sample_stops if stop == "cap")
         from guest_vm import GuestVM
         vm = GuestVM(ISO) if not a.no_qemu else None
         try:
@@ -346,6 +345,7 @@ def main():
                     "source": "sample",
                     "id": "sample",
                     "task_kind": "sample",
+                    "stop": row["stop"],
                 })
         finally:
             if vm:
@@ -370,6 +370,8 @@ def main():
         "sample_note": sample_note,
         "sample_kept": sample_kept,
         "sample_dropped": sample_drop,
+        "sample_stops": sample_stops,
+        "cap_hits": cap_hits,
         "repairs_fixed": len(repairs),
         "records": len(records),
         "leak": report,
@@ -382,7 +384,8 @@ def main():
     print(json.dumps({k: summary[k] for k in summary if k != "leak"}, indent=2))
     leak = report
     print(f"leak n={leak['n']} holdouts={leak['holdouts']} max_overlap={leak['max_overlap']} "
-          f"substring_hits={leak['substring_hits']} clean={leak['clean']}")
+          f"substring_hits={leak['substring_hits']} semantic={leak['semantic']} clean={leak['clean']}")
+    print(f"cap_hits {cap_hits}")
     if leak["examples"]:
         print("overlap examples:", "; ".join(leak["examples"]))
     if not leak["clean"]:

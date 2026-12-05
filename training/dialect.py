@@ -9,6 +9,8 @@ themselves must not show up inside it.
 
 import re
 
+import holdout
+
 # What the model is asked, before the task sentence. Identical at train and eval.
 PREFIX = (
     "Write a program in the llm-unikernel guest assembly dialect. "
@@ -93,12 +95,54 @@ def phrase_in(folded_corpus, text):
     return re.search(r"(?<![a-z0-9_])" + pat + r"(?![a-z0-9_])", folded_corpus) is not None
 
 
+HEX6 = re.compile(r"0x([0-9a-fA-F]{6})\b")
+
+
+def semantic_hits(corpus_parts, colors=None, keys=None):
+    """Holdout colors and keys that show up in the corpus.
+
+    A color hits when its 6-digit hex form appears. A one-letter key hits as
+    a quoted immediate (`'x'`) or as its own word in a prompt. A memory
+    operand `[x]`, a label `x:`, and a coordinate `x=16` are not that key.
+    `spc` hits as the word space, the word spc, or `' '`.
+    """
+    if colors is None:
+        colors = holdout.spec_colors()
+    if keys is None:
+        keys = holdout.spec_keys()
+    blob = "\n".join(corpus_parts)
+    folded = blob.lower()
+    hits = []
+    seen = set()
+    for match in HEX6.finditer(blob):
+        value = int(match.group(1), 16)
+        if value in colors and value not in seen:
+            seen.add(value)
+            hits.append(f"color:0x{value:06X}")
+    for key in sorted(keys):
+        if key == "spc":
+            if (re.search(r"(?<![a-z0-9_])space(?![a-z0-9_])", folded) or
+                    re.search(r"(?<![a-z0-9_])spc(?![a-z0-9_])", folded) or
+                    "' '" in blob):
+                hits.append("key:spc")
+            continue
+        if len(key) != 1:
+            if re.search(r"(?<![a-z0-9_])" + re.escape(key.lower()) + r"(?![a-z0-9_])", folded):
+                hits.append(f"key:{key}")
+            continue
+        # `[x]` and `x:` are a label. `x=16` is a coordinate. `'x'` is the key.
+        if re.search(r"(?<![A-Za-z0-9_\[\]])" + re.escape(key) + r"(?![A-Za-z0-9_=:])", blob, re.I):
+            hits.append(f"key:{key}")
+    return hits
+
+
 def leak_report(holdout_texts, corpus_parts, n=5):
     """How much held-out text sits inside the training corpus.
 
     `max_overlap` is the largest number of distinct word n-grams of one
     held-out string that also occur in the corpus. `substring_hits` counts
-    held-out strings that occur verbatim, case folded. Both must be zero.
+    held-out strings that occur verbatim, case folded. `semantic` lists
+    holdout colors and keys found in the corpus. All three must be empty.
     """
     corpus = "\n".join(corpus_parts)
     folded = corpus.lower()
@@ -116,6 +160,7 @@ def leak_report(holdout_texts, corpus_parts, n=5):
             examples = [" ".join(g) for g in sorted(inter)[:6]]
         if phrase_in(folded, text):
             substr.append(label)
+    semantic = semantic_hits(corpus_parts)
     return {
         "n": n,
         "holdouts": len(holdout_texts),
@@ -123,5 +168,27 @@ def leak_report(holdout_texts, corpus_parts, n=5):
         "max_overlap_id": worst_id,
         "examples": examples,
         "substring_hits": substr,
-        "clean": worst == 0 and not substr,
+        "semantic": semantic,
+        "clean": worst == 0 and not substr and not semantic,
     }
+
+
+def parse_generation(stdout):
+    """Text, stop reason, and the prefill line from an llm_host generate/sample.
+
+    `stop` is `im_end`, `eot`, or `cap`. A missing line means the run did not
+    report one, which is treated as a cap.
+    """
+    out = stdout or ""
+    i = out.find("\ntext ")
+    j = out.find("\nprefill ", i if i >= 0 else 0)
+    text = out[i + 6:j if j > i else None] if i >= 0 else ""
+    stop = "cap"
+    match = re.search(r"\nstop (\w+)", out)
+    if match:
+        stop = match.group(1)
+    rate = ""
+    k = out.rfind("\nprefill ")
+    if k >= 0:
+        rate = out[k + 1:].strip()
+    return text, stop, rate

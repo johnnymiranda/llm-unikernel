@@ -80,9 +80,9 @@ SEEDS = [
         "curriculum": True,
         "copies": 2,
         "prompts": [
-            "A 16 by 16 square of color 0xF0C020 falls under gravity, space sets its vertical speed upward, a 0x3A7A3A bar approaches from the right, and a collision with that bar or the bottom edge ends the program.",
+            "A 24 by 20 square of color 0xC060D0 falls under gravity, c sets its vertical speed upward, a 0x3A7A3A bar approaches from the right, and a collision with that bar or the bottom edge ends the program.",
         ],
-        "spec": {"bird": 0xF0C020, "key": "spc"},
+        "spec": {"bird": 0xC060D0, "key": "c"},
     },
     {
         "id": "bounce",
@@ -117,9 +117,9 @@ SEEDS = [
         "curriculum": True,
         "copies": 2,
         "prompts": [
-            "A 20 by 20 block of color 0xC0A030 falls, space sets its upward speed, a 0x2060E0 column approaches from the right, and hitting the column or falling off the bottom stops the program.",
+            "A 20 by 20 block of color 0xC0A030 falls, c sets its upward speed, a 0x2060E0 column approaches from the right, and hitting the column or falling off the bottom stops the program.",
         ],
-        "spec": {"bird": 0xC0A030, "key": "spc"},
+        "spec": {"bird": 0xC0A030, "key": "c"},
     },
 ]
 
