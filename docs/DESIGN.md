@@ -130,17 +130,25 @@ RAM: the 0.6B Q8_0 weights are about 610 MiB, and a short assembly context does 
 
 ## Assembler
 
-The assembler is a C translation unit that builds for Linux first (`make` on the host, golden tests) and later links into the kernel unchanged. Bugs in the encoder should show up as a diff against a checked-in byte string, not as a triple fault.
+The assembler is `kernel/asm.c`, one freestanding C file with no allocation (the caller owns every buffer). It builds on the host (`make asm-test`, through `tools/asmc.c`) and is linked into the kernel unchanged. Bugs in the encoder show up as a diff, not as a triple fault. `scripts/asm_test.py` checks it four ways:
+
+- **Against NASM, instruction by instruction.** A generated corpus of 3,420 single instructions covering every operand form, size, register (including the REX-only byte registers and r12/r13 addressing quirks), and immediate edge (0, ±1, ±128, 2^31, 2^32, 64-bit). The encoder makes NASM's choices (shortest immediate form, the accumulator short forms, `D1` for a shift by one, `mov r32, imm32` for a non-negative 32-bit value, `imm64` for a label), so the bytes are equal, not just equivalent.
+- **Against NASM, whole programs.** `tests/asm/*.s` are rewritten for NASM with the code and data windows as section `vstart`s and the trampoline addresses spelled out, so label arithmetic, data references, branches in both directions, and ABI calls are checked too.
+- **Golden bytes.** The same programs against checked-in `tests/asm/*.hex`.
+- **Errors.** `tests/asm/errors.txt`: source that must be rejected, and the message it must produce. These messages are what the model sees, so they are tested like output.
+
+Two passes: the first sizes every line and places labels, the second encodes. A label always takes a 32-bit form (rel32 branches, disp32, imm64 for `mov r, label`), so sizes never depend on label values and the passes cannot disagree; if they do, that is an error, not shifted code.
 
 The dialect the model is trained to emit:
 
 - One instruction per line. `;` comments. Blank lines ignored.
 - The entry label is `start`.
 - Names it may `call` are the ABI below, and nothing else. The assembler resolves them. The model does not emit raw trampoline addresses.
-- Registers: `rax`–`r15`. `rip`-relative only for labels the assembler emitted.
-- Addressing: `[reg]`, `[reg+disp8/32]`, `[reg+reg*scale+disp]`.
-- Mnemonics: `mov`, `lea`, `movzx`, `movsx`, `add`, `sub`, `and`, `or`, `xor`, `cmp`, `test`, `inc`, `dec`, `neg`, `not`, `shl`, `shr`, `sar` (immediate count only), `imul` (two- and three-operand), `div`, `idiv`, `jmp`, the common `jcc`, `call`, `ret`, `push`, `pop`, `nop`.
-- Data: `db` / `dw` / `dd` / `dq` and `resb` in a data area the assembler places in the guest data window.
+- Registers: `rax`–`r15`, their 32-bit halves (`eax`, `r8d`), and their low bytes (`al`, `sil`, `r8b`). No 16-bit or high-byte registers, no `rip`.
+- Addressing: `[reg]`, `[reg+disp]`, `[reg+reg*scale+disp]`, `[label]`, `[label+reg*scale]`. Labels are absolute addresses in the guest windows, which are below 2 GiB, so a label is a disp32, not a `rip` offset. A memory operand without a register partner takes `byte`, `dword`, or `qword`.
+- `name equ value` for constants, defined before use.
+- Mnemonics: `mov`, `lea`, `movzx`, `movsx`, `movsxd`, `add`, `sub`, `and`, `or`, `xor`, `cmp`, `test`, `inc`, `dec`, `neg`, `not`, `shl`/`sal`, `shr`, `sar` (immediate count only), `imul` (two- and three-operand), `div`, `idiv`, `cqo`, `cdq`, `jmp`, every `jcc` alias, `call`, `ret`, `push`, `pop`, `nop`. `cqo` is there because `idiv` is useless without it.
+- Data: `db` / `dw` / `dd` / `dq` (numbers, labels, `"strings"` in `db`) and `resb` / `resq`, placed in the guest data window whatever their position in the file. A label binds to the window of the next statement.
 
 `div` and `idiv` stay legal because a raycaster needs them and `#DE` is a repair case we want in the training set.
 
@@ -217,7 +225,7 @@ The corpus is original programs written against the ABI. It is not id's source a
 
 1. **Boot scaffold.** Done. Hybrid BIOS/UEFI ISO, long mode, framebuffer console, PS/2 and serial, prompt. `arch/x86_64` behind `hal.h`. Identity map plus `arch_map_physical`.
 2. **Boot protocol and memory.** Done. A native UEFI entry that fills `boot_info` from GOP and the EFI memory map and calls `kernel_main`. Page allocator. Load a Multiboot module and print its size. APIC timer behind `hal_ticks`. The 8259 path stays for GRUB-on-BIOS until nothing uses it. The AP trampoline page at `0x8000` stays reserved.
-3. **Host assembler.** The dialect above, golden bytes for the seed programs, the forbidden-encoding scan. No kernel changes required to land this.
+3. **Host assembler.** Done. The dialect above, golden bytes for the seed programs, the forbidden-encoding scan. No kernel changes required to land this.
 4. **Ring-3 sandbox.** The windows, the TSS, the trampoline, `iretq`. A hand-written Pong runs for 60 seconds, paddles answer the keyboard, the ball is not a fault. This is the `run_ok` oracle. The model is not involved.
 5. **Repair loop.** Scripted patches, not a model. Faults print the line and `CR2`, the listing is reassembled, the cap is enforced. This is what emits real repair pairs.
 6. **CPU inference.** Qwen3-0.6B Q8_0, one core, AVX2, the flat image from the packer, loaded as a module if GRUB can hold it. Token stream on the console. No games yet.

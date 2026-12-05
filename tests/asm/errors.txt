@@ -1,0 +1,36 @@
+# source ==> substring of the expected error. \n separates lines.
+int 0x80 ==> unknown or forbidden instruction 'int'
+hlt ==> unknown or forbidden instruction 'hlt'
+syscall ==> unknown or forbidden instruction 'syscall'
+cli ==> unknown or forbidden instruction 'cli'
+mov rax, cr0 ==> register not in the dialect
+mov rax ==> wrong number of operands for 'mov'
+mov rax, [eax] ==> addresses use 64-bit registers
+mov [rax], 5 ==> operand size is unknown
+inc [rbx] ==> operand size is unknown
+shl rax, cl ==> shift count must be an immediate
+shl rax, 64 ==> shift count must be 0 to 63
+mov eax, rbx ==> operand sizes differ
+mov qword [rax], ebx ==> operand sizes differ
+jmp nowhere ==> unknown label 'nowhere'
+jmp putpixel ==> ABI name can only be the target of call
+mov rax, putpixel ==> ABI name can only be the target of call
+add rax, 0x100000000 ==> does not fit a sign-extended 32 bits
+mov byte [rax], 300 ==> does not fit 8 bits
+mov ax, 1 ==> register not in the dialect
+mov rax, [rip+8] ==> register not in the dialect
+mov rax, [rbx+ax] ==> register not in the dialect
+mov word [rax], 1 ==> 16-bit operands are not in the dialect
+x: nop\nx: nop ==> label defined twice: 'x'
+rax: nop ==> label name is a register, keyword, or ABI name
+mov rax, [rbx+rcx+rdx] ==> too many registers in an address
+mov rax, [rbx+rsp*2] ==> rsp cannot be an index register
+mov rax, [rbx*3] ==> scale must be 1, 2, 4, or 8
+lea eax, [rbx] ==> lea takes a 64-bit register
+movzx rax, rbx ==> movzx/movsx take a byte source
+push eax ==> push and pop take 64-bit registers
+db 256 ==> value does not fit a byte
+dw "ab" ==> strings are only allowed in db
+db "open ==> unterminated string
+imul al, bl ==> imul needs a 32- or 64-bit register destination
+mov rax, 5 garbage ==> unexpected text in operand

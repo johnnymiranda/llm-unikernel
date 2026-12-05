@@ -54,6 +54,21 @@ jobs:
             build/BOOTX64.EFI
           if-no-files-found: ignore
 
+  # The guest assembler on the host: a generated corpus and whole programs
+  # compared byte for byte with NASM, golden bytes, expected errors, and the
+  # forbidden-encoding scan.
+  asm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc make nasm python3
+      - name: assembler tests
+        run: make asm-test
+
   # Can GRUB hand the kernel a model-sized Multiboot2 module? 640 MiB is the
   # Qwen3-0.6B Q8_0 GGUF. 2048 MiB is about Qwen3-1.7B Q8_0. The kernel checks a
   # stamp on every 4 KiB page, so a truncated or shifted module fails.

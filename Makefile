@@ -40,6 +40,7 @@ C_SRCS := \
 	kernel/string.c \
 	kernel/font.c \
 	kernel/mem.c \
+	kernel/asm.c \
 	arch/$(ARCH)/multiboot.c \
 	arch/$(ARCH)/paging.c \
 	arch/$(ARCH)/hal.c \
@@ -66,7 +67,7 @@ EFI_CFLAGS := -std=c11 -ffreestanding -fno-stack-protector -fno-builtin \
 	-I include -I arch/$(ARCH)/efi
 EFI_LDFLAGS := -nostdlib -Wl,--subsystem,10 -e efi_main -s
 
-.PHONY: all image iso efi efi-img run test test-uefi test-native clean
+.PHONY: all image iso efi efi-img run test test-uefi test-native asm-test clean
 
 all: iso
 
@@ -122,6 +123,16 @@ test: iso
 
 test-uefi: iso
 	python3 scripts/boot_test.py --firmware uefi
+
+# The guest assembler on the host: differential against NASM, golden bytes,
+# expected errors, and the forbidden-encoding scan.
+HOST_CC ?= cc
+$(BUILD)/host/asmc: kernel/asm.c tools/asmc.c include/asm.h include/abi.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -I include -o $@ kernel/asm.c tools/asmc.c
+
+asm-test: $(BUILD)/host/asmc
+	python3 scripts/asm_test.py
 
 test-native: efi-img
 	python3 scripts/boot_test.py --firmware uefi-native
