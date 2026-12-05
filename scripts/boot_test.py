@@ -468,7 +468,7 @@ TOOL_CALLS = [
     ('{"name": "propose_patch", "arguments": {"path": "kernel/main.c", "find": "#include", '
      '"replace": "x", "reason": "t"}}', r"error: find occurs \d+ times in kernel/main.c"),
     ('{"name": "propose_patch", "arguments": {"path": "kernel/main.c", "find": '
-     '"help lists the commands.", "replace": "help lists the commands!", "reason": "test"}}',
+     '"ring-3 sandbox, repair loop", "replace": "ring-3 sandbox and repair loop", "reason": "test"}}',
      r"(?s)kernel-patch \{\"id\": 1, \"path\": \"kernel/main.c\".*proposed patch 1"),
 ]
 

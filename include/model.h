@@ -14,5 +14,6 @@ void model_set_temp(const char *arg);
 void model_test(const char *arg);
 void model_agent(void);
 void model_toolcall(const char *json);
+void model_agentprompt(void);
 
 #endif

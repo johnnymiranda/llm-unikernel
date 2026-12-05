@@ -518,18 +518,46 @@ static char schema[16384];
 
 /* Start a conversation whose system prompt lists every tool, including the
    ones the model has defined so far. */
+/* The system turn exactly as the model sees it, as template text with the
+   special tokens spelled out. `agentprompt` prints it, so training data can
+   use the very same prompt. */
+static void agent_system_text(char *buf, uint32_t cap) {
+    static char self[4096];
+    tools_schema(schema, sizeof schema);
+    tools_self(self, sizeof self);
+    uint32_t n = 0;
+    const char *parts[] = {
+        "<|im_start|>system\n", AGENT_TEXT, self,
+        "\n\n# Tools\n\nYou may call one or more functions to assist with the user query."
+        "\n\nYou are provided with function signatures within <tools></tools> XML tags:"
+        "\n<tools>\n",
+        schema,
+        "</tools>\n\nFor each function call, return a json object with function name and "
+        "arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": "
+        "<function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n",
+    };
+    for (unsigned i = 0; i < sizeof parts / sizeof parts[0]; i++) {
+        for (const char *p = parts[i]; *p && n + 1 < cap; p++) {
+            buf[n++] = *p;
+        }
+    }
+    buf[n] = 0;
+}
+
+/* Start a conversation whose system prompt lists every tool, including the
+   ones the model has defined so far. The model's own notes and instructions
+   are its words, and tool schemas are data: neither may smuggle in template
+   tokens, so only the fixed frame is template text. */
 static int agent_system(void) {
     static uint32_t ids[8192];
+    static char self[4096];
     struct seq s = {ids, 0, 8192};
     tools_schema(schema, sizeof schema);
+    tools_self(self, sizeof self);
     pos = 0;
     tmpl(&s, "<|im_start|>system\n");
     tmpl(&s, AGENT_TEXT);
-    {
-        static char self[4096];
-        tools_self(self, sizeof self);
-        plain(&s, self); /* its own words: plain text, no special tokens */
-    }
+    plain(&s, self);
     tmpl(&s, "\n\n# Tools\n\nYou may call one or more functions to assist with the user query."
              "\n\nYou are provided with function signatures within <tools></tools> XML tags:"
              "\n<tools>\n");
@@ -541,6 +569,22 @@ static int agent_system(void) {
     kprintf("system prompt: %d tokens, %d tools of its own\n", s.n, tools_count());
     console_set_color(COL_FG);
     return prefill(&s);
+}
+
+void model_agentprompt(void) {
+    static char text[24576];
+    agent_system_text(text, sizeof text);
+    const char *m = "agentprompt-begin\r\n";
+    while (*m) {
+        hal_serial_putc(*m++);
+    }
+    for (const char *p = text; *p; p++) {
+        hal_serial_putc(*p);
+    }
+    m = "\r\nagentprompt-end\r\n";
+    while (*m) {
+        hal_serial_putc(*m++);
+    }
 }
 
 static void show_call(const char *name, const char *json, const char *result) {

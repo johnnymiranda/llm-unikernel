@@ -118,6 +118,8 @@ static void run_command(char *line) {
         model_agent();
     } else if (strcmp(cmd, "tools") == 0) {
         tools_print();
+    } else if (strcmp(cmd, "agentprompt") == 0) {
+        model_agentprompt();
     } else if (strcmp(cmd, "toolcall") == 0) {
         model_toolcall(arg);
     } else if (strcmp(cmd, "chat") == 0) {

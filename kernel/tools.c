@@ -227,11 +227,20 @@ static void define_tool(const struct json_val *args, struct out *o) {
         put(o, "error: too many tools; delete one first");
         return;
     }
+    /* With examples, they are the test (a=b=c=0 may be outside the tool's
+       domain: a division by b). Without, the tool must at least run cleanly
+       on zeros. */
+    struct json_val ex, row, cell;
+    int has_examples = json_get(args, "examples", &ex) == 0 && json_index(&ex, 0, &row) == 0;
     static const uint64_t zero[3];
     struct guest_report rep;
-    guest_run_args(listing, zero, TOOL_FRAMES, &rep);
-    if (rep.stage != GUEST_STAGE_RUN ||
-        (rep.result.exit != GUEST_HALT && rep.result.exit != GUEST_FRAMES)) {
+    if (has_examples) {
+        memset(&rep, 0, sizeof rep);
+    } else {
+        guest_run_args(listing, zero, TOOL_FRAMES, &rep);
+    }
+    if (!has_examples && (rep.stage != GUEST_STAGE_RUN ||
+        (rep.result.exit != GUEST_HALT && rep.result.exit != GUEST_FRAMES))) {
         static char why[1024];
         repair_describe(listing, &rep, why, sizeof why);
         put(o, "error: the tool was not defined.\n");
@@ -241,9 +250,9 @@ static void define_tool(const struct json_val *args, struct out *o) {
     }
     /* The model's own examples: every one must hold before the tool is kept,
        so a wrong tool comes back as a failed check, not a silent success. */
-    struct json_val ex, row, cell;
     int checked = 0;
-    if (json_get(args, "examples", &ex) == 0) {
+    uint32_t code_len = rep.code_len;
+    if (has_examples) {
         for (uint32_t i = 0; i < 16 && json_index(&ex, i, &row) == 0; i++) {
             int64_t v[4] = {0, 0, 0, 0};
             int ok = 1;
@@ -281,6 +290,7 @@ static void define_tool(const struct json_val *args, struct out *o) {
                 }
                 return;
             }
+            code_len = er.code_len;
             checked++;
         }
     }
@@ -300,13 +310,14 @@ static void define_tool(const struct json_val *args, struct out *o) {
     put(o, t == &tools[ntools - 1] && t->calls == 0 ? "defined " : "defined ");
     put(o, name);
     put(o, " (");
-    put_i(o, rep.code_len);
-    put(o, " bytes of code). test run with a=b=c=0 returned ");
-    put_i(o, (int64_t)rep.result.ret);
+    put_i(o, code_len);
     if (checked) {
-        put(o, "; ");
+        put(o, " bytes of code); ");
         put_i(o, checked);
         put(o, checked == 1 ? " example passed" : " examples passed");
+    } else {
+        put(o, " bytes of code). test run with a=b=c=0 returned ");
+        put_i(o, (int64_t)rep.result.ret);
     }
     put(o, ". run it with call_tool, name \"");
     put(o, name);

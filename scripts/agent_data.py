@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Training data and evaluation for the model writing its own tools.
+
+build: every training sample is a conversation the kernel itself produced.
+  For a task from training/tool_tasks.py, the reference listing goes through
+  the kernel's real define_tool (with examples) and call_tool, and the
+  kernel's own replies become the tool turns. A sample enters the set only
+  if the sandbox accepted the tool and returned the reference answer. The
+  system prompt is the kernel's (`agentprompt`), byte for byte.
+
+    python3 scripts/agent_data.py build --iso build/llm-unikernel.iso --n 400
+
+eval: ask the agent (a model ISO) to write each held-out tool, then test
+  what it defined with hidden cases through toolcall. Reports, per task,
+  whether a tool was defined, whether it is correct, and whether the reply
+  states the right result.
+
+    python3 scripts/agent_data.py eval --iso build/llm-unikernel-model.iso
+"""
+
+import argparse
+import json
+import os
+import random
+import re
+import socket
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "training"))
+import tool_tasks as T  # noqa: E402
+
+OUT = os.path.join(ROOT, "training", "out")
+
+
+class VM:
+    def __init__(self, iso, mem="4096M"):
+        self.sock_path = os.path.join(ROOT, "build", f"agentdata-{os.getpid()}.sock")
+        if os.path.exists(self.sock_path):
+            os.remove(self.sock_path)
+        accel = "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg"
+        self.proc = subprocess.Popen(
+            ["qemu-system-x86_64", "-machine", f"q35,accel={accel}",
+             "-cpu", "host" if accel == "kvm" else "max", "-m", mem, "-cdrom", iso,
+             "-display", "none", "-nic", "none", "-no-reboot", "-monitor", "none",
+             "-chardev", f"socket,id=s,path={self.sock_path},server=on,wait=on",
+             "-serial", "chardev:s"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.s = None
+        for _ in range(600):
+            try:
+                self.s = socket.socket(socket.AF_UNIX)
+                self.s.connect(self.sock_path)
+                break
+            except OSError:
+                self.s = None
+                time.sleep(0.05)
+        if not self.s:
+            raise SystemExit("no serial socket")
+        self.until("llm-unikernel> ", 180)
+
+    def until(self, needle, timeout):
+        data, end = b"", time.time() + timeout
+        while needle.encode() not in data:
+            self.s.settimeout(max(0.1, end - time.time()))
+            try:
+                chunk = self.s.recv(65536)
+            except socket.timeout:
+                if time.time() > end:
+                    raise TimeoutError(data.decode(errors="replace")[-1500:])
+                continue
+            if not chunk:
+                raise EOFError(data.decode(errors="replace")[-1500:])
+            data += chunk
+        return data.decode(errors="replace").replace("\r", "")
+
+    def cmd(self, line, needle="llm-unikernel> ", timeout=60):
+        self.s.sendall(line.encode() + b"\r")
+        return self.until(needle, timeout)
+
+    def toolcall(self, call):
+        """The result text of one tool call, as the model would get it."""
+        out = self.cmd("toolcall " + json.dumps(call))
+        lines = out.split("\n")
+        i = next(k for k, l in enumerate(lines) if l.startswith("tool>"))
+        res = []
+        for l in lines[i + 1:]:
+            if l.startswith("llm-unikernel>"):
+                break
+            res.append(l[7:] if l.startswith("       ") else l)
+        return "\n".join(res).strip()
+
+    def close(self):
+        self.proc.kill()
+        self.proc.wait()
+
+
+def system_prompt(vm):
+    out = vm.cmd("agentprompt")
+    return out.split("agentprompt-begin\n", 1)[1].split("\nagentprompt-end", 1)[0]
+
+
+def args_text(a, b, c, fam):
+    used = 3 if any(x in T.TASKS[fam][0] for x in (" c", "c,", "and c", "to c")) else (
+        2 if " b" in T.TASKS[fam][0] or "b)" in T.TASKS[fam][0] else 1)
+    parts = [f"a={a}", f"b={b}", f"c={c}"][:used]
+    return ", ".join(parts), used
+
+
+def build(a):
+    rng = random.Random(a.seed)
+    fams = [f for f in T.TASKS if f not in T.HOLDOUT]
+    vm = VM(a.iso)
+    sysp = system_prompt(vm)
+    os.makedirs(OUT, exist_ok=True)
+    kept = rejected = 0
+    with open(a.out, "w") as f:
+        for i in range(a.n):
+            fam = fams[i % len(fams)]
+            desc, ref, listing = T.TASKS[fam]
+            name = fam if rng.random() < 0.6 else rng.choice(["my_", "calc_", "get_"]) + fam
+            x, y, z = T.args_for(fam, rng)
+            atext, used = args_text(x, y, z, fam)
+            ex = []
+            for _ in range(2):
+                p, q, r = T.args_for(fam, rng)
+                ex.append([p, q, r, ref(p, q, r)])
+            define = {"name": "define_tool", "arguments": {
+                "name": name, "description": desc, "listing": listing, "examples": ex}}
+            r1 = vm.toolcall(define)
+            if not r1.startswith("defined"):
+                rejected += 1
+                print(f"rejected {fam}: {r1[:200]}", file=sys.stderr)
+                continue
+            call = {"name": "call_tool", "arguments": {"name": name, "a": x, "b": y, "c": z}}
+            r2 = vm.toolcall(call)
+            want = ref(x, y, z)
+            if r2 != f"result: {want}":
+                rejected += 1
+                print(f"rejected {fam} call: {r2[:200]} want {want}", file=sys.stderr)
+                vm.toolcall({"name": "delete_tool", "arguments": {"name": name}})
+                continue
+            vm.toolcall({"name": "delete_tool", "arguments": {"name": name}})
+            user = rng.choice(T.PHRASINGS).format(name=name, desc=desc, args=atext)
+            final = rng.choice([f"{name} returned {want}.", f"The tool returned {want}.",
+                                f"{name}({atext}) = {want}."])
+            f.write(json.dumps({"system": sysp, "family": fam, "turns": [
+                {"role": "user", "content": user},
+                {"role": "assistant", "tool_call": define},
+                {"role": "tool", "content": r1},
+                {"role": "assistant", "tool_call": call},
+                {"role": "tool", "content": r2},
+                {"role": "assistant", "content": final},
+            ]}) + "\n")
+            kept += 1
+            if kept % 50 == 0:
+                print(f"{kept} samples", file=sys.stderr)
+    vm.close()
+    print(f"build: {kept} samples kept, {rejected} rejected by the sandbox, written to "
+          f"{os.path.relpath(a.out, ROOT)}")
+
+
+def evaluate(a):
+    rng = random.Random(a.seed + 1)
+    vm = VM(a.iso)
+    vm.cmd(f"temp {a.temp}")
+    rows = []
+    for fam in T.HOLDOUT:
+        for k in range(a.per):
+            desc, ref, _ = T.TASKS[fam]
+            name = f"{fam}{k}"
+            x, y, z = T.args_for(fam, rng)
+            atext, used = args_text(x, y, z, fam)
+            want = ref(x, y, z)
+            prompt = T.PHRASINGS[k % len(T.PHRASINGS)].format(name=name, desc=desc, args=atext)
+            vm.cmd("agent", "you> ", 300)
+            out = vm.cmd(prompt, "you> ", 900)
+            vm.cmd("/exit", "llm-unikernel> ", 60)
+            tools = vm.toolcall({"name": "list_tools", "arguments": {}})
+            defined = re.search(rf"^{re.escape(name)}\(a, b, c\)", tools, re.M) is not None
+            correct = False
+            if defined:
+                correct = True
+                for _ in range(5):
+                    p, q, r = T.args_for(fam, rng)
+                    res = vm.toolcall({"name": "call_tool", "arguments": {"name": name, "a": p, "b": q, "c": r}})
+                    if res != f"result: {ref(p, q, r)}":
+                        correct = False
+                        break
+                vm.toolcall({"name": "delete_tool", "arguments": {"name": name}})
+            last = out.rsplit("tool>", 1)[-1]
+            reported = str(want) in last.split("\n", 2)[-1] if "tool>" in out else str(want) in out
+            rows.append((fam, defined, correct, reported))
+            print(f"{fam:9s} defined={int(defined)} correct={int(correct)} reported={int(reported)}",
+                  flush=True)
+    vm.close()
+    n = len(rows)
+    print(f"eval: {n} tasks  defined {sum(r[1] for r in rows)}/{n}  correct "
+          f"{sum(r[2] for r in rows)}/{n}  reported the right result {sum(r[3] for r in rows)}/{n}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="mode", required=True)
+    b = sub.add_parser("build")
+    b.add_argument("--iso", default=os.path.join(ROOT, "build", "llm-unikernel.iso"))
+    b.add_argument("--n", type=int, default=400)
+    b.add_argument("--seed", type=int, default=1)
+    b.add_argument("--out", default=os.path.join(OUT, "agent_sft.jsonl"))
+    e = sub.add_parser("eval")
+    e.add_argument("--iso", default=os.path.join(ROOT, "build", "llm-unikernel-model.iso"))
+    e.add_argument("--per", type=int, default=2)
+    e.add_argument("--temp", type=int, default=0)
+    e.add_argument("--seed", type=int, default=1)
+    a = ap.parse_args()
+    build(a) if a.mode == "build" else evaluate(a)
+
+
+if __name__ == "__main__":
+    main()
