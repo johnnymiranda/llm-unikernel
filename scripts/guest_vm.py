@@ -59,6 +59,12 @@ class GuestVM:
                 time.sleep(0.05)
         raise SystemExit(f"socket {path} never came up: {last}")
 
+    def _send(self, sock, data):
+        """Writes must not inherit the short timeout `_until` leaves on the socket.
+        A slow TCG guest fills the UART, send blocks, and that timeout fires."""
+        sock.settimeout(None)
+        sock.sendall(data)
+
     def _until(self, sock, needle, timeout):
         data = b""
         end = time.time() + timeout
@@ -77,23 +83,23 @@ class GuestVM:
         return data
 
     def cmd(self, line, timeout=30):
-        self.ser.sendall(line.encode() + b"\r")
+        self._send(self.ser, line.encode() + b"\r")
         return self._until(self.ser, "llm-unikernel> ", timeout).decode(errors="replace")
 
     def load(self, listing):
         # 115200 8n1 is about 11 kB/s, and the UART FIFO is 16 bytes. Blasting
         # a few hundred lines from the host drops bytes under TCG. Pace the
         # send so the guest's poll loop keeps up.
-        self.ser.sendall(b"load\r")
+        self._send(self.ser, b"load\r")
         time.sleep(0.02)
         for line in listing.split("\n"):
             if line.endswith("\r"):
                 line = line[:-1]
             payload = line.encode() + b"\r"
-            self.ser.sendall(payload)
-            time.sleep(max(0.001, len(payload) / 8000.0))
-        self.ser.sendall(b".end\r")
-        return self._until(self.ser, "llm-unikernel> ", 20).decode(errors="replace")
+            self._send(self.ser, payload)
+            time.sleep(max(0.002, len(payload) / 4000.0))
+        self._send(self.ser, b".end\r")
+        return self._until(self.ser, "llm-unikernel> ", 30).decode(errors="replace")
 
     def run(self, frames=0, timeout=60):
         """Run program user. Returns the serial text through the next prompt.
@@ -102,9 +108,9 @@ class GuestVM:
         An assemble error returns to the prompt immediately.
         """
         if frames:
-            self.ser.sendall(f"runframes {frames} user\r".encode())
+            self._send(self.ser, f"runframes {frames} user\r".encode())
         else:
-            self.ser.sendall(b"run user\r")
+            self._send(self.ser, b"run user\r")
         data = b""
         end = time.time() + timeout
         while b"llm-unikernel> " not in data:
@@ -126,7 +132,7 @@ class GuestVM:
 
     def start_run(self):
         """Begin `run user` and return control while the guest is on screen."""
-        self.ser.sendall(b"run user\r")
+        self._send(self.ser, b"run user\r")
 
     def pump(self, seconds):
         """Read serial for up to `seconds`, stopping early on guest-exit or the prompt."""
@@ -159,14 +165,14 @@ class GuestVM:
         return data.decode(errors="replace")
 
     def sendkey(self, key):
-        self.mon.sendall(f"sendkey {key}\n".encode())
+        self._send(self.mon, f"sendkey {key}\n".encode())
         self._until(self.mon, "(qemu)", 10)
 
     def screendump(self):
         path = os.path.join(self.tmp.name, "shot.ppm")
         if os.path.exists(path):
             os.remove(path)
-        self.mon.sendall(f"screendump {path}\n".encode())
+        self._send(self.mon, f"screendump {path}\n".encode())
         self._until(self.mon, "(qemu)", 10)
         deadline = time.time() + 2
         while time.time() < deadline:
