@@ -68,7 +68,12 @@ LLM_CFLAGS := $(filter-out -mgeneral-regs-only -march=x86-64,$(CFLAGS)) \
 GUEST_SRCS := $(sort $(wildcard guest/*.s))
 GUEST_C := $(BUILD)/gen/guest_progs.c
 
-C_OBJS := $(patsubst %.c,$(BUILD)/%.o,$(C_SRCS)) $(BUILD)/gen/guest_progs.o $(LLM_OBJS)
+# The kernel's own source, for the model's read_source and propose_patch.
+SELF_SRCS := $(sort $(wildcard kernel/*.c kernel/llm/*.c kernel/llm/*.h include/*.h \
+	arch/$(ARCH)/*.c arch/$(ARCH)/*.h arch/$(ARCH)/*.asm arch/$(ARCH)/*.ld guest/*.s) Makefile)
+
+C_OBJS := $(patsubst %.c,$(BUILD)/%.o,$(C_SRCS)) $(BUILD)/gen/guest_progs.o \
+	$(BUILD)/gen/source_blob.o $(LLM_OBJS)
 ASM_OBJS := $(BUILD)/arch/$(ARCH)/boot.o $(BUILD)/arch/$(ARCH)/idt_asm.o \
 	$(BUILD)/arch/$(ARCH)/sandbox_asm.o
 OBJS := $(ASM_OBJS) $(C_OBJS)
@@ -171,6 +176,12 @@ $(GUEST_C): $(GUEST_SRCS) scripts/embed_guest.py
 $(BUILD)/kernel/llm/%.o: kernel/llm/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(LLM_CFLAGS) -c $< -o $@
+
+$(BUILD)/gen/source_blob.c: $(SELF_SRCS) scripts/embed_source.py
+	python3 scripts/embed_source.py $@ $(SELF_SRCS)
+
+$(BUILD)/gen/source_blob.o: $(BUILD)/gen/source_blob.c
+	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/gen/guest_progs.o: $(GUEST_C)
 	$(CC) $(CFLAGS) -c $< -o $@

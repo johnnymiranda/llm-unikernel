@@ -462,6 +462,14 @@ TOOL_CALLS = [
     ('{"name": "forget", "arguments": {"n": 5}}', r"error: n must be a note number"),
     ('{"name": "set_instructions", "arguments": {"text": "Always answer in one sentence."}}',
      r"instructions replaced"),
+    ('{"name": "list_source", "arguments": {}}', r"kernel/tools\.c \d+"),
+    ('{"name": "read_source", "arguments": {"path": "kernel/main.c", "line": 1, "count": 3}}',
+     r"1  #include \"bootinfo.h\""),
+    ('{"name": "propose_patch", "arguments": {"path": "kernel/main.c", "find": "#include", '
+     '"replace": "x", "reason": "t"}}', r"error: find occurs \d+ times in kernel/main.c"),
+    ('{"name": "propose_patch", "arguments": {"path": "kernel/main.c", "find": '
+     '"help lists the commands.", "replace": "help lists the commands!", "reason": "test"}}',
+     r"(?s)kernel-patch \{\"id\": 1, \"path\": \"kernel/main.c\".*proposed patch 1"),
 ]
 
 

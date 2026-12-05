@@ -19,6 +19,8 @@
 #include "json.h"
 #include "mem.h"
 #include "repair.h"
+#include "source.h"
+#include "hal.h"
 #include "string.h"
 
 #define MAX_TOOLS 32
@@ -70,6 +72,17 @@ static const struct {
     {"set_instructions", "Replace your own standing instructions, which are added to your "
      "system prompt from the next conversation on.",
      "{\"text\": {\"type\": \"string\"}}, \"required\": [\"text\"]"},
+    {"list_source", "List the files of the kernel you are running in, with line counts.", "{}"},
+    {"read_source", "Read lines of a kernel source file, numbered.",
+     "{\"path\": {\"type\": \"string\"}, \"line\": {\"type\": \"integer\", "
+     "\"description\": \"first line, from 1\"}, \"count\": {\"type\": \"integer\", "
+     "\"description\": \"at most 60\"}}, \"required\": [\"path\"]"},
+    {"propose_patch", "Propose a change to the kernel's own source: replace the text `find` "
+     "(which must occur exactly once in the file) with `replace`. The host builds and tests "
+     "it and boots it if every test passes; you are told the outcome.",
+     "{\"path\": {\"type\": \"string\"}, \"find\": {\"type\": \"string\"}, "
+     "\"replace\": {\"type\": \"string\"}, \"reason\": {\"type\": \"string\"}}, "
+     "\"required\": [\"path\", \"find\", \"replace\", \"reason\"]"},
     {"show_tool", "Show the assembly listing of a tool you defined.",
      "{\"name\": {\"type\": \"string\"}}, \"required\": [\"name\"]"},
     {"delete_tool", "Delete a tool you defined.",
@@ -325,6 +338,166 @@ static void run_user_tool(struct tool *t, const struct json_val *args, struct ou
     put(o, "\nshow_tool and define_tool again to fix it.");
 }
 
+/* ------------------------------------------------------------ own source */
+
+static const struct source_file *source_find(const char *path) {
+    for (int i = 0; i < source_file_count; i++) {
+        if (strcmp(source_files[i].path, path) == 0) {
+            return &source_files[i];
+        }
+    }
+    return 0;
+}
+
+static void read_source(const struct json_val *args, struct out *o) {
+    char path[96];
+    struct json_val v;
+    int64_t line = 1, count = 40;
+    if (arg_string(args, "path", path, sizeof path) < 0 || !source_find(path)) {
+        put(o, "error: no such file; list_source shows them");
+        return;
+    }
+    if (json_get(args, "line", &v) == 0) {
+        json_int(&v, &line);
+    }
+    if (json_get(args, "count", &v) == 0) {
+        json_int(&v, &count);
+    }
+    if (line < 1) {
+        line = 1;
+    }
+    if (count < 1 || count > 60) {
+        count = 60;
+    }
+    const struct source_file *f = source_find(path);
+    const char *p = f->text, *e = f->text + f->len;
+    int64_t n = 1;
+    while (p < e && n < line) {
+        if (*p++ == '\n') {
+            n++;
+        }
+    }
+    for (int64_t k = 0; k < count && p < e; k++, n++) {
+        put_i(o, n);
+        put(o, "  ");
+        char tmp[2] = {0, 0};
+        while (p < e && *p != '\n') {
+            tmp[0] = *p++;
+            put(o, tmp);
+        }
+        if (p < e) {
+            p++;
+        }
+        put(o, "\n");
+    }
+}
+
+static uint32_t count_occurrences(const char *hay, uint32_t n, const char *needle) {
+    uint32_t len = (uint32_t)strlen(needle), c = 0;
+    if (!len) {
+        return 0;
+    }
+    for (uint32_t i = 0; i + len <= n; i++) {
+        if (memcmp(hay + i, needle, len) == 0) {
+            c++;
+        }
+    }
+    return c;
+}
+
+static void ser_json(const char *s) {
+    hal_serial_putc('"');
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') {
+            hal_serial_putc('\\');
+            hal_serial_putc((char)c);
+        } else if (c == '\n') {
+            hal_serial_putc('\\');
+            hal_serial_putc('n');
+        } else if (c == '\t') {
+            hal_serial_putc('\\');
+            hal_serial_putc('t');
+        } else if (c >= 32 && c < 127) {
+            hal_serial_putc((char)c);
+        }
+    }
+    hal_serial_putc('"');
+}
+
+static uint32_t patches_proposed;
+
+/* The kernel never changes itself: it checks the patch would apply and
+   hands it to the host on the serial port as `kernel-patch {json}`.
+   scripts/selfpatch.py applies it on a branch, builds, runs every test, and
+   boots the result only if all of them pass. */
+static void propose_patch(const struct json_val *args, struct out *o) {
+    static char find_s[4096], repl_s[4096];
+    char path[96], reason[200];
+    if (arg_string(args, "path", path, sizeof path) < 0 || !source_find(path)) {
+        put(o, "error: no such file; list_source shows them");
+        return;
+    }
+    if (arg_string(args, "find", find_s, sizeof find_s) <= 0 ||
+        arg_string(args, "replace", repl_s, sizeof repl_s) < 0) {
+        put(o, "error: find (non-empty) and replace must be strings under 4 KiB");
+        return;
+    }
+    if (arg_string(args, "reason", reason, sizeof reason) < 0) {
+        copy(reason, "no reason given", sizeof reason);
+    }
+    const struct source_file *f = source_find(path);
+    uint32_t c = count_occurrences(f->text, f->len, find_s);
+    if (c != 1) {
+        put(o, "error: find occurs ");
+        put_i(o, c);
+        put(o, " times in ");
+        put(o, path);
+        put(o, "; it must occur exactly once. read_source and copy the exact text.");
+        return;
+    }
+    patches_proposed++;
+    const char *m = "\r\nkernel-patch {\"id\": ";
+    while (*m) {
+        hal_serial_putc(*m++);
+    }
+    char num[24];
+    struct out no = {num, 0, sizeof num};
+    put_i(&no, patches_proposed);
+    for (char *q = num; *q; q++) {
+        hal_serial_putc(*q);
+    }
+    m = ", \"path\": ";
+    while (*m) {
+        hal_serial_putc(*m++);
+    }
+    ser_json(path);
+    m = ", \"find\": ";
+    while (*m) {
+        hal_serial_putc(*m++);
+    }
+    ser_json(find_s);
+    m = ", \"replace\": ";
+    while (*m) {
+        hal_serial_putc(*m++);
+    }
+    ser_json(repl_s);
+    m = ", \"reason\": ";
+    while (*m) {
+        hal_serial_putc(*m++);
+    }
+    ser_json(reason);
+    hal_serial_putc('}');
+    hal_serial_putc('\r');
+    hal_serial_putc('\n');
+    put(o, "proposed patch ");
+    put_i(o, patches_proposed);
+    put(o, " to ");
+    put(o, path);
+    put(o, ". the host will build and test it, and boot it only if every test passes; you will "
+           "find the outcome in your notes.");
+}
+
 int tools_call(const char *json, uint32_t len, char *result, uint32_t cap, char *name_out,
                uint32_t name_cap) {
     struct out o = {result, 0, cap};
@@ -404,6 +577,21 @@ int tools_call(const char *json, uint32_t len, char *result, uint32_t cap, char 
         } else {
             put(&o, "instructions replaced; they apply from the next conversation (/reset)");
         }
+    } else if (strcmp(name, "list_source") == 0) {
+        for (int i = 0; i < source_file_count; i++) {
+            uint32_t lines = 0;
+            for (uint32_t k = 0; k < source_files[i].len; k++) {
+                lines += source_files[i].text[k] == '\n';
+            }
+            put(&o, i ? ", " : "");
+            put(&o, source_files[i].path);
+            put(&o, " ");
+            put_i(&o, lines);
+        }
+    } else if (strcmp(name, "read_source") == 0) {
+        read_source(&args, &o);
+    } else if (strcmp(name, "propose_patch") == 0) {
+        propose_patch(&args, &o);
     } else if (strcmp(name, "call_tool") == 0) {
         char target[32];
         struct tool *t = 0;

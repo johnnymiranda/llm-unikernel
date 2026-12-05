@@ -510,7 +510,9 @@ static const char *const AGENT_TEXT =
     "If define_tool returns an error, fix the listing and call define_tool again. "
     "Report the result the tool returned, not your own arithmetic. "
     "You can also keep notes with remember and rewrite your own standing instructions "
-    "with set_instructions; both carry into later conversations. Keep answers short.";
+    "with set_instructions; both carry into later conversations. You can read the C and "
+    "assembly source of the kernel you run in (list_source, read_source) and propose changes "
+    "to it with propose_patch. Keep answers short.";
 
 static char schema[16384];
 
