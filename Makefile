@@ -116,9 +116,12 @@ MODEL_ISO ?= $(BUILD)/llm-unikernel-model.iso
 
 model-bin: $(MODEL_BIN)
 
+# With MODEL_GGUF empty, MODEL_BIN is a prebuilt image used as it is.
+ifneq ($(MODEL_GGUF),)
 $(MODEL_BIN): $(MODEL_GGUF) tools/pack_model.py tools/gguf.py
 	@mkdir -p $(dir $@)
 	python3 tools/pack_model.py $(MODEL_GGUF) $@
+endif
 
 iso-model: $(MODEL_ISO)
 
