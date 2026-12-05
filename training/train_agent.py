@@ -65,7 +65,7 @@ def encode(tok, sample, max_len):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", required=True)
+    ap.add_argument("--data", required=True, help="one or more JSONL files, comma-separated")
     ap.add_argument("--base", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--epochs", type=float, default=1.0)
@@ -88,7 +88,7 @@ def main():
         target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]))
     model.print_trainable_parameters()
 
-    rows = [json.loads(l) for l in open(a.data)]
+    rows = [json.loads(l) for path in a.data.split(",") if os.path.exists(path) for l in open(path)]
     random.Random(0).shuffle(rows)
     if a.limit:
         rows = rows[:a.limit]

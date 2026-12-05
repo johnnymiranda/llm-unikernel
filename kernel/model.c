@@ -266,6 +266,16 @@ static void tmpl(struct seq *s, const char *text) {
     }
 }
 
+static const char *strstr_(const char *h, const char *n) {
+    uint32_t nl = (uint32_t)strlen(n);
+    for (; *h; h++) {
+        if (strncmp(h, n, nl) == 0) {
+            return h;
+        }
+    }
+    return 0;
+}
+
 static void print_rate(const char *what, uint32_t n, uint64_t ticks) {
     if (ticks == 0) {
         ticks = 1;
@@ -284,6 +294,8 @@ struct calls {
     int n;
     uint32_t len[MAX_CALLS];
     char text[MAX_CALLS][CALL_CAP];
+    uint32_t reply_len; /* the text outside tool calls */
+    char reply[2048];
 };
 
 static uint32_t last_prefill, last_made;
@@ -314,6 +326,8 @@ static int generate(struct calls *calls) {
     int in_call = 0, stopped = 0;
     if (calls) {
         calls->n = 0;
+        calls->reply_len = 0;
+        calls->reply[0] = 0;
     }
     u8_need = 0;
     console_set_color(COL_FG);
@@ -351,6 +365,10 @@ static int generate(struct calls *calls) {
                 }
             } else {
                 put_bytes(b, len);
+                for (uint32_t i = 0; calls && i < len && calls->reply_len + 1 < sizeof calls->reply; i++) {
+                    calls->reply[calls->reply_len++] = (char)b[i];
+                    calls->reply[calls->reply_len] = 0;
+                }
             }
         }
         if (pos >= llm_ctx_len(M)) {
@@ -621,11 +639,71 @@ static void show_call(const char *name, const char *json, const char *result) {
 
 #define AGENT_ROUNDS 6
 
+/* ------------------------------------------------------------ self-training log
+   A turn in which the model wrote a tool that passed its own examples,
+   called it, and reported the tool's result is a verified success. It is
+   printed as `agent-sample {json}`, in the format of scripts/agent_data.py,
+   so its own successes can go back into its training set
+   (scripts/selftrain.sh). */
+
+static char tlog[32768];
+static uint32_t tlog_len;
+static int tlog_defined, tlog_called;
+static char tlog_result[32];
+
+static void tl_raw(const char *t) {
+    while (*t && tlog_len + 1 < sizeof tlog) {
+        tlog[tlog_len++] = *t++;
+    }
+    tlog[tlog_len] = 0;
+}
+
+static void tl_str(const char *t) {
+    tl_raw("\"");
+    for (; *t && tlog_len + 8 < sizeof tlog; t++) {
+        unsigned char c = (unsigned char)*t;
+        if (c == '"' || c == '\\') {
+            tlog[tlog_len++] = '\\';
+            tlog[tlog_len++] = (char)c;
+        } else if (c == '\n') {
+            tl_raw("\\n");
+        } else if (c >= 32 && c < 127) {
+            tlog[tlog_len++] = (char)c;
+        }
+    }
+    tlog[tlog_len] = 0;
+    tl_raw("\"");
+}
+
+static void tl_emit(const char *reply) {
+    if (!tlog_defined || !tlog_called || !tlog_result[0] || !strstr_(reply, tlog_result)) {
+        return;
+    }
+    tl_raw(", {\"role\": \"assistant\", \"content\": ");
+    tl_str(reply);
+    tl_raw("}]}");
+    const char *m = "\r\nagent-sample ";
+    while (*m) {
+        hal_serial_putc(*m++);
+    }
+    for (const char *p = tlog; *p; p++) {
+        hal_serial_putc(*p);
+    }
+    hal_serial_putc('\r');
+    hal_serial_putc('\n');
+}
+
 static void agent_turn(const char *text) {
     static uint32_t ids[16384];
     static struct calls calls;
     static char result[8192];
     struct seq s = {ids, 0, 16384};
+    tlog_len = 0;
+    tlog_defined = tlog_called = 0;
+    tlog_result[0] = 0;
+    tl_raw("{\"source\": \"model\", \"turns\": [{\"role\": \"user\", \"content\": ");
+    tl_str(text);
+    tl_raw("}");
     tmpl(&s, "\n<|im_start|>user\n");
     plain(&s, text);
     tmpl(&s, ASSISTANT_OPEN);
@@ -637,6 +715,9 @@ static void agent_turn(const char *text) {
         console_putc('\n');
         stats(stopped);
         if (stopped || calls.n == 0) {
+            if (!stopped) {
+                tl_emit(calls.reply);
+            }
             return;
         }
         s.n = 0;
@@ -645,6 +726,22 @@ static void agent_turn(const char *text) {
             char name[32];
             tools_call(calls.text[i], calls.len[i], result, sizeof result, name, sizeof name);
             show_call(name, calls.text[i], result);
+            tl_raw(", {\"role\": \"assistant\", \"tool_call\": ");
+            tl_raw(calls.text[i]); /* tools_call parsed it: it is JSON */
+            tl_raw("}, {\"role\": \"tool\", \"content\": ");
+            tl_str(result);
+            tl_raw("}");
+            if (strcmp(name, "define_tool") == 0 && strncmp(result, "defined", 7) == 0 &&
+                strstr_(result, "examples passed")) {
+                tlog_defined = 1;
+            } else if (tlog_defined && strncmp(result, "result: ", 8) == 0) {
+                tlog_called = 1;
+                uint32_t k = 0;
+                for (const char *p = result + 8; *p && *p != '\n' && k + 1 < sizeof tlog_result; p++) {
+                    tlog_result[k++] = *p;
+                }
+                tlog_result[k] = 0;
+            }
             tmpl(&s, "\n<tool_response>\n");
             plain(&s, result);
             tmpl(&s, "\n</tool_response>");

@@ -59,6 +59,7 @@ class VM:
                 time.sleep(0.05)
         if not self.s:
             raise SystemExit("no serial socket")
+        self.log = []
         self.until("llm-unikernel> ", 180)
 
     def until(self, needle, timeout):
@@ -74,7 +75,9 @@ class VM:
             if not chunk:
                 raise EOFError(data.decode(errors="replace")[-1500:])
             data += chunk
-        return data.decode(errors="replace").replace("\r", "")
+        text = data.decode(errors="replace").replace("\r", "")
+        self.log.append(text)
+        return text
 
     def cmd(self, line, needle="llm-unikernel> ", timeout=60):
         self.s.sendall(line.encode() + b"\r")
@@ -162,12 +165,12 @@ def build(a):
           f"{os.path.relpath(a.out, ROOT)}")
 
 
-def evaluate(a):
+def evaluate(a, families=None, log_path=None):
     rng = random.Random(a.seed + 1)
     vm = VM(a.iso)
     vm.cmd(f"temp {a.temp}")
     rows = []
-    for fam in T.HOLDOUT:
+    for fam in families or T.HOLDOUT:
         for k in range(a.per):
             desc, ref, _ = T.TASKS[fam]
             name = f"{fam}{k}"
@@ -196,9 +199,49 @@ def evaluate(a):
             print(f"{fam:9s} defined={int(defined)} correct={int(correct)} reported={int(reported)}",
                   flush=True)
     vm.close()
+    if log_path:
+        with open(log_path, "a") as f:
+            f.write("".join(vm.log))
     n = len(rows)
-    print(f"eval: {n} tasks  defined {sum(r[1] for r in rows)}/{n}  correct "
+    print(f"{'practice' if families else 'eval'}: {n} tasks  defined {sum(r[1] for r in rows)}/{n}  correct "
           f"{sum(r[2] for r in rows)}/{n}  reported the right result {sum(r[3] for r in rows)}/{n}")
+
+
+def practice(a):
+    """The agent attempts training-family tasks; the kernel logs each verified
+    success as agent-sample. Never held-out families."""
+    fams = [f for f in T.TASKS if f not in T.HOLDOUT]
+    random.Random(a.seed).shuffle(fams)
+    evaluate(a, fams[:a.families], a.log)
+
+
+def harvest(a):
+    """agent-sample lines from logs -> training rows, with the kernel's own
+    system prompt. A sample whose tools touch a held-out family is dropped,
+    so the eval stays held out."""
+    vm = VM(a.iso)
+    sysp = system_prompt(vm)
+    vm.close()
+    kept = dropped = 0
+    with open(a.out, "w") as out:
+        for path in a.logs:
+            for line in open(path, errors="replace"):
+                if not line.startswith("agent-sample "):
+                    continue
+                try:
+                    row = json.loads(line[len("agent-sample "):])
+                except json.JSONDecodeError:
+                    dropped += 1
+                    continue
+                text = json.dumps(row).lower()
+                if any(h in text for h in T.HOLDOUT):
+                    dropped += 1
+                    continue
+                row["system"] = sysp
+                out.write(json.dumps(row) + "\n")
+                kept += 1
+    print(f"harvest: {kept} of the model's own verified successes kept, {dropped} dropped, "
+          f"written to {os.path.relpath(a.out, ROOT)}")
 
 
 def main():
@@ -214,8 +257,19 @@ def main():
     e.add_argument("--per", type=int, default=2)
     e.add_argument("--temp", type=int, default=0)
     e.add_argument("--seed", type=int, default=1)
+    p = sub.add_parser("practice")
+    p.add_argument("--iso", default=os.path.join(ROOT, "build", "llm-unikernel-model.iso"))
+    p.add_argument("--per", type=int, default=2)
+    p.add_argument("--families", type=int, default=12)
+    p.add_argument("--temp", type=int, default=700)
+    p.add_argument("--seed", type=int, default=2)
+    p.add_argument("--log", default=os.path.join(OUT, "practice.log"))
+    h = sub.add_parser("harvest")
+    h.add_argument("--iso", default=os.path.join(ROOT, "build", "llm-unikernel.iso"))
+    h.add_argument("--out", default=os.path.join(OUT, "agent_harvest.jsonl"))
+    h.add_argument("logs", nargs="+")
     a = ap.parse_args()
-    build(a) if a.mode == "build" else evaluate(a)
+    {"build": build, "eval": evaluate, "practice": practice, "harvest": harvest}[a.mode](a)
 
 
 if __name__ == "__main__":
