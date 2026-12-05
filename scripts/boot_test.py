@@ -227,6 +227,8 @@ AMBER = bytes((0xF0, 0xA2, 0x02))
 RAY_WALL = bytes((0x6B, 0x4F, 0x3A))
 RAY_CEIL = bytes((0x1C, 0x24, 0x30))
 RAY_FLOOR = bytes((0x3A, 0x31, 0x28))
+RAY_DOOR = bytes((0xC4, 0xA1, 0x5A))
+RAY_SPRITE = bytes((0xD4, 0x57, 0x7A))
 
 
 def cursor_bars(w, h, rgb):
@@ -601,6 +603,33 @@ def guest_checks(ser, mon, tag):
         raise SystemExit(
             f"{tag}: ray south band {south_band:.3f} top {south_top:.3f} "
             f"bot {south_bot:.3f} wall {south_wall:.3f}")
+    # Thirty-two more `d` keys turn from +y to -y. The door is on that axis.
+    # The sprite sits one cell east of it, so the center pixel stays the door.
+    for _ in range(32):
+        mon_cmd(mon, "sendkey d")
+        time.sleep(0.04)
+    time.sleep(0.8)
+    w, h, rgb = screendump(mon, ppm)
+    north_door = color_frac(rgb, RAY_DOOR)
+    north_sprite = color_frac(rgb, RAY_SPRITE)
+    center = rgb[((h // 2) * w + w // 2) * 3:((h // 2) * w + w // 2) * 3 + 3]
+    write_png(os.path.join(BUILD, f"guest-ray-north-{tag}.png"), w, h, rgb)
+    if (center != RAY_DOOR or not 0.02 < north_door < 0.08 or not 0.10 < north_sprite < 0.22):
+        raise SystemExit(
+            f"{tag}: ray north door {north_door:.3f} sprite {north_sprite:.3f} "
+            f"center {center.hex()}")
+    mon_cmd(mon, "sendkey e")
+    time.sleep(0.8)
+    w, h, rgb = screendump(mon, ppm)
+    open_door = color_frac(rgb, RAY_DOOR)
+    open_sprite = color_frac(rgb, RAY_SPRITE)
+    open_wall = color_frac(rgb, RAY_WALL)
+    center = rgb[((h // 2) * w + w // 2) * 3:((h // 2) * w + w // 2) * 3 + 3]
+    write_png(os.path.join(BUILD, f"guest-ray-open-{tag}.png"), w, h, rgb)
+    if center != RAY_WALL or open_door > 0.005 or not 0.10 < open_sprite < 0.22 or open_wall < 0.05:
+        raise SystemExit(
+            f"{tag}: ray open door {open_door:.3f} sprite {open_sprite:.3f} "
+            f"wall {open_wall:.3f} center {center.hex()}")
     mon_cmd(mon, "sendkey q")
     wait_for(ser, "guest-exit: press a key", 10)
     mon_cmd(mon, "sendkey spc")
@@ -619,7 +648,8 @@ def guest_checks(ser, mon, tag):
             if not re.search(pat, out):
                 raise SystemExit(f"{tag}: {name} report does not match {pat!r}:\n{out}")
     return (f"  rect ok, pong {secs:.1f} s {vsyncs} frames, paddle {y0}->{y1},"
-            f" ray east {east_wall:.2f} south {south_wall:.2f},"
+            f" ray east {east_wall:.2f} south {south_wall:.2f}"
+            f" north door {north_door:.3f} sprite {north_sprite:.3f},"
             f" {len(BAD_GUESTS)} sandbox violations caught")
 
 

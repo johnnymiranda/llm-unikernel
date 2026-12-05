@@ -9,8 +9,10 @@
 
    map_cell returns 0 for empty. Otherwise the low 24 bits are 0xRRGGBB
    and bit 24 is set when the cell is a door. Out of range is a wall, so
-   a ray ends. The column generation draws the color and leaves the door
-   closed. A later generation tests WORLD_DOOR. */
+   a ray ends. door_open clears a door cell, after which map_cell returns
+   0 there. Sprites are not cells: sprite_n and sprite_x/y/rgb describe
+   them. The column draws a closed door's color. The door generation opens
+   one. The sprite generation draws the billboards. */
 
 #define WORLD_WALL 0x6B4F3Au
 #define WORLD_DOOR_COLOR 0xC4A15Au
@@ -24,5 +26,11 @@ uint32_t world_cell(int64_t x, int64_t y);
 int64_t world_spawn_x(void);
 int64_t world_spawn_y(void);
 int64_t world_spawn_ang(void);
+/* 1 if (x, y) was a door and is now empty. */
+int world_open(int64_t x, int64_t y);
+int world_sprite_n(void);
+int64_t world_sprite_x(int64_t index);
+int64_t world_sprite_y(int64_t index);
+uint32_t world_sprite_rgb(int64_t index);
 
 #endif

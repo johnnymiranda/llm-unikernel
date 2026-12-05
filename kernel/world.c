@@ -1,5 +1,6 @@
 /* Phase 10 map. Original geometry, not a WAD. The column guest asks for
-   cells; it does not carry this grid. */
+   cells; it does not carry this grid. (13, 3) is a door on the north axis
+   from the spawn. The sprite is not a cell. */
 
 #include "world.h"
 
@@ -11,11 +12,11 @@
 #define SPAWN_X 13
 #define SPAWN_Y 8
 
-static const char map[MAP_H][MAP_W + 1] = {
+static char map[MAP_H][MAP_W + 1] = {
     "################",
     "#..............#",
     "#..............#",
-    "#..............#",
+    "#............D.#",
     "#..............#",
     "#..............#",
     "#..............#",
@@ -62,4 +63,46 @@ int64_t world_spawn_y(void) {
 
 int64_t world_spawn_ang(void) {
     return 0;
+}
+
+int world_open(int64_t x, int64_t y) {
+    if (x < 0 || y < 0 || x >= MAP_W || y >= MAP_H) {
+        return 0;
+    }
+    if (map[y][x] != 'D') {
+        return 0;
+    }
+    map[y][x] = '.';
+    return 1;
+}
+
+/* One cell east of the north ray and two cells north of the spawn, so a
+   north view shows it beside the door and an east or south view does not. */
+static const int64_t sprite_x[] = {((int64_t)14 << 16) + 32768};
+static const int64_t sprite_y[] = {((int64_t)6 << 16) + 32768};
+static const uint32_t sprite_rgb[] = {0xD4577Au};
+
+int world_sprite_n(void) {
+    return (int)(sizeof sprite_x / sizeof sprite_x[0]);
+}
+
+int64_t world_sprite_x(int64_t index) {
+    if (index < 0 || index >= world_sprite_n()) {
+        return 0;
+    }
+    return sprite_x[index];
+}
+
+int64_t world_sprite_y(int64_t index) {
+    if (index < 0 || index >= world_sprite_n()) {
+        return 0;
+    }
+    return sprite_y[index];
+}
+
+uint32_t world_sprite_rgb(int64_t index) {
+    if (index < 0 || index >= world_sprite_n()) {
+        return 0;
+    }
+    return sprite_rgb[index];
 }

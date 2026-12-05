@@ -58,6 +58,16 @@ static uint64_t service(uint64_t id, const uint64_t a[5], int *stop) {
         return (uint64_t)world_spawn_y();
     case ABI_SPAWN_ANG:
         return (uint64_t)world_spawn_ang();
+    case ABI_DOOR_OPEN:
+        return (uint64_t)world_open((int64_t)a[0], (int64_t)a[1]);
+    case ABI_SPRITE_N:
+        return (uint64_t)world_sprite_n();
+    case ABI_SPRITE_X:
+        return (uint64_t)world_sprite_x((int64_t)a[0]);
+    case ABI_SPRITE_Y:
+        return (uint64_t)world_sprite_y((int64_t)a[0]);
+    case ABI_SPRITE_RGB:
+        return world_sprite_rgb((int64_t)a[0]);
     default:
         return (uint64_t)-1;
     }
@@ -285,10 +295,10 @@ const struct guest_prog *guest_find(const char *name) {
     return 0;
 }
 
-/* Phase 10 generations, in link order. The first owns `start`. A later
-   sprite or door file is appended here so its labels resolve in the same
-   assembly. The map itself is not a listing; the kernel owns it. */
-static const char *const ray_parts[] = {"ray_column"};
+/* Phase 10 generations, in link order. The first owns `start` and calls
+   more_keys and draw_sprites, which the later files define. The map and
+   the sprites are not listings; the kernel owns them. */
+static const char *const ray_parts[] = {"ray_column", "ray_door", "ray_sprite"};
 #define RAY_PAGES 16
 
 static char *link_parts(const char *const *names, int n, uint64_t pages) {
@@ -403,5 +413,5 @@ void guest_list(void) {
         }
         kprintf(" %s\n", guest_progs[i].about);
     }
-    kprintf("ray        linked column; the kernel owns the map\n");
+    kprintf("ray        linked column, door, and sprite\n");
 }

@@ -1,5 +1,6 @@
 ; DDA column. The kernel owns the map; this generation asks map_cell.
-; `ray` links this file (and, later, the sprite and door generations).
+; `ray` links ray_door.s and ray_sprite.s after this file. An unknown key
+; jumps to more_keys. draw_view calls draw_sprites once the columns are up.
 ; w/s move, a/d turn, q quits. Positions are 16.16 cell units.
 
 STRIDE equ 8
@@ -47,7 +48,7 @@ read_keys:
     je key_left
     cmp rax, 'd'
     je key_right
-    jmp read_keys
+    jmp more_keys
 key_forward:
     mov rax, [ang]
     call cos_at
@@ -134,6 +135,7 @@ draw_col:
     add qword [col], STRIDE
     jmp draw_col
 draw_done:
+    call draw_sprites
     ret
 
 ; One stripe. Fixed-point DDA: delta is abs(1/ray) in 16.16.

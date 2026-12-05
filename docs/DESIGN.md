@@ -255,12 +255,17 @@ System V. Integer arguments in `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`. Return in
 | `spawn_x` | 12 | | 16.16 cell position |
 | `spawn_y` | 13 | | 16.16 cell position |
 | `spawn_ang` | 14 | | 0..255. 0 faces +x, 64 faces +y |
+| `door_open` | 15 | cell column, cell row | 1 if that cell was a door and is now empty |
+| `sprite_n` | 16 | | how many sprites |
+| `sprite_x` | 17 | index | 16.16 cell position |
+| `sprite_y` | 18 | index | 16.16 cell position |
+| `sprite_rgb` | 19 | index | `0xRRGGBB` |
 
 Ids already in a training set do not move. New calls are appended.
 
 `getkey` is non-blocking. The guest does not know the resolution; it asks. Colors are `0xRRGGBB` and the kernel packs them into the framebuffer format. A guest that writes the framebuffer pointer directly takes a page fault, which is the lesson the repair loop is for.
 
-The map is the kernel's (`kernel/world.c`). A listing reads it with `map_cell` and does not embed the grid. Out of range is a wall, so a ray ends. Bit 24 marks a door; the column generation draws the low 24 bits and leaves the door closed. `spawn_x` and `spawn_y` are the player start in 16.16 cell units, one cell being 65536. `ray` concatenates the `ray_*` generations and runs that listing.
+The map is the kernel's (`kernel/world.c`). A listing reads it with `map_cell` and does not embed the grid. Out of range is a wall, so a ray ends. Bit 24 marks a door. The column generation draws the low 24 bits. `door_open` clears that cell, and the next `map_cell` returns 0. Sprites are not cells. `sprite_n`, `sprite_x`, `sprite_y`, and `sprite_rgb` describe them. `spawn_x` and `spawn_y` are the player start in 16.16 cell units, one cell being 65536. `ray` concatenates `ray_column`, `ray_door`, and `ray_sprite`, in that order, and runs that listing. The column calls `more_keys` and `draw_sprites`, which the later files define.
 
 ```asm
 start:
@@ -315,7 +320,7 @@ The corpus is original programs written against the ABI. It is not id's source a
 7. **Fine-tune.** The corpus, the full Qwen3-0.6B trainer, the Q8_0 export, and the packer are in the tree (`scripts/flywheel.py`, `training/train_sft.py`, `training/export_q8.py`). The oracle is phase 3 plus phase 4, and the repair pairs are phase 5. Closing the phase means a CUDA checkpoint whose holdout `assemble_ok` and `run_ok` beat the base model. The first measured run did that. The numbers are in `docs/TRAINING.md`. Pong `smoke_ok` is still open.
 8. **Model-written Pong.** `scripts/eval_holdout.py` scores `smoke_ok` on the held-out prompts, which are frozen in `training/holdout.py` and rejected from the corpus by a 5-word gram check. The curriculum target for that predicate is `training/seeds/volley.s`, and the flywheel keeps a game only when the same judge passes. The milestone is not closed until a fine-tuned checkpoint, packed into the ISO, passes that bar. The hand-written guests are the judge's self-test (`--self-test`), not the model.
 9. **Flappy.** Same bar. Expect to need the fine-tune. If `smoke_ok` is still ~0 after a real data flywheel, that is the signal to full-fine-tune Qwen3-1.7B, not to jump to a 7B.
-10. **Raycaster.** Staged. The map format and the DDA column are in. `kernel/world.c` is the grid (empty, a wall color, a door bit) and the player start. `guest/ray_column.s` casts one column per stripe with `fillrect` and moves with `w`/`s`/`a`/`d`. `ray` links the `ray_*` parts, in order, and runs the result. Sprites and the door generation are not written. A single prompt that emits the whole thing is not the plan.
+10. **Raycaster.** The map, the DDA column, one sprite, and a door that opens are in. `kernel/world.c` is the grid (empty, a wall color, a door bit), the player start, and the sprite. `guest/ray_column.s` casts one column per stripe with `fillrect` and moves with `w`/`s`/`a`/`d`. `guest/ray_door.s` answers `e` by clearing the door on the facing axis. `guest/ray_sprite.s` draws each sprite as a square billboard after the columns. `ray` links those three, in that order. A shot that changes the sprite is phase 11. A single prompt that emits the whole view is not the plan.
 11. **Doom-like.** Staged the same way: movement, a map, walls, one enemy, a hitscan weapon, a door. Original geometry. No IWAD loader. "Playable" means WASD, a wall you cannot walk through, something you can shoot, and a door that opens. It does not mean shareware Doom compatibility.
 12. **Bare metal: Framework Laptop 13.** Below.
 13. **Not scheduled: aarch64.** Below.
