@@ -112,13 +112,52 @@ def args_text(a, b, c, fam):
     return ", ".join(parts), used
 
 
+FLIP = {"jge": "jl", "jl": "jge", "jle": "jg", "jg": "jle", "je": "jne", "jne": "je",
+        "ja": "jbe", "jbe": "ja", "jb": "jae", "jae": "jb"}
+ARITH = {"add": "sub", "sub": "add", "imul": "add", "shl": "shr", "shr": "shl", "sar": "shl"}
+REGS = [("rsi", "rdx"), ("rdi", "rsi"), ("rdx", "rdi")]
+
+
+def mutate(listing, rng):
+    """A plausible wrong first attempt: one realistic mistake in an otherwise
+    correct listing (a flipped jump, the wrong operation, the wrong
+    register, a dropped instruction, a typo, a missing halt_guest)."""
+    lines = listing.rstrip("\n").split("\n")
+    body = [i for i, l in enumerate(lines) if l.startswith("    ")]
+    kind = rng.choice(["flip", "arith", "reg", "drop", "typo", "nohalt"])
+    for i in rng.sample(body, len(body)):
+        op = lines[i].split()[0]
+        if kind == "flip" and op in FLIP:
+            lines[i] = lines[i].replace(op, FLIP[op], 1)
+        elif kind == "arith" and op in ARITH:
+            lines[i] = lines[i].replace(op, ARITH[op], 1)
+        elif kind == "reg" and op not in ("call",) and "," in lines[i]:
+            x, y = rng.choice(REGS)
+            if x in lines[i]:
+                lines[i] = lines[i].replace(x, y)
+            elif y in lines[i]:
+                lines[i] = lines[i].replace(y, x)
+            else:
+                continue
+        elif kind == "drop" and op != "call" and len(body) > 2:
+            del lines[i]
+        elif kind == "typo" and op not in ("call",):
+            lines[i] = lines[i].replace(op, op[:-1] if len(op) > 2 else op + "x", 1)
+        elif kind == "nohalt" and op == "call":
+            del lines[i]
+        else:
+            continue
+        return "\n".join(lines) + "\n"
+    return None
+
+
 def build(a):
     rng = random.Random(a.seed)
     fams = [f for f in T.TASKS if f not in T.HOLDOUT]
     vm = VM(a.iso)
     sysp = system_prompt(vm)
     os.makedirs(OUT, exist_ok=True)
-    kept = rejected = 0
+    kept = rejected = repaired = 0
     with open(a.out, "w") as f:
         for i in range(a.n):
             fam = fams[i % len(fams)]
@@ -130,8 +169,26 @@ def build(a):
             for _ in range(2):
                 p, q, r = T.args_for(fam, rng)
                 ex.append([p, q, r, ref(p, q, r)])
+            if rng.random() < a.repair_frac:
+                p, q, r = T.args_for(fam, rng)
+                ex.append([p, q, r, ref(p, q, r)])
             define = {"name": "define_tool", "arguments": {
                 "name": name, "description": desc, "listing": listing, "examples": ex}}
+            # Some samples start with a wrong attempt; the kernel's real error
+            # text is the tool turn, and the next turn is the fix. This is the
+            # part the model has to learn to stop resubmitting the same listing.
+            first = []
+            if len(ex) == 3:
+                for _ in range(8):
+                    bad = mutate(listing, rng)
+                    if bad is None or bad == listing:
+                        continue
+                    wrong = {"name": "define_tool", "arguments": dict(define["arguments"], listing=bad)}
+                    r0 = vm.toolcall(wrong)
+                    if r0.startswith("error"):
+                        first = [{"role": "assistant", "tool_call": wrong}, {"role": "tool", "content": r0}]
+                        break
+                    vm.toolcall({"name": "delete_tool", "arguments": {"name": name}})
             r1 = vm.toolcall(define)
             if not r1.startswith("defined"):
                 rejected += 1
@@ -150,7 +207,7 @@ def build(a):
             final = rng.choice([f"{name} returned {want}.", f"The tool returned {want}.",
                                 f"{name}({atext}) = {want}."])
             f.write(json.dumps({"system": sysp, "family": fam, "turns": [
-                {"role": "user", "content": user},
+                {"role": "user", "content": user}] + first + [
                 {"role": "assistant", "tool_call": define},
                 {"role": "tool", "content": r1},
                 {"role": "assistant", "tool_call": call},
@@ -158,10 +215,12 @@ def build(a):
                 {"role": "assistant", "content": final},
             ]}) + "\n")
             kept += 1
+            repaired += bool(first)
             if kept % 50 == 0:
                 print(f"{kept} samples", file=sys.stderr)
     vm.close()
-    print(f"build: {kept} samples kept, {rejected} rejected by the sandbox, written to "
+    print(f"build: {kept} samples kept ({repaired} start with a wrong attempt the kernel "
+          f"rejected), {rejected} rejected by the sandbox, written to "
           f"{os.path.relpath(a.out, ROOT)}")
 
 
@@ -301,6 +360,7 @@ def main():
     b.add_argument("--iso", default=os.path.join(ROOT, "build", "llm-unikernel.iso"))
     b.add_argument("--n", type=int, default=400)
     b.add_argument("--seed", type=int, default=1)
+    b.add_argument("--repair-frac", type=float, default=0.5)
     b.add_argument("--out", default=os.path.join(OUT, "agent_sft.jsonl"))
     e = sub.add_parser("eval")
     e.add_argument("--iso", default=os.path.join(ROOT, "build", "llm-unikernel-model.iso"))
