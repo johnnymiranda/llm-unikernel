@@ -1,0 +1,201 @@
+"""One headless qemu of the ISO, shared by the flywheel and the holdout judge.
+
+Serial is a socket the harness writes shell commands to. The monitor socket
+injects PS/2 keys and takes screendumps. KVM when it is usable, unless
+BOOT_TEST_ACCEL is set (CI forces tcg).
+"""
+
+import os
+import socket
+import subprocess
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def accel():
+    forced = os.environ.get("BOOT_TEST_ACCEL", "").strip()
+    if forced:
+        return forced
+    if os.access("/dev/kvm", os.W_OK):
+        return "kvm"
+    return "tcg"
+
+
+class GuestVM:
+    def __init__(self, iso, mem="512M"):
+        if not os.path.exists(iso):
+            raise SystemExit(f"missing {iso}; run make iso")
+        self.tmp = tempfile.TemporaryDirectory(prefix="guestvm-")
+        self.ser_path = os.path.join(self.tmp.name, "ser.sock")
+        self.mon_path = os.path.join(self.tmp.name, "mon.sock")
+        acc = accel()
+        self.proc = subprocess.Popen(
+            ["qemu-system-x86_64", "-machine", f"q35,accel={acc}", "-cpu", "qemu64",
+             "-m", mem, "-cdrom", iso, "-vga", "std", "-display", "none", "-nic", "none",
+             "-no-reboot",
+             "-chardev", f"socket,id=ser,path={self.ser_path},server=on,wait=on",
+             "-serial", "chardev:ser",
+             "-monitor", f"unix:{self.mon_path},server,nowait"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.ser = self._connect(self.ser_path, 20)
+        self.mon = self._connect(self.mon_path, 10)
+        self._until(self.mon, "(qemu)", 5)
+        self._until(self.ser, "llm-unikernel> ", 60)
+
+    def _connect(self, path, tries_s):
+        deadline = time.time() + tries_s
+        last = None
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                raise SystemExit(f"qemu exited {self.proc.returncode} before {path} connected")
+            try:
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.connect(path)
+                return s
+            except OSError as exc:
+                last = exc
+                time.sleep(0.05)
+        raise SystemExit(f"socket {path} never came up: {last}")
+
+    def _until(self, sock, needle, timeout):
+        data = b""
+        end = time.time() + timeout
+        want = needle.encode()
+        while want not in data:
+            sock.settimeout(max(0.05, min(1.0, end - time.time())))
+            try:
+                chunk = sock.recv(1 << 16)
+            except socket.timeout:
+                if time.time() > end:
+                    raise TimeoutError(data.decode(errors="replace")[-800:])
+                continue
+            if not chunk:
+                raise EOFError(data.decode(errors="replace")[-800:])
+            data += chunk
+        return data
+
+    def cmd(self, line, timeout=30):
+        self.ser.sendall(line.encode() + b"\r")
+        return self._until(self.ser, "llm-unikernel> ", timeout).decode(errors="replace")
+
+    def load(self, listing):
+        # 115200 8n1 is about 11 kB/s, and the UART FIFO is 16 bytes. Blasting
+        # a few hundred lines from the host drops bytes under TCG. Pace the
+        # send so the guest's poll loop keeps up.
+        self.ser.sendall(b"load\r")
+        time.sleep(0.02)
+        for line in listing.split("\n"):
+            if line.endswith("\r"):
+                line = line[:-1]
+            payload = line.encode() + b"\r"
+            self.ser.sendall(payload)
+            time.sleep(max(0.001, len(payload) / 8000.0))
+        self.ser.sendall(b".end\r")
+        return self._until(self.ser, "llm-unikernel> ", 20).decode(errors="replace")
+
+    def run(self, frames=0, timeout=60):
+        """Run program user. Returns the serial text through the next prompt.
+
+        A guest that actually runs prints guest-exit and waits for a key.
+        An assemble error returns to the prompt immediately.
+        """
+        if frames:
+            self.ser.sendall(f"runframes {frames} user\r".encode())
+        else:
+            self.ser.sendall(b"run user\r")
+        data = b""
+        end = time.time() + timeout
+        while b"llm-unikernel> " not in data:
+            self.ser.settimeout(max(0.05, min(1.0, end - time.time())))
+            try:
+                chunk = self.ser.recv(1 << 16)
+            except socket.timeout:
+                if time.time() > end:
+                    raise TimeoutError(data.decode(errors="replace")[-800:])
+                # Still drawing. The caller may screendump between polls;
+                # this method is the blocking form.
+                continue
+            if not chunk:
+                raise EOFError(data.decode(errors="replace")[-800:])
+            data += chunk
+            if b"guest-exit: press a key" in data and b"llm-unikernel> " not in data:
+                self.sendkey("spc")
+        return data.decode(errors="replace")
+
+    def start_run(self):
+        """Begin `run user` and return control while the guest is on screen."""
+        self.ser.sendall(b"run user\r")
+
+    def pump(self, seconds):
+        """Read serial for up to `seconds`, stopping early on guest-exit or the prompt."""
+        data = b""
+        end = time.time() + seconds
+        while time.time() < end:
+            if b"guest-exit: press a key" in data or b"llm-unikernel> " in data:
+                break
+            self.ser.settimeout(max(0.05, min(0.3, end - time.time())))
+            try:
+                chunk = self.ser.recv(1 << 16)
+            except socket.timeout:
+                continue
+            if not chunk:
+                break
+            data += chunk
+        return data
+
+    def release(self, already=b"", timeout=20):
+        """Serial bytes already read, plus the rest through the next prompt.
+
+        If the guest is sitting on `guest-exit`, press space once so the
+        shell prints the report. Do not press it twice.
+        """
+        data = already if isinstance(already, (bytes, bytearray)) else already.encode()
+        if b"guest-exit: press a key" in data and b"llm-unikernel> " not in data:
+            self.sendkey("spc")
+        if b"llm-unikernel> " not in data:
+            data += self._until(self.ser, "llm-unikernel> ", timeout)
+        return data.decode(errors="replace")
+
+    def sendkey(self, key):
+        self.mon.sendall(f"sendkey {key}\n".encode())
+        self._until(self.mon, "(qemu)", 10)
+
+    def screendump(self):
+        path = os.path.join(self.tmp.name, "shot.ppm")
+        if os.path.exists(path):
+            os.remove(path)
+        self.mon.sendall(f"screendump {path}\n".encode())
+        self._until(self.mon, "(qemu)", 10)
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            if os.path.exists(path) and os.path.getsize(path) > 32:
+                break
+            time.sleep(0.02)
+        time.sleep(0.05)
+        return read_ppm(path)
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait(timeout=5)
+        self.tmp.cleanup()
+
+
+def read_ppm(path):
+    with open(path, "rb") as f:
+        magic = f.readline().strip()
+        if magic != b"P6":
+            raise SystemExit(f"screendump is {magic!r}, expected P6")
+        line = f.readline()
+        while line.startswith(b"#"):
+            line = f.readline()
+        w, h = (int(x) for x in line.split())
+        maxv = int(f.readline())
+        if maxv != 255:
+            raise SystemExit(f"unexpected ppm max {maxv}")
+        raw = f.read()
+    if len(raw) < w * h * 3:
+        raise SystemExit(f"short ppm: {len(raw)} for {w}x{h}")
+    return w, h, raw[:w * h * 3]

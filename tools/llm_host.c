@@ -37,7 +37,8 @@ static double now(void) {
 
 int main(int argc, char **argv) {
     if (argc < 4) {
-        fprintf(stderr, "usage: llm_host MODEL tokenize TEXT | generate PROMPT N | raw IDS N\n");
+        fprintf(stderr, "usage: llm_host MODEL tokenize TEXT | generate PROMPT N | "
+                        "sample PROMPT N TEMP_MILLI | raw IDS N\n");
         return 2;
     }
     int fd = open(argv[1], O_RDONLY);
@@ -63,7 +64,8 @@ int main(int argc, char **argv) {
     struct llm_alloc a = {xalloc, xfree};
     struct llm *m;
     const char *why;
-    if (llm_open(&m, img, st.st_size, 512, 0, &a, &why) != 0) {
+    /* Clamped to the rope table. 2048 matches a 4 GiB guest's context. */
+    if (llm_open(&m, img, st.st_size, 2048, 0, &a, &why) != 0) {
         fprintf(stderr, "llm_open: %s\n", why);
         return 1;
     }
@@ -173,7 +175,10 @@ int main(int argc, char **argv) {
         return 0;
     }
     int steps = argc > 4 ? atoi(argv[4]) : 16;
-    if (strcmp(argv[2], "generate") == 0) {
+    int sample = strcmp(argv[2], "sample") == 0;
+    uint32_t temp_milli = sample && argc > 5 ? (uint32_t)atoi(argv[5]) : 0;
+    uint64_t rng = (uint64_t)time(0) ^ (uint64_t)getpid() << 17;
+    if (strcmp(argv[2], "generate") == 0 || sample) {
         ids[n++] = h->tok_im_start;
         n += llm_encode(m, "user\n", ids + n, 4096 - n);
         n += llm_encode(m, argv[3], ids + n, 4096 - n);
@@ -205,8 +210,8 @@ int main(int argc, char **argv) {
     printf("gen");
     fflush(stdout);
     for (int s = 0; s < steps; s++) {
-        int32_t lm;
-        uint32_t tok = llm_argmax(m, &lm);
+        int32_t lm = 0;
+        uint32_t tok = sample ? llm_sample(m, temp_milli, 20, 800, &rng) : llm_argmax(m, &lm);
         if (getenv("LLM_MARGIN")) {
             float best = m->logits[tok], second = -1e30f;
             for (uint32_t v = 0; v < h->vocab; v++) {

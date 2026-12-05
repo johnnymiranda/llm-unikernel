@@ -273,8 +273,10 @@ const struct guest_prog *guest_find(const char *name) {
 }
 
 /* Shell: run a built-in listing. The guest's picture stays on screen until
-   a key is pressed, so it can be looked at (and screendumped by the test). */
-void guest_command(const char *name) {
+   a key is pressed, so it can be looked at (and screendumped by the test).
+   frames == 0 runs until halt, fault, timeout, or Esc. A non-zero cap ends
+   the guest with "ran its frames" at that many vsyncs, which is run_ok. */
+static void guest_command_capped(const char *name, uint64_t frames) {
     const struct guest_prog *p = guest_find(name);
     if (!p) {
         console_set_color(COL_RED);
@@ -284,7 +286,11 @@ void guest_command(const char *name) {
     }
     struct guest_report rep;
     console_status("  guest running   esc stops it");
-    guest_run(p->src, &rep);
+    if (frames) {
+        guest_run_limited(p->src, frames, &rep);
+    } else {
+        guest_run(p->src, &rep);
+    }
     if (rep.stage == GUEST_STAGE_RUN) {
         const char *m = "guest-exit: press a key\r\n";
         while (*m) {
@@ -298,6 +304,14 @@ void guest_command(const char *name) {
     }
     console_status(0);
     guest_print_report(p->name, p->src, &rep);
+}
+
+void guest_command(const char *name) {
+    guest_command_capped(name, 0);
+}
+
+void guest_command_frames(const char *name, uint64_t frames) {
+    guest_command_capped(name, frames);
 }
 
 void guest_repair_command(const char *name) {

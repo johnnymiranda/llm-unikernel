@@ -143,7 +143,7 @@ qm start 9000
 | `kernel/` | Console and shell. No port I/O |
 | `docs/DESIGN.md` | Architecture, ABI, sandbox, roadmap, Framework Laptop 13 |
 | `docs/TRAINING.md` | Fine-tune plan for one 32 GB GPU |
-| `training/` | `pyproject.toml` only |
+| `training/` | Fine-tune scripts. Weights stay in `training/out/` |
 | `scripts/boot_test.py` | The QEMU test `make test` runs |
 | `scripts/kvm-test.sh` | Boot and module tests with KVM required |
 | `scripts/pve-kvm-test.sh` | Runs `kvm-test.sh` in a Proxmox container |

@@ -500,6 +500,21 @@ def guest_checks(ser, mon, tag):
     if "rect: halted after" not in out:
         raise SystemExit(f"{tag}: rect did not halt cleanly:\n{out}")
 
+    # runframes caps a guest at N vsyncs. One vsync, then the frame limit,
+    # must win over the halt that would have been the next instruction.
+    ser.sendall(b"load\r")
+    for line in (b"start:", b"    call vsync", b"    call vsync", b"    call halt_guest", b".end"):
+        ser.sendall(line + b"\r")
+    loaded = wait_for(ser, "llm-unikernel> ", 10).decode(errors="replace")
+    if "loaded     4 lines as program user" not in loaded:
+        raise SystemExit(f"{tag}: load for runframes:\n{loaded}")
+    ser.sendall(b"runframes 1 user\r")
+    wait_for(ser, "guest-exit: press a key", 10)
+    mon_cmd(mon, "sendkey spc")
+    out = wait_for(ser, "llm-unikernel> ", 10).decode(errors="replace")
+    if "user: ran its frames after 1 vsyncs" not in out:
+        raise SystemExit(f"{tag}: runframes:\n{out}")
+
     ser.sendall(b"pong\r")
     started = time.time()
     time.sleep(1.5)

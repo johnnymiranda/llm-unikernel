@@ -2,7 +2,7 @@
 
 Fine-tune a small model so it emits the assembly dialect in `docs/DESIGN.md`. The kernel runs the result on the CPU. Training does not.
 
-This is sized for one 32 GB NVIDIA GPU (RTX 5090 class) on Windows. The toolchain lives in WSL2. No hostnames, no machine names, no paths off this repo. `training/` holds a `pyproject.toml` and nothing else. There are no training scripts yet, and there must be no weights and no datasets in git.
+This is sized for one 32 GB NVIDIA GPU (RTX 5090 class) on Windows. The toolchain lives in WSL2. No hostnames, no machine names, no paths off this repo. `training/` holds the fine-tune. Weights, the JSONL, and GGUFs stay in `training/out/` and are not committed. Regenerate them with the commands below.
 
 ## Recommendation
 
@@ -64,7 +64,7 @@ Held-out prompts are written down before the first training run and never mutate
 | Metric | Pass |
 | --- | --- |
 | `assemble_ok` | The host assembler accepts the listing and the bytes match the golden file for any seed that has one. |
-| `run_ok` | The sandbox runs it for 300 frames with no `#PF`, `#UD`, `#GP`, `#DE`, `#DF`, and no timeout. The program called `vsync`. |
+| `run_ok` | The sandbox accepts the listing. It halted through `halt_guest`, or it reached 300 `vsync`s, with no fault and no timeout, and it called `vsync` at least once. 300 is the cap the repair loop already uses. A finished drawing does not have to spin for three seconds. |
 | `smoke_ok` | The task predicate below. |
 | `patch_at_1` | One repair round turns a broken seed into `run_ok`. |
 
@@ -88,6 +88,12 @@ uv sync
 
 `uv sync` on the committed `pyproject.toml` will pull a default torch build, which may be CPU-only. Install the CUDA build of torch that matches the driver WSL reports before a real run. Outputs go to `training/out/` and stay gitignored.
 
-Export, when there is a checkpoint worth exporting: the Hugging Face BF16 weights, then `llama.cpp`'s convert and quantize to Q8_0 GGUF, then the packer the inference phase adds. Point `LLM_UNIKERNEL_MODEL_PATH` at that GGUF, or build with `make iso-model MODEL_GGUF=path`.
+The pipeline:
 
-There is no trainer yet. The repair-pair writer (`scripts/repair_pairs.py`, phase 5) and the packer (`tools/pack_model.py`, phase 6) exist; the trainer is phase 7.
+1. `python3 scripts/flywheel.py` writes `training/out/sft.jsonl`. Seeds, mutations, temperature samples (when `--model-bin` is a packed image), and fixed repair pairs. A row is kept only when the host assembler accepts it and the sandbox halts cleanly or reaches the frame cap. The script prints a 5-word gram and verbatim-phrase check against `training/holdout.py` and exits non-zero on a hit.
+2. `uv run --project training python training/train_sft.py --base Qwen/Qwen3-0.6B --data training/out/sft.jsonl --out training/out/qwen3-0.6b` is the full fine-tune. It refuses to start on CPU. `--smoke` is a one-step tiny Qwen3 used to prove the pipeline, not a checkpoint to boot.
+3. `python3 training/export_q8.py --hf training/out/qwen3-0.6b --out training/out/qwen3-0.6b-q8.gguf --vocab hf` writes Q8_0. `llama.cpp`'s `convert_hf_to_gguf.py --outtype q8_0` is the other exporter if the checkpoint has no `vocab.json`.
+4. `python3 tools/pack_model.py` turns that GGUF into the flat image. `make iso-model MODEL_GGUF=path` packs it into the ISO.
+5. `python3 scripts/eval_holdout.py --model-bin training/out/qwen3-0.6b.bin` boots the ISO and prints `assemble_ok`, `run_ok`, `smoke_ok`, and `patch_at_1`, plus the leak check. `--self-test` scores the hand-written guests instead of a model.
+
+`scripts/gpu_train.sh` is that sequence. `training/train_agent.py` is still the LoRA ablation for tool transcripts. It is not the run we keep.

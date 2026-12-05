@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""Score held-out prompts. The judge boots the ISO; the model may run on the host.
+
+    python3 scripts/eval_holdout.py --self-test
+    python3 scripts/eval_holdout.py --model-bin build/model.bin --out training/out/baseline.json
+
+--self-test runs the hand-written guests through the same predicates and
+checks that a correct repair passes patch_at_1 while the original faulting
+line does not. It does not call a model.
+
+Generation uses the kernel's own engine (tools/llm_host): greedy `generate`,
+or `sample` when --temp-milli is set. The user turn is the same prefix plus
+the task that training uses. Repair turns use the kernel's own repair prompt,
+harvested from one sandbox failure, not the prefix.
+
+Every run prints the holdout leak check against training/out/sft.jsonl when
+that file exists.
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "training"))
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+
+import catalog  # noqa: E402
+import dialect  # noqa: E402
+import holdout  # noqa: E402
+import judge  # noqa: E402
+from guest_vm import GuestVM  # noqa: E402
+
+ISO = os.path.join(ROOT, "build", "llm-unikernel.iso")
+HOST = os.path.join(ROOT, "build", "host", "llm_host")
+SFT = os.path.join(ROOT, "training", "out", "sft.jsonl")
+
+
+def generate(model_bin, user, n, temp_milli):
+    if not os.path.exists(HOST):
+        raise SystemExit(f"missing {HOST}; build it with make")
+    mode = "sample" if temp_milli else "generate"
+    cmd = [HOST, model_bin, mode, user, str(n)]
+    if temp_milli:
+        cmd.append(str(temp_milli))
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    out = r.stdout or ""
+    i = out.find("\ntext ")
+    j = out.find("\nprefill ", i if i >= 0 else 0)
+    text = out[i + 6:j if j > i else None] if i >= 0 else ""
+    rate = ""
+    k = out.rfind("\nprefill ")
+    if k >= 0:
+        rate = out[k + 1:].strip()
+    return text, rate, r.returncode
+
+
+def leak_block():
+    parts = []
+    if os.path.exists(SFT):
+        with open(SFT) as f:
+            for line in f:
+                rec = json.loads(line)
+                for key in ("prompt", "program", "repair"):
+                    if isinstance(rec.get(key), str):
+                        parts.append(rec[key])
+    else:
+        # The seeds on disk are the training programs even before the flywheel runs.
+        for spec in catalog.SEEDS:
+            with open(os.path.join(ROOT, spec["path"])) as f:
+                parts.append(f.read())
+            parts.extend(spec["prompts"])
+    rep = dialect.leak_report(holdout.leak_texts(), parts)
+    print(f"leak n={rep['n']} holdouts={rep['holdouts']} max_overlap={rep['max_overlap']} "
+          f"id={rep['max_overlap_id']} substring_hits={rep['substring_hits']} clean={rep['clean']}")
+    if rep["examples"]:
+        print("leak examples: " + " | ".join(rep["examples"]))
+    return rep
+
+
+def score_program(vm, task, listing):
+    kind = task["kind"]
+    row = {"id": task["id"], "kind": kind}
+    if not listing:
+        row.update(assemble_ok=False, run_ok=False, smoke_ok=False, detail="no listing")
+        return row
+    if kind == "rect":
+        rep = judge.judge_rect_live(vm, listing, task)
+    elif kind == "pong":
+        loop = judge.judge_loop(vm, listing, 300)
+        live = judge.judge_pong_live(vm, listing, task)
+        rep = dict(live)
+        rep["run_ok"] = loop["run_ok"]
+        rep["assemble_ok"] = loop["assemble_ok"] and live.get("assemble_ok", True)
+        rep["exit"] = loop["exit"]
+        rep["vsyncs"] = loop["vsyncs"]
+        rep["detail"] = (live.get("detail") or "") + f" loop_exit={loop['exit']} vsyncs={loop['vsyncs']}"
+    elif kind == "flappy":
+        rep = judge.judge_flappy_live(vm, listing, task)
+    else:
+        rep = judge.judge_loop(vm, listing, 0)
+        rep["smoke_ok"] = False
+    row.update(assemble_ok=bool(rep.get("assemble_ok")), run_ok=bool(rep.get("run_ok")),
+               smoke_ok=bool(rep.get("smoke_ok")), exit=rep.get("exit"),
+               vsyncs=rep.get("vsyncs", 0), detail=rep.get("detail", ""),
+               pixels=rep.get("pixels", 0))
+    return row
+
+
+def score_repair(vm, task, line):
+    if not line:
+        return {"id": task["id"], "kind": "repair", "patch_at_1": False, "detail": "no line"}
+    rep = judge.judge_repair(vm, task["source"], task["line"], line)
+    return {"id": task["id"], "kind": "repair", "patch_at_1": bool(rep["patch_at_1"]),
+            "pairs": rep["pairs"], "detail": f"pairs={rep['pairs']} fixed={rep['fixed_flag']}"}
+
+
+def harvest_repair_prompt(vm, task):
+    rep = judge.judge_repair(vm, task["source"], task["line"], task["reference"])
+    import re
+    text = rep["text"].replace("\r", "")
+    m = re.search(r"^repair-pair (\{.*\})\s*$", text, re.M)
+    if not m:
+        return None, rep
+    pair = json.loads(m.group(1))
+    return pair.get("repair_prompt"), rep
+
+
+def self_test(vm):
+    rows = []
+    by_path = {s["path"]: s for s in catalog.SEEDS}
+    rect = by_path["guest/rect.s"]
+    rows.append(score_program(vm, {"id": "self-rect", "kind": "rect", **rect["spec"]},
+                              open(os.path.join(ROOT, rect["path"])).read()))
+    pong = by_path["guest/pong.s"]
+    rows.append(score_program(vm, {"id": "self-pong", "kind": "pong", **pong["spec"]},
+                              open(os.path.join(ROOT, pong["path"])).read()))
+    hop = by_path["training/seeds/hopper.s"]
+    rows.append(score_program(vm, {"id": "self-hopper", "kind": "flappy", **hop["spec"]},
+                              open(os.path.join(ROOT, hop["path"])).read()))
+    for task in holdout.REPAIRS:
+        good = score_repair(vm, task, task["reference"])
+        good["id"] = task["id"] + ":good"
+        bad_line = "mov rax, [r14]" if "null" in task["id"] else "mov r13, 0"
+        bad = score_repair(vm, task, bad_line)
+        bad["id"] = task["id"] + ":bad"
+        rows.append(good)
+        rows.append(bad)
+    return rows
+
+
+def model_eval(vm, model_bin, n, temp_milli):
+    rows = []
+    rates = []
+    for task in holdout.PROGRAMS:
+        text, rate, rc = generate(model_bin, dialect.user_text(task["prompt"]), n, temp_milli)
+        rates.append(rate)
+        listing = dialect.extract_listing(text)
+        row = score_program(vm, task, listing)
+        row["gen_rc"] = rc
+        row["rate"] = rate
+        row["listing_lines"] = 0 if not listing else listing.count("\n")
+        rows.append(row)
+    for task in holdout.REPAIRS:
+        prompt, harvested = harvest_repair_prompt(vm, task)
+        if not prompt:
+            rows.append({"id": task["id"], "kind": "repair", "patch_at_1": False,
+                         "detail": "could not harvest repair prompt"})
+            continue
+        text, rate, rc = generate(model_bin, prompt, 64, temp_milli)
+        rates.append(rate)
+        line = dialect.extract_repair_line(text)
+        row = score_repair(vm, task, line)
+        row["rate"] = rate
+        row["gen_rc"] = rc
+        row["line"] = line
+        rows.append(row)
+    return rows, rates
+
+
+def summarize(rows):
+    prog = [r for r in rows if r.get("kind") in ("rect", "pong", "flappy")]
+    # self-test ids are also those kinds
+    repairs = [r for r in rows if r.get("kind") == "repair"]
+
+    def frac(key, items):
+        if not items:
+            return "n/a"
+        n = sum(1 for r in items if r.get(key))
+        return f"{n}/{len(items)}"
+
+    print(f"assemble_ok {frac('assemble_ok', prog)}")
+    print(f"run_ok      {frac('run_ok', prog)}")
+    print(f"smoke_ok    {frac('smoke_ok', prog)}")
+    print(f"patch_at_1  {frac('patch_at_1', repairs)}")
+    for r in rows:
+        bits = []
+        for k in ("assemble_ok", "run_ok", "smoke_ok", "patch_at_1", "exit", "vsyncs", "pixels"):
+            if k in r and r[k] != "":
+                bits.append(f"{k}={r[k]}")
+        extra = r.get("detail") or ""
+        print(f"  {r['id']}: " + " ".join(bits) + (f"  {extra}" if extra else ""))
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--iso", default=ISO)
+    p.add_argument("--self-test", action="store_true")
+    p.add_argument("--model-bin", help="packed Q8 image; host engine writes the listings")
+    p.add_argument("--tokens", type=int, default=160)
+    p.add_argument("--temp-milli", type=int, default=0)
+    p.add_argument("--out", help="write the rows as JSON")
+    a = p.parse_args()
+    leak = leak_block()
+    if not a.self_test and not a.model_bin:
+        print("nothing to score; pass --self-test or --model-bin")
+        return 0 if leak["clean"] else 1
+    vm = GuestVM(a.iso)
+    try:
+        rows = []
+        if a.self_test:
+            rows.extend(self_test(vm))
+        if a.model_bin:
+            ev, rates = model_eval(vm, a.model_bin, a.tokens, a.temp_milli)
+            rows.extend(ev)
+            for rate in rates:
+                if rate:
+                    print(rate)
+        summarize(rows)
+    finally:
+        vm.close()
+    if a.out:
+        os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
+        with open(a.out, "w") as f:
+            json.dump({"leak": leak, "rows": rows}, f, indent=2)
+            f.write("\n")
+    bad_self = False
+    if a.self_test:
+        want = {
+            "self-rect": {"smoke_ok": True, "run_ok": True},
+            "self-pong": {"smoke_ok": True, "run_ok": True},
+            "self-hopper": {"smoke_ok": True},
+            "repair-null:good": {"patch_at_1": True},
+            "repair-null:bad": {"patch_at_1": False},
+            "repair-div:good": {"patch_at_1": True},
+            "repair-div:bad": {"patch_at_1": False},
+        }
+        by = {r["id"]: r for r in rows}
+        for i, expect in want.items():
+            got = by.get(i, {})
+            for k, v in expect.items():
+                if got.get(k) != v:
+                    print(f"SELF-TEST FAIL {i} {k}: got {got.get(k)} want {v}")
+                    bad_self = True
+        if not bad_self:
+            print("self-test ok")
+    if not leak["clean"] or bad_self:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

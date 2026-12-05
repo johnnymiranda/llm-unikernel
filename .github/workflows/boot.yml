@@ -44,6 +44,12 @@ jobs:
       - name: the model engine in the kernel equals the host build (tiny model, -cpu max)
         if: success() || failure()
         run: make test-llm
+      - name: training pipeline (leak gate, assembler, Q8 export)
+        if: success() || failure()
+        run: python3 training/test_pipeline.py
+      - name: holdout judge against the hand-written guests
+        if: success() || failure()
+        run: python3 scripts/eval_holdout.py --self-test
       - name: upload boot logs
         if: always()
         uses: actions/upload-artifact@v4

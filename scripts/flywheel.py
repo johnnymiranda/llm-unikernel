@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+"""Build the phase-7 corpus: seeds, mutations, oracle-filtered samples, repair pairs.
+
+A program enters training/out/sft.jsonl only when the host assembler accepts
+it and, unless --no-qemu, the sandbox halts cleanly or reaches the frame cap
+with at least one vsync. Samples come from the packed model at temperature
+when --model-bin is set; everything else is dropped. Held-out text from
+training/holdout.py is rejected if a 5-word gram or a verbatim phrase lands
+in the corpus.
+
+    python3 scripts/flywheel.py                  # needs build/llm-unikernel.iso
+    python3 scripts/flywheel.py --no-qemu        # assemble filter only
+    python3 scripts/flywheel.py --model-bin build/model.bin
+"""
+
+import argparse
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "training"))
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+
+import catalog  # noqa: E402
+import dialect  # noqa: E402
+import holdout  # noqa: E402
+import judge  # noqa: E402
+
+ASMC = os.path.join(ROOT, "build", "host", "asmc")
+ISO = os.path.join(ROOT, "build", "llm-unikernel.iso")
+OUT = os.path.join(ROOT, "training", "out")
+EQU = re.compile(r"^(\s*)([A-Za-z_][A-Za-z0-9_]*)\s+equ\s+(0x[0-9A-Fa-f]+|\d+)\s*$", re.M)
+RUN_FRAMES = {"loop": 300}
+
+
+def load_seed(spec):
+    path = os.path.join(ROOT, spec["path"])
+    with open(path) as f:
+        src = f.read()
+    return {
+        "id": spec["id"],
+        "source": src,
+        "kind": spec["kind"],
+        "prompts": list(spec["prompts"]),
+        "spec": dict(spec.get("spec") or {}),
+        "origin": "seed",
+    }
+
+
+def assemble(src):
+    if not os.path.exists(ASMC):
+        raise SystemExit(f"missing {ASMC}; run make asm-test or make build/host/asmc")
+    with tempfile.NamedTemporaryFile("w", suffix=".s", delete=False) as f:
+        f.write(src)
+        name = f.name
+    try:
+        r = subprocess.run([ASMC, "--scan", name], capture_output=True, text=True)
+    finally:
+        os.unlink(name)
+    return r.returncode == 0, (r.stderr or r.stdout).strip()
+
+
+def _colors(src):
+    found = []
+    for m in EQU.finditer(src):
+        val = int(m.group(3), 0)
+        if val > 0xFF:
+            found.append((m.group(2), val, m.group(0)))
+    return found
+
+
+def mutate(prog, rng, n):
+    """Color, speed, and key variants. Held-out colors and i/k/x are never written."""
+    out = []
+    banned = {0x2244AA, 0x10C040, 0xE23B2F, 0x3DDC97, 0xF4E409}
+    colors = _colors(prog["source"])
+    palette = [c for c in catalog.PALETTE if c not in banned]
+    # Immediates written as 0xRRGGBB rather than equ. One replacement.
+    imm = re.search(r"\b(0x[0-9A-Fa-f]{6})\b", prog["source"])
+    if imm and not colors and len(out) < n:
+        val = int(imm.group(1), 16)
+        nxt = palette[(palette.index(val) + 3) % len(palette)] if val in palette else palette[0]
+        if nxt != val and nxt not in banned:
+            src = prog["source"].replace(imm.group(1), mhex(nxt), 1)
+            spec = dict(prog["spec"])
+            for k, v in list(spec.items()):
+                if v == val:
+                    spec[k] = nxt
+            if spec.get("w") and spec.get("color"):
+                prompts = [f"Draw a {spec['w']} by {spec['h']} block of color {mhex(spec['color'])} "
+                           f"at x={spec['x']}, y={spec['y']} and stop."]
+            else:
+                prompts = [re.sub(imm.group(1), mhex(nxt), p, flags=re.I) for p in prog["prompts"]]
+            out.append({**prog, "id": f"{prog['id']}.imm", "source": src, "spec": spec,
+                        "prompts": prompts, "origin": "mutation"})
+    for i, (name, val, raw) in enumerate(colors):
+        if len(out) >= n:
+            break
+        nxt = palette[(palette.index(val) + 1 + i) % len(palette)] if val in palette else palette[i % len(palette)]
+        if nxt == val:
+            continue
+        src = prog["source"].replace(raw, raw.replace(mhex(val), mhex(nxt)), 1)
+        spec = dict(prog["spec"])
+        for k, v in list(spec.items()):
+            if v == val:
+                spec[k] = nxt
+        prompts = [re.sub(mhex(val), mhex(nxt), p, flags=re.I) for p in prog["prompts"]]
+        out.append({**prog, "id": f"{prog['id']}.c{i}", "source": src, "spec": spec,
+                    "prompts": prompts, "origin": "mutation"})
+    # Speeds: equ names that look like a step, and a ball_dx immediate.
+    for name, delta in (("PAD_STEP", 4), ("AI_STEP", 2)):
+        pat = re.compile(rf"^(\s*{name}\s+equ\s+)(\d+)\s*$", re.M)
+        m = pat.search(prog["source"])
+        if not m or len(out) >= n:
+            continue
+        cur = int(m.group(2))
+        src = pat.sub(rf"\g<1>{cur + delta}", prog["source"], count=1)
+        out.append({**prog, "id": f"{prog['id']}.{name.lower()}", "source": src,
+                    "prompts": [p + f" Step {name} is {cur + delta}." for p in prog["prompts"][:1]],
+                    "origin": "mutation"})
+    if "'w'" in prog["source"] and "'s'" in prog["source"] and "'q'" in prog["source"]:
+        for up, down, quit in catalog.KEYSETS:
+            if len(out) >= n:
+                break
+            src = prog["source"].replace("'w'", f"'{up}'", 1).replace("'s'", f"'{down}'", 1).replace("'q'", f"'{quit}'", 1)
+            spec = dict(prog["spec"])
+            spec.update(up=up, down=down, quit=quit)
+            prompts = [
+                f"Left paddle answers {up} and {down}, the right paddle follows the ball, {quit} quits."
+            ]
+            out.append({**prog, "id": f"{prog['id']}.keys{up}{down}", "source": src, "spec": spec,
+                        "prompts": prompts, "origin": "mutation"})
+    # A still rectangle shifted 100 pixels right, prompt updated.
+    if prog["kind"] == "rect" and "spec" in prog and prog["spec"].get("w"):
+        spec = dict(prog["spec"])
+        if spec["x"] + 100 + spec["w"] < 900:
+            src = shift_imm(prog["source"], "rdi", spec["x"], spec["x"] + 100)
+            if src != prog["source"]:
+                spec["x"] = spec["x"] + 100
+                col = mhex(spec["color"]) if spec.get("color", 0) > 0xFF else str(spec.get("color"))
+                prompts = [
+                    f"Draw a {spec['w']} by {spec['h']} block of color {col} at "
+                    f"x={spec['x']}, y={spec['y']} and stop."
+                ]
+                out.append({**prog, "id": f"{prog['id']}.shift", "source": src, "spec": spec,
+                            "prompts": prompts, "origin": "mutation"})
+    return out[:n]
+
+
+def mhex(v):
+    return f"0x{v:06X}"
+
+
+def shift_imm(src, reg, old, new):
+    pat = re.compile(rf"(mov\s+{reg}\s*,\s*){old}\b")
+    return pat.sub(rf"\g<1>{new}", src, count=1)
+
+
+def oracle_qemu(vm, prog):
+    frames = RUN_FRAMES.get(prog["kind"], 0)
+    rep = None
+    for attempt in range(2):
+        vm.load(prog["source"])
+        text = vm.run(frames, timeout=90 if frames else 20)
+        rep = judge.parse_report(text)
+        # The host assembler already accepted this source. An assemble error
+        # from the kernel is a dropped serial byte, not a bad program.
+        if rep["run_ok"] or rep["exit"] != "asm" or attempt == 1:
+            return rep["run_ok"], rep
+    return False, rep
+
+
+def sample_model(bin_path, prompts, n_tok, temp_milli):
+    host = os.path.join(ROOT, "build", "host", "llm_host")
+    if not os.path.exists(host):
+        raise SystemExit(f"missing {host}")
+    rows = []
+    for prompt in prompts:
+        user = dialect.user_text(prompt)
+        r = subprocess.run([host, bin_path, "sample", user, str(n_tok), str(temp_milli)],
+                           capture_output=True, text=True)
+        text = ""
+        out = r.stdout or ""
+        i = out.find("\ntext ")
+        j = out.find("\nprefill ", i if i >= 0 else 0)
+        if i >= 0:
+            text = out[i + 6: j if j > i else None]
+        listing = dialect.extract_listing(text)
+        rows.append({"prompt": prompt, "text": text, "listing": listing, "rc": r.returncode})
+    return rows
+
+
+def repair_records():
+    """Kernel repair pairs for the built-in seeds. Only fixed pairs are targets."""
+    out_path = os.path.join(OUT, "repair_pairs.jsonl")
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "repair_pairs.py"),
+                        "--out", out_path], cwd=ROOT)
+    if r.returncode != 0:
+        print("repair-pairs exited", r.returncode, file=sys.stderr)
+        return []
+    rows = []
+    with open(out_path) as f:
+        for line in f:
+            pair = json.loads(line)
+            if not pair.get("fixed"):
+                continue
+            rows.append({
+                "kind": "repair",
+                "prompt": pair.get("repair_prompt") or "",
+                "program": pair.get("program") or "",
+                "fault": pair.get("fault"),
+                "repair": pair.get("repair") or "",
+                "source": "repair",
+                "seed": pair.get("seed"),
+                "mutation": pair.get("mutation"),
+            })
+    return rows
+
+
+def corpus_parts(records):
+    parts = []
+    for rec in records:
+        for key in ("prompt", "program", "repair", "task"):
+            if rec.get(key):
+                parts.append(rec[key] if isinstance(rec[key], str) else json.dumps(rec[key]))
+    return parts
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--no-qemu", action="store_true", help="assemble filter only, no sandbox")
+    p.add_argument("--max-mutations", type=int, default=4, help="mutations kept per seed before the oracle")
+    p.add_argument("--model-bin", help="packed model image for temperature samples")
+    p.add_argument("--sample-prompts", type=int, default=4)
+    p.add_argument("--sample-tokens", type=int, default=80)
+    p.add_argument("--temp-milli", type=int, default=700)
+    p.add_argument("--out", default=os.path.join(OUT, "sft.jsonl"))
+    p.add_argument("--seed", type=int, default=1)
+    a = p.parse_args()
+    os.makedirs(OUT, exist_ok=True)
+    rng = random.Random(a.seed)
+
+    programs = [load_seed(s) for s in catalog.SEEDS]
+    mutants = []
+    for prog in programs:
+        mutants.extend(mutate(prog, rng, a.max_mutations))
+    candidates = programs + mutants
+
+    kept = []
+    asm_fail = 0
+    for prog in candidates:
+        ok, err = assemble(prog["source"])
+        if not ok:
+            asm_fail += 1
+            print(f"assemble fail {prog['id']}: {err.splitlines()[-1] if err else ''}", file=sys.stderr)
+            continue
+        prog = dict(prog)
+        prog["assemble_ok"] = True
+        kept.append(prog)
+
+    run_fail = 0
+    if not a.no_qemu:
+        from guest_vm import GuestVM
+        vm = GuestVM(ISO)
+        try:
+            survived = []
+            for prog in kept:
+                ok, rep = oracle_qemu(vm, prog)
+                if ok:
+                    survived.append(prog)
+                else:
+                    run_fail += 1
+                    print(f"oracle fail {prog['id']}: {rep['exit']} vsyncs={rep['vsyncs']} {rep['asm']}",
+                          file=sys.stderr)
+            kept = survived
+        finally:
+            vm.close()
+
+    records = []
+    for prog in kept:
+        for prompt in prog["prompts"]:
+            records.append({
+                "kind": "program",
+                "prompt": prompt,
+                "program": prog["source"],
+                "source": prog["origin"],
+                "id": prog["id"],
+                "task_kind": prog["kind"],
+            })
+
+    sample_kept = sample_drop = 0
+    sample_note = "no model bin; sample stage skipped"
+    if a.model_bin:
+        sample_note = "ran"
+        prompts = []
+        for prog in programs:
+            prompts.extend(prog["prompts"])
+        rng.shuffle(prompts)
+        prompts = prompts[:a.sample_prompts]
+        rows = sample_model(a.model_bin, prompts, a.sample_tokens, a.temp_milli)
+        from guest_vm import GuestVM
+        vm = GuestVM(ISO) if not a.no_qemu else None
+        try:
+            for row in rows:
+                listing = row["listing"]
+                if not listing:
+                    sample_drop += 1
+                    continue
+                ok, err = assemble(listing)
+                if not ok:
+                    sample_drop += 1
+                    continue
+                if vm:
+                    ok, _rep = oracle_qemu(vm, {"source": listing, "kind": "loop"})
+                    if not ok:
+                        sample_drop += 1
+                        continue
+                sample_kept += 1
+                records.append({
+                    "kind": "program",
+                    "prompt": row["prompt"],
+                    "program": listing,
+                    "source": "sample",
+                    "id": "sample",
+                    "task_kind": "sample",
+                })
+        finally:
+            if vm:
+                vm.close()
+
+    repairs = []
+    if not a.no_qemu:
+        repairs = repair_records()
+        records.extend(repairs)
+
+    report = dialect.leak_report(holdout.leak_texts(), corpus_parts(records))
+    with open(a.out, "w") as f:
+        for rec in records:
+            f.write(json.dumps(rec) + "\n")
+    summary = {
+        "seeds": len(programs),
+        "mutations": len(mutants),
+        "assemble_fail": asm_fail,
+        "oracle_fail": run_fail,
+        "program_rows": sum(1 for r in records if r["kind"] == "program" and r["source"] != "sample"),
+        "programs": len({r["id"] for r in records if r["kind"] == "program" and r["source"] != "sample"}),
+        "sample_note": sample_note,
+        "sample_kept": sample_kept,
+        "sample_dropped": sample_drop,
+        "repairs_fixed": len(repairs),
+        "records": len(records),
+        "leak": report,
+        "out": a.out,
+        "qemu": not a.no_qemu,
+    }
+    path = os.path.join(os.path.dirname(os.path.abspath(a.out)) or OUT, "flywheel_report.json")
+    with open(path, "w") as f:
+        json.dump(summary, f, indent=2)
+    print(json.dumps({k: summary[k] for k in summary if k != "leak"}, indent=2))
+    leak = report
+    print(f"leak n={leak['n']} holdouts={leak['holdouts']} max_overlap={leak['max_overlap']} "
+          f"substring_hits={leak['substring_hits']} clean={leak['clean']}")
+    if leak["examples"]:
+        print("overlap examples:", "; ".join(leak["examples"]))
+    if not leak["clean"]:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    # extract_listing lives in dialect; import it there.
+    sys.exit(main())

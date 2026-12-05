@@ -68,6 +68,7 @@ static void help(void) {
     console_write("mem      free and reserved physical ranges\n");
     console_write("progs    list the built-in guest programs\n");
     console_write("run X    assemble program X and run it in ring 3\n");
+    console_write("runframes N X   run X, stopping after N vsyncs\n");
     console_write("pong     run pong (w/s move, q quits, esc stops any guest)\n");
     console_write("repair X run X through the repair loop with its scripted patches\n");
     console_write("load     read a listing until a line .end; it becomes program user\n");
@@ -110,6 +111,32 @@ static void run_command(char *line) {
         guest_list();
     } else if (strcmp(cmd, "run") == 0) {
         guest_command(arg);
+    } else if (strcmp(cmd, "runframes") == 0) {
+        char *sp = arg;
+        while (*sp && *sp != ' ') {
+            sp++;
+        }
+        int ok = *arg && *sp;
+        uint32_t n = 0;
+        if (ok) {
+            *sp++ = 0;
+            while (*sp == ' ') {
+                sp++;
+            }
+            ok = *sp != 0;
+            for (char *q = arg; ok && *q; q++) {
+                if (*q < '0' || *q > '9') {
+                    ok = 0;
+                } else {
+                    n = n * 10u + (uint32_t)(*q - '0');
+                }
+            }
+        }
+        if (!ok || n == 0) {
+            console_write("usage: runframes N NAME\n");
+        } else {
+            guest_command_frames(sp, n);
+        }
     } else if (strcmp(cmd, "repair") == 0) {
         guest_repair_command(arg);
     } else if (strcmp(cmd, "ask") == 0) {
