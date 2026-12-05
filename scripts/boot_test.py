@@ -417,6 +417,57 @@ def repair_checks(ser, mon, tag):
     return "  repair: 2 rounds, cap at 6, loaded listing fixed"
 
 
+def listing(*lines):
+    """A listing as a JSON string body: lines joined with a literal \\n."""
+    return "\\n".join(lines)
+
+
+# Self-written tools, driven without the model through `toolcall`: each
+# call, then a regex the printed result must match.
+TOOL_CALLS = [
+    ('{"name": "define_tool", "arguments": {"name": "add3", "description": "a + b + c", '
+     '"listing": "' + listing("start:", "    mov rax, rdi", "    add rax, rsi", "    add rax, rdx",
+                              "    mov rdi, rax", "    call halt_guest") + '"}}',
+     r"defined add3 \(\d+ bytes of code\)\. test run with a=b=c=0 returned 0"),
+    ('{"name": "call_tool", "arguments": {"name": "add3", "a": 1, "b": 2, "c": 39}}', r"result: 42"),
+    ('{"name": "call", "arguments": {"name": "add3", "a": 40, "b": 2}}', r"result: 42"),
+    ('{"name": "add3", "arguments": {"a": "-5", "b": 2}}', r"result: -3"),
+    ('{"name": "define_tool", "arguments": {"name": "broken", "description": "x", '
+     '"listing": "' + listing("start:", "    jmp nowhere") + '"}}',
+     r"(?s)error: the tool was not defined.*line 2: jmp nowhere.*unknown label 'nowhere'"),
+    ('{"name": "define_tool", "arguments": {"name": "spin", "description": "x", '
+     '"listing": "' + listing("start:", "    jmp start") + '"}}',
+     r"(?s)error: the tool was not defined.*2 seconds without calling vsync"),
+    ('{"name": "define_tool", "arguments": {"name": "null", "description": "x", '
+     '"listing": "' + listing("start:", "    mov rax, [rdi]", "    call halt_guest") + '"}}',
+     r"(?s)error: the tool was not defined.*vector PF  cr2 0x0.*that address is null"),
+    ('{"name": "define_tool", "arguments": {"name": "add3", "description": "a * b + c", '
+     '"listing": "' + listing("start:", "    mov rax, rdi", "    imul rax, rsi", "    add rax, rdx",
+                              "    mov rdi, rax", "    call halt_guest") + '"}}', r"defined add3"),
+    ('{"name": "add3", "arguments": {"a": 6, "b": 7, "c": 0}}', r"result: 42"),
+    ('{"name": "define_tool", "arguments": {"name": "sub", "description": "a - b", "listing": "'
+     + listing("start:", "    mov rax, rdi", "    add rax, rsi", "    mov rdi, rax", "    call halt_guest")
+     + '", "examples": [[5, 3, 0, 2]]}}', r"example a=5, b=3, c=0 should give 2 but gave 8"),
+    ('{"name": "define_tool", "arguments": {"name": "sub", "description": "a - b", "listing": "'
+     + listing("start:", "    mov rax, rdi", "    sub rax, rsi", "    mov rdi, rax", "    call halt_guest")
+     + '", "examples": [[5, 3, 0, 2], [0, 7, 0, -7]]}}', r"defined sub .*; 2 examples passed"),
+    ('{"name": "list_tools", "arguments": {}}', r"add3\(a, b, c\): a \* b \+ c"),
+    ('{"name": "show_tool", "arguments": {"name": "add3"}}', r"imul rax, rsi"),
+    ('{"name": "delete_tool", "arguments": {"name": "add3"}}', r"deleted add3"),
+    ('{"name": "add3", "arguments": {}}', r"error: no tool named add3"),
+    ('{"name": define_tool}', r"error: a tool call is"),
+]
+
+
+def tool_checks(ser, tag):
+    for call, want in TOOL_CALLS:
+        ser.sendall(b"toolcall " + call.encode() + b"\r")
+        out = wait_for(ser, "llm-unikernel> ", 20).decode(errors="replace").replace("\r", "")
+        if not re.search(want, out):
+            raise SystemExit(f"{tag}: toolcall {call[:60]}... want {want!r}:\n{out}")
+    return f"  tools: {len(TOOL_CALLS)} calls ok"
+
+
 def guest_checks(ser, mon, tag):
     """Phase 4: run guests in ring 3 from the shell. rect must leave its
     rectangle on screen; pong must answer the keyboard, run without a fault,
@@ -650,7 +701,8 @@ def boot(firmware, profile="qemu"):
         write_png(png_path, w, h, rgb)
         guest_note = ""
         if profile == "qemu" and not MODULE_MIB:
-            guest_note = guest_checks(ser, mon, tag) + repair_checks(ser, mon, tag)
+            guest_note = (guest_checks(ser, mon, tag) + repair_checks(ser, mon, tag)
+                          + tool_checks(ser, tag))
         mon.sendall(b"quit\n")
         proc.wait(timeout=10)
         timing = (f"  long mode at {times['llm-unikernel: long mode']:.2f}s,"

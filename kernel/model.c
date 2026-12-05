@@ -11,10 +11,14 @@
 #include "llm.h"
 #include "mem.h"
 #include "string.h"
+#include "tools.h"
 
 int shell_readline(char *line, int cap);
 
 static struct llm *M;
+#define NSPECIAL 8
+static const char *const special_text[NSPECIAL];
+static uint32_t special_id[NSPECIAL];
 static const char *why = "no module named model";
 static const struct boot_module *mod;
 static uint32_t pos; /* tokens in the KV cache */
@@ -68,6 +72,9 @@ void model_init(const struct boot_info *info) {
         return;
     }
     rng = rdtsc() | 1;
+    for (int k = 0; k < NSPECIAL; k++) {
+        special_id[k] = llm_token_find(M, special_text[k]);
+    }
     const struct llm_header *h = llm_info(M);
     char *s = status_text;
     const char *t = "  qwen3 ";
@@ -198,8 +205,65 @@ static int feed(const uint32_t *ids, int n) {
     return 0;
 }
 
-static int encode(const char *text, uint32_t *ids, int cap) {
-    return llm_encode(M, text, ids, cap);
+/* ------------------------------------------------------------ prompts */
+
+/* Chat-template text gets its special tokens spliced in as single ids, the
+   way the Hugging Face tokenizer treats added tokens; text from the user or
+   from a tool result is encoded as plain text, so typing "<|im_end|>" can
+   not end a turn. */
+static const char *const special_text[NSPECIAL] = {
+    "<|im_start|>", "<|im_end|>", "<think>", "</think>",
+    "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>",
+};
+#define TOK_TOOL_CALL special_id[4]
+#define TOK_TOOL_CALL_END special_id[5]
+
+struct seq {
+    uint32_t *ids;
+    int n, cap;
+};
+
+static void plain(struct seq *s, const char *text) {
+    s->n += llm_encode(M, text, s->ids + s->n, s->cap - s->n);
+}
+
+static void tmpl(struct seq *s, const char *text) {
+    static char chunk[8192];
+    while (*text) {
+        int best = -1;
+        const char *at = 0;
+        for (int k = 0; k < NSPECIAL; k++) {
+            if (special_id[k] == 0xFFFFFFFFu) {
+                continue;
+            }
+            for (const char *p = text; *p; p++) {
+                if (at && p >= at) {
+                    break;
+                }
+                if (strncmp(p, special_text[k], strlen(special_text[k])) == 0) {
+                    at = p;
+                    best = k;
+                    break;
+                }
+            }
+        }
+        uint32_t n = at ? (uint32_t)(at - text) : (uint32_t)strlen(text);
+        if (n) {
+            if (n >= sizeof chunk) {
+                n = sizeof chunk - 1;
+            }
+            memcpy(chunk, text, n);
+            chunk[n] = 0;
+            plain(s, chunk);
+            text += n;
+        }
+        if (best >= 0 && text == at) {
+            if (s->n < s->cap) {
+                s->ids[s->n++] = special_id[best];
+            }
+            text += strlen(special_text[best]);
+        }
+    }
 }
 
 static void print_rate(const char *what, uint32_t n, uint64_t ticks) {
@@ -211,42 +275,50 @@ static void print_rate(const char *what, uint32_t n, uint64_t ticks) {
             (unsigned long long)(centi % 100));
 }
 
-/* One user turn: template, prefill, then stream until <|im_end|>, the
-   context fills, or Esc. Keeps the KV cache for the next turn. */
-static void turn(const char *text) {
-    const struct llm_header *h = llm_info(M);
-    static uint32_t ids[4096];
-    int n = 0;
-    if (pos > 0) {
-        n += encode("\n", ids + n, 4096 - n);
-    }
-    ids[n++] = h->tok_im_start;
-    n += encode("user\n", ids + n, 4096 - n);
-    n += encode(text, ids + n, 4096 - n - 16);
-    ids[n++] = h->tok_im_end;
-    n += encode("\n", ids + n, 4096 - n);
-    ids[n++] = h->tok_im_start;
-    n += encode("assistant\n", ids + n, 4096 - n);
-    ids[n++] = h->tok_think;
-    n += encode("\n\n", ids + n, 4096 - n);
-    ids[n++] = h->tok_think_end;
-    n += encode("\n\n", ids + n, 4096 - n);
+/* ------------------------------------------------------------ generation */
 
+#define MAX_CALLS 4
+#define CALL_CAP 12288
+
+struct calls {
+    int n;
+    uint32_t len[MAX_CALLS];
+    char text[MAX_CALLS][CALL_CAP];
+};
+
+static uint32_t last_prefill, last_made;
+static uint64_t last_prefill_ticks, last_decode_ticks;
+
+/* Prefill a sequence. 0, or -1 if it does not fit the context. */
+static int prefill(const struct seq *s) {
     uint64_t t0 = hal_ticks();
-    if (feed(ids, n) != 0) {
+    if (feed(s->ids, s->n) != 0) {
         console_set_color(COL_RED);
         console_write("context is full; /reset or start a new ask\n");
         console_set_color(COL_FG);
-        return;
+        return -1;
     }
-    uint64_t t1 = hal_ticks();
+    last_prefill = (uint32_t)s->n;
+    last_prefill_ticks = hal_ticks() - t0;
+    return 0;
+}
+
+/* Stream the assistant's reply until <|im_end|> (which goes into the KV
+   cache), the context fills, or Esc. With `calls`, the text of each
+   <tool_call> block is collected there instead of printed. 0 when the turn
+   ended, 1 on Esc, 2 when the context filled. */
+static int generate(struct calls *calls) {
+    const struct llm_header *h = llm_info(M);
+    uint64_t t0 = hal_ticks();
     uint32_t made = 0;
-    int stopped = 0;
+    int in_call = 0, stopped = 0;
+    if (calls) {
+        calls->n = 0;
+    }
     u8_need = 0;
     console_set_color(COL_FG);
     for (;;) {
-        int c = hal_poll_char();
-        if (c == 27) {
+        if (hal_poll_char() == 27) {
             stopped = 1;
             break;
         }
@@ -256,26 +328,69 @@ static void turn(const char *text) {
             feed(&end, 1);
             break;
         }
-        uint32_t len;
-        const uint8_t *b = llm_token_bytes(M, tok, &len);
-        put_bytes(b, len);
         made++;
+        if (calls && tok == TOK_TOOL_CALL) {
+            in_call = 1;
+            if (calls->n < MAX_CALLS) {
+                calls->len[calls->n] = 0;
+            }
+        } else if (calls && tok == TOK_TOOL_CALL_END) {
+            if (in_call && calls->n < MAX_CALLS) {
+                calls->text[calls->n][calls->len[calls->n]] = 0;
+                calls->n++;
+            }
+            in_call = 0;
+        } else {
+            uint32_t len;
+            const uint8_t *b = llm_token_bytes(M, tok, &len);
+            if (in_call) {
+                if (calls->n < MAX_CALLS) {
+                    for (uint32_t i = 0; i < len && calls->len[calls->n] + 1 < CALL_CAP; i++) {
+                        calls->text[calls->n][calls->len[calls->n]++] = (char)b[i];
+                    }
+                }
+            } else {
+                put_bytes(b, len);
+            }
+        }
         if (pos >= llm_ctx_len(M)) {
             stopped = 2;
             break;
         }
         llm_forward(M, tok, pos++);
     }
-    uint64_t t2 = hal_ticks();
-    console_putc('\n');
+    last_made = made;
+    last_decode_ticks = hal_ticks() - t0;
+    return stopped;
+}
+
+static void stats(int stopped) {
     console_set_color(COL_DIM);
     console_write("[");
-    print_rate("prefill", (uint32_t)n, t1 - t0);
+    print_rate("prefill", last_prefill, last_prefill_ticks);
     console_write(", ");
-    print_rate("decode", made, t2 - t1);
+    print_rate("decode", last_made, last_decode_ticks);
     kprintf(", ctx %u/%u%s]\n", pos, llm_ctx_len(M),
             stopped == 1 ? ", stopped" : stopped == 2 ? ", context full" : "");
     console_set_color(COL_FG);
+}
+
+static const char *const ASSISTANT_OPEN = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+
+/* One user turn: template, prefill, then stream the reply. Keeps the KV
+   cache for the next turn. */
+static void turn(const char *text) {
+    static uint32_t ids[4096];
+    struct seq s = {ids, 0, 4096};
+    tmpl(&s, pos > 0 ? "\n<|im_start|>user\n" : "<|im_start|>user\n");
+    plain(&s, text);
+    tmpl(&s, ASSISTANT_OPEN);
+    if (prefill(&s) != 0) {
+        return;
+    }
+    int stopped = generate(0);
+    console_putc('\n');
+    stats(stopped);
 }
 
 void model_ask(const char *text) {
@@ -377,4 +492,157 @@ void model_test(const char *arg) {
         llm_forward(M, tok, pos++);
     }
     console_putc('\n');
+}
+
+/* ------------------------------------------------------------ agent */
+
+static const char *const AGENT_TEXT =
+    "You are an assistant running inside llm-unikernel, a small x86-64 kernel with no "
+    "operating system around it. You can extend yourself: write a new tool in x86-64 "
+    "assembly with define_tool, then run it with call_tool. A tool gets integers a, b, c in rdi, "
+    "rsi, rdx and returns a value by moving it into rdi and calling halt_guest.\n\n"
+    "Assembly rules: one instruction per line; the entry label is start; registers rax to "
+    "r15; instructions mov add sub imul xor and or cmp test inc dec neg shl shr jmp je jne "
+    "jl jle jg jge call ret push pop. No int, syscall, or hlt.\n\n"
+    "Example listing for a tool that adds a and b:\n"
+    "start:\n    mov rax, rdi\n    add rax, rsi\n    mov rdi, rax\n    call halt_guest\n\n"
+    "Give define_tool examples, a list of [a, b, c, expected], so a wrong tool is caught. "
+    "If define_tool returns an error, fix the listing and call define_tool again. "
+    "Report the result the tool returned, not your own arithmetic. "
+    "Keep answers short.";
+
+static char schema[16384];
+
+/* Start a conversation whose system prompt lists every tool, including the
+   ones the model has defined so far. */
+static int agent_system(void) {
+    static uint32_t ids[8192];
+    struct seq s = {ids, 0, 8192};
+    tools_schema(schema, sizeof schema);
+    pos = 0;
+    tmpl(&s, "<|im_start|>system\n");
+    tmpl(&s, AGENT_TEXT);
+    tmpl(&s, "\n\n# Tools\n\nYou may call one or more functions to assist with the user query."
+             "\n\nYou are provided with function signatures within <tools></tools> XML tags:"
+             "\n<tools>\n");
+    plain(&s, schema);
+    tmpl(&s, "</tools>\n\nFor each function call, return a json object with function name and "
+             "arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": "
+             "<function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n");
+    console_set_color(COL_DIM);
+    kprintf("system prompt: %d tokens, %d tools of its own\n", s.n, tools_count());
+    console_set_color(COL_FG);
+    return prefill(&s);
+}
+
+static void show_call(const char *name, const char *json, const char *result) {
+    console_set_color(COL_AMBER);
+    kprintf("tool>  %s", name[0] ? name : "?");
+    console_set_color(COL_DIM);
+    /* the arguments, on one line, cut short */
+    const char *a = json;
+    while (*a && *a != '{') {
+        a++;
+    }
+    console_write("  ");
+    int n = 0;
+    for (const char *p = json; *p && n < 90; p++, n++) {
+        console_putc(*p == '\n' ? ' ' : *p);
+    }
+    if (n == 90) {
+        console_write("...");
+    }
+    console_putc('\n');
+    console_set_color(strncmp(result, "error", 5) == 0 ? COL_RED : COL_GOOD);
+    int lines = 0;
+    console_write("       ");
+    for (const char *p = result; *p && lines < 8; p++) {
+        console_putc(*p);
+        if (*p == '\n') {
+            console_write("       ");
+            lines++;
+        }
+    }
+    console_putc('\n');
+    console_set_color(COL_FG);
+}
+
+#define AGENT_ROUNDS 6
+
+static void agent_turn(const char *text) {
+    static uint32_t ids[16384];
+    static struct calls calls;
+    static char result[8192];
+    struct seq s = {ids, 0, 16384};
+    tmpl(&s, "\n<|im_start|>user\n");
+    plain(&s, text);
+    tmpl(&s, ASSISTANT_OPEN);
+    for (int round = 0; round < AGENT_ROUNDS; round++) {
+        if (prefill(&s) != 0) {
+            return;
+        }
+        int stopped = generate(&calls);
+        console_putc('\n');
+        stats(stopped);
+        if (stopped || calls.n == 0) {
+            return;
+        }
+        s.n = 0;
+        tmpl(&s, "\n<|im_start|>user");
+        for (int i = 0; i < calls.n; i++) {
+            char name[32];
+            tools_call(calls.text[i], calls.len[i], result, sizeof result, name, sizeof name);
+            show_call(name, calls.text[i], result);
+            tmpl(&s, "\n<tool_response>\n");
+            plain(&s, result);
+            tmpl(&s, "\n</tool_response>");
+        }
+        tmpl(&s, ASSISTANT_OPEN);
+    }
+    console_set_color(COL_DIM);
+    console_write("[stopped after 6 rounds of tool calls]\n");
+    console_set_color(COL_FG);
+}
+
+void model_agent(void) {
+    if (!ready()) {
+        return;
+    }
+    static char line[1024];
+    console_set_color(COL_DIM);
+    console_write("agent: qwen3 with tools, including ones it writes. /reset restarts with every "
+                  "tool it has defined, /tools lists them, esc on an empty line leaves.\n");
+    console_set_color(COL_FG);
+    if (agent_system() != 0) {
+        return;
+    }
+    for (;;) {
+        console_set_color(COL_GOOD);
+        console_write("you> ");
+        console_set_color(COL_FG);
+        int n = shell_readline(line, sizeof line);
+        if (n < 0 || strcmp(line, "/exit") == 0) {
+            break;
+        }
+        if (strcmp(line, "/reset") == 0) {
+            agent_system();
+            continue;
+        }
+        if (strcmp(line, "/tools") == 0) {
+            tools_print();
+            continue;
+        }
+        if (n == 0) {
+            continue;
+        }
+        agent_turn(line);
+    }
+}
+
+/* toolcall JSON: run a tool call without the model (tests, and by hand). */
+void model_toolcall(const char *json) {
+    static char result[8192];
+    char name[32];
+    tools_call(json, (uint32_t)strlen(json), result, sizeof result, name, sizeof name);
+    show_call(name, json, result);
 }

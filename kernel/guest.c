@@ -16,6 +16,8 @@
 #define DATA_PAGES (GUEST_DATA_MAX / PAGE_SIZE)
 #define LINE_PAGES 64 /* 21,845 instructions */
 
+static struct guest_result *current;
+
 static uint64_t service(uint64_t id, const uint64_t a[5], int *stop) {
     switch (id) {
     case ABI_PUTPIXEL:
@@ -40,6 +42,7 @@ static uint64_t service(uint64_t id, const uint64_t a[5], int *stop) {
     case ABI_FB_HEIGHT:
         return console_fb_height();
     case ABI_HALT_GUEST:
+        current->ret = a[0]; /* halt_guest(result): rdi is the return value */
         *stop = GUEST_HALT;
         return 0;
     default:
@@ -73,6 +76,12 @@ int guest_run(const char *src, struct guest_report *rep) {
 }
 
 int guest_run_limited(const char *src, uint64_t frames, struct guest_report *rep) {
+    static const uint64_t none[3];
+    return guest_run_args(src, none, frames, rep);
+}
+
+int guest_run_args(const char *src, const uint64_t args[3], uint64_t frames,
+                   struct guest_report *rep) {
     memset(rep, 0, sizeof *rep);
     uint8_t *code = page_alloc(CODE_PAGES);
     uint8_t *data = page_alloc(DATA_PAGES);
@@ -103,7 +112,9 @@ int guest_run_limited(const char *src, uint64_t frames, struct guest_report *rep
         rep->stage = GUEST_STAGE_RUN;
         rep->code_len = out.code_len;
         rep->data_len = out.data_len;
-        struct guest_image img = {code, out.code_len, data, out.data_len, out.entry};
+        struct guest_image img = {code, out.code_len, data, out.data_len, out.entry,
+                                  {args[0], args[1], args[2]}};
+        current = &rep->result;
         sandbox_run(&img, service, frames, &rep->result);
         if (rep->result.exit == GUEST_FAULT || rep->result.exit == GUEST_TIMEOUT ||
             rep->result.exit == GUEST_STOPPED) {

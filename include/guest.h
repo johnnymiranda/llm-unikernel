@@ -34,6 +34,10 @@ extern const int guest_prog_count;
 int guest_run(const char *src, struct guest_report *rep);
 /* Same, ending a guest that reaches `frames` vsyncs (0 = no limit). */
 int guest_run_limited(const char *src, uint64_t frames, struct guest_report *rep);
+/* Same, with rdi/rsi/rdx set to args at entry. result.ret is the rdi the
+   guest passed to halt_guest. */
+int guest_run_args(const char *src, const uint64_t args[3], uint64_t frames,
+                   struct guest_report *rep);
 /* Read a listing from the console input until a line ".end"; it becomes
    program "user". Returns its line count, or -1. */
 int guest_load_user(void);

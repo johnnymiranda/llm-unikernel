@@ -1,6 +1,7 @@
 #include "console.h"
 #include "guest.h"
 #include "model.h"
+#include "tools.h"
 #include "hal.h"
 #include "mem.h"
 #include "string.h"
@@ -73,6 +74,8 @@ static void help(void) {
     console_write("ask X    one question to the model, answer streamed (esc stops)\n");
     console_write("chat     talk to the model; /reset clears it, esc on an empty line leaves\n");
     console_write("model    model shape, context, sampling; temp N sets temperature x1000\n");
+    console_write("agent    the model with tools, and it can write its own in assembly\n");
+    console_write("tools    list the tools; toolcall JSON runs one without the model\n");
     console_write("clear    clear the screen\n");
     console_write("echo     print the rest of the line\n");
     console_write("reboot   pulse the 8042\n");
@@ -111,6 +114,12 @@ static void run_command(char *line) {
         guest_repair_command(arg);
     } else if (strcmp(cmd, "ask") == 0) {
         model_ask(arg);
+    } else if (strcmp(cmd, "agent") == 0) {
+        model_agent();
+    } else if (strcmp(cmd, "tools") == 0) {
+        tools_print();
+    } else if (strcmp(cmd, "toolcall") == 0) {
+        model_toolcall(arg);
     } else if (strcmp(cmd, "chat") == 0) {
         model_chat();
     } else if (strcmp(cmd, "model") == 0) {

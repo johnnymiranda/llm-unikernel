@@ -21,7 +21,7 @@ extern uint64_t pml4[512];
 extern uint64_t pdpt[512];
 extern uint64_t pd[4][512];
 
-uint64_t sandbox_enter(uint64_t rip, uint64_t rsp);
+uint64_t sandbox_enter(uint64_t rip, uint64_t rsp, const uint64_t args[3]);
 void sandbox_leave(uint64_t code) __attribute__((noreturn));
 
 #define PTE_P (1ull << 0)
@@ -244,7 +244,7 @@ int sandbox_run(const struct guest_image *img, guest_service_fn service, uint64_
     start_ticks = timer_ticks;
     last_progress = timer_ticks;
     guest_active = 1;
-    uint64_t code = sandbox_enter(img->entry, GUEST_STACK_BASE + GUEST_STACK_SIZE);
+    uint64_t code = sandbox_enter(img->entry, GUEST_STACK_BASE + GUEST_STACK_SIZE, img->args);
     /* Back from sandbox_leave with interrupts off. */
     guest_active = 0;
     unmap_guest();

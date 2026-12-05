@@ -157,6 +157,20 @@ Inside the kernel under KVM, `ask` reports 23.4 tokens/s decode and 69 to 72 tok
 
 The shell: `ask TEXT` answers one question; `chat` keeps a conversation in the KV cache until `/reset` (Esc on an empty line leaves); `temp N` sets the temperature in thousandths (0 is greedy; the default is Qwen3's recommendation for non-thinking mode, 0.7 with top-k 20 and top-p 0.8). Answers stream as they decode; Esc stops one. The chat template puts an empty `<think></think>` block before the answer, which is Qwen3's switch for answering without a reasoning trace.
 
+## Tools the model writes
+
+`agent` in the shell runs the model with tool calls, in Qwen3's own format: the tool schemas go in the system prompt inside `<tools>`, the model answers with `<tool_call>{"name": ..., "arguments": ...}</tool_call>`, and each result goes back as a `<tool_response>` turn, at most six rounds per message. The chat-template text has its special tokens spliced in as single ids (`<tool_call>` is one token in Qwen3's vocabulary); user text and tool results are encoded as plain text.
+
+The tools (`kernel/tools.c`) let the model extend itself:
+
+- `define_tool(name, description, listing, examples)`: the listing is assembled, scanned, and test-run in the ring-3 sandbox. It is kept only if it halts cleanly and returns the expected value for every `[a, b, c, expected]` example. Otherwise the model gets the repair loop's description of the failure (line, vector, hint) or the example that failed, and can try again. Defining an existing name replaces it: that is how it edits its own tools.
+- `call_tool(name, a, b, c)`: runs a defined tool in the sandbox with a, b, c in `rdi`, `rsi`, `rdx`; the result is the `rdi` it passes to `halt_guest`. A call that names an unknown wrapper but carries a defined tool's name in its arguments is treated as `call_tool` (small models invent wrapper names).
+- `list_tools`, `show_tool`, `delete_tool`.
+
+Nothing a tool does leaves ring 3. `toolcall JSON` in the shell runs one call without the model; the boot test drives 16 of them (define, call, an assembler error, a timeout, a null dereference, a redefinition, a failed and a passing example check, show, list, delete, malformed JSON).
+
+With the 0.6B base model under `temp 0`, asked to "define a tool named add3 that returns a + b + c, then call it": it writes a correct listing first time (14 bytes), and when asked to change it to `a * b + c` it redefines and calls it correctly (result 42). It also invents wrong arithmetic in its replies instead of reporting the tool's result, and seldom supplies examples on its own. That is the gap the fine-tune is for.
+
 ## Assembler
 
 The assembler is `kernel/asm.c`, one freestanding C file with no allocation (the caller owns every buffer). It builds on the host (`make asm-test`, through `tools/asmc.c`) and is linked into the kernel unchanged. Bugs in the encoder show up as a diff, not as a triple fault. `scripts/asm_test.py` checks it four ways:

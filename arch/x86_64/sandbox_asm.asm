@@ -11,7 +11,8 @@ section .text
 global sandbox_enter
 global sandbox_leave
 
-; uint64_t sandbox_enter(uint64_t rip, uint64_t rsp)
+; uint64_t sandbox_enter(uint64_t rip, uint64_t rsp, const uint64_t args[3])
+; The guest starts with args in rdi, rsi, rdx and every other register zero.
 sandbox_enter:
     push rbx
     push rbp
@@ -25,6 +26,7 @@ sandbox_enter:
     push 0x202          ; rflags: IF
     push 0x23           ; cs: user code, RPL 3
     push rdi            ; rip
+    mov r11, rdx        ; args
     xor eax, eax
     xor ebx, ebx
     xor ecx, ecx
@@ -35,6 +37,9 @@ sandbox_enter:
     xor r8d, r8d
     xor r9d, r9d
     xor r10d, r10d
+    mov rdi, [r11]
+    mov rsi, [r11 + 8]
+    mov rdx, [r11 + 16]
     xor r11d, r11d
     xor r12d, r12d
     xor r13d, r13d

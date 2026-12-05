@@ -32,6 +32,11 @@ struct repair_summary {
    lines are the script. */
 int repair_run(const char *name, const char *about, const char *listing, patch_fn next,
                void *ctx, struct repair_summary *sum);
+struct guest_report;
+/* The repair prompt for a failed run, as text: what failed, where, a hint,
+   and what to emit. */
+void repair_describe(const char *src, const struct guest_report *r, char *out, uint32_t cap);
+
 int repair_scripted(void *ctx, int round, const char *prompt, uint32_t fault_line,
                     struct patch *out);
 

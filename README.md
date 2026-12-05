@@ -52,6 +52,8 @@ you> ...
 
 `model` shows the shape, context, and sampling; `temp 0` makes answers greedy and repeatable.
 
+`agent` gives the model tools, including ones it writes itself in assembly: ask it to define a tool and call it. `tools` lists them, and `toolcall JSON` runs a call by hand.
+
 ## Model weights
 
 Not in git. The base file the inference phase will pack is Qwen3-0.6B Q8_0, Apache-2.0:

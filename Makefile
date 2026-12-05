@@ -44,6 +44,8 @@ C_SRCS := \
 	kernel/guest.c \
 	kernel/repair.c \
 	kernel/model.c \
+	kernel/tools.c \
+	kernel/json.c \
 	arch/$(ARCH)/multiboot.c \
 	arch/$(ARCH)/paging.c \
 	arch/$(ARCH)/hal.c \

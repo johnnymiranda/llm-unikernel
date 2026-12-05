@@ -14,6 +14,7 @@ struct guest_image {
     const uint8_t *data;
     uint32_t data_len;
     uint64_t entry;
+    uint64_t args[3]; /* rdi, rsi, rdx at entry */
 };
 
 enum guest_exit {
@@ -33,6 +34,7 @@ struct guest_result {
     uint64_t rip;
     uint64_t vsyncs;
     uint64_t ticks; /* run time in 100 Hz ticks */
+    uint64_t ret;   /* rdi when the guest called halt_guest: its result */
 };
 
 /* Called on every int 0x80. Returns the guest's rax. Sets *stop to end the

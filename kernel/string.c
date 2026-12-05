@@ -60,3 +60,13 @@ int strncmp(const char *a, const char *b, size_t n) {
     }
     return (unsigned char)*a - (unsigned char)*b;
 }
+
+int memcmp(const void *a, const void *b, size_t n) {
+    const uint8_t *x = a, *y = b;
+    for (size_t i = 0; i < n; i++) {
+        if (x[i] != y[i]) {
+            return x[i] < y[i] ? -1 : 1;
+        }
+    }
+    return 0;
+}

@@ -260,6 +260,12 @@ static void build_prompt(struct buf *b, const char *src, const struct guest_repo
     }
 }
 
+void repair_describe(const char *src, const struct guest_report *r, char *out, uint32_t cap) {
+    struct buf b = {out, 0, cap};
+    out[0] = 0;
+    build_prompt(&b, src, r);
+}
+
 /* ------------------------------------------------------------ JSON out */
 
 static void ser(const char *s) {

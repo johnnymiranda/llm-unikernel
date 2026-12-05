@@ -179,3 +179,18 @@ const uint8_t *llm_token_bytes(const struct llm *m, uint32_t id, uint32_t *len) 
     *len = off[id + 1] - off[id];
     return m->base + m->h->tok_bytes + off[id];
 }
+
+uint32_t llm_token_find(const struct llm *m, const char *text) {
+    uint32_t n = 0;
+    while (text[n]) {
+        n++;
+    }
+    const uint32_t *off = (const uint32_t *)(m->base + m->h->tok_off);
+    const uint8_t *bytes = m->base + m->h->tok_bytes;
+    for (uint32_t id = 0; id < m->h->vocab; id++) {
+        if (off[id + 1] - off[id] == n && memcmp(bytes + off[id], text, n) == 0) {
+            return id;
+        }
+    }
+    return 0xFFFFFFFFu;
+}

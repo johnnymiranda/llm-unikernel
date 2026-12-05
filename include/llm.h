@@ -77,6 +77,9 @@ uint32_t llm_ctx_len(const struct llm *m);
 
 /* Tokenizer. Returns the number of ids written (at most cap). */
 int llm_encode(const struct llm *m, const char *text, uint32_t *ids, int cap);
+/* The token whose bytes are exactly `text` (e.g. "<tool_call>"), or
+   0xFFFFFFFF. A linear scan: look things up once. */
+uint32_t llm_token_find(const struct llm *m, const char *text);
 /* Raw bytes of a token; *len set. */
 const uint8_t *llm_token_bytes(const struct llm *m, uint32_t id, uint32_t *len);
 
