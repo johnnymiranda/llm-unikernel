@@ -86,20 +86,22 @@ class GuestVM:
         self._send(self.ser, line.encode() + b"\r")
         return self._until(self.ser, "llm-unikernel> ", timeout).decode(errors="replace")
 
+    def _send_paced(self, data):
+        """8 bytes a burst. A 16550 FIFO is 16 bytes and one line of pong is
+        longer than that, so a single sendall drops bytes under TCG."""
+        for i in range(0, len(data), 8):
+            self._send(self.ser, data[i:i + 8])
+            time.sleep(0.002)
+
     def load(self, listing):
-        # 115200 8n1 is about 11 kB/s, and the UART FIFO is 16 bytes. Blasting
-        # a few hundred lines from the host drops bytes under TCG. Pace the
-        # send so the guest's poll loop keeps up.
-        self._send(self.ser, b"load\r")
+        self._send_paced(b"load\r")
         time.sleep(0.02)
         for line in listing.split("\n"):
             if line.endswith("\r"):
                 line = line[:-1]
-            payload = line.encode() + b"\r"
-            self._send(self.ser, payload)
-            time.sleep(max(0.002, len(payload) / 4000.0))
-        self._send(self.ser, b".end\r")
-        return self._until(self.ser, "llm-unikernel> ", 30).decode(errors="replace")
+            self._send_paced(line.encode() + b"\r")
+        self._send_paced(b".end\r")
+        return self._until(self.ser, "llm-unikernel> ", 60).decode(errors="replace")
 
     def run(self, frames=0, timeout=60):
         """Run program user. Returns the serial text through the next prompt.
