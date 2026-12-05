@@ -527,8 +527,12 @@ static const char *const AGENT_TEXT =
     "Give define_tool examples, a list of [a, b, c, expected], so a wrong tool is caught. "
     "If define_tool returns an error, fix the listing and call define_tool again. "
     "Report the result the tool returned, not your own arithmetic. "
-    "You can also keep notes with remember and rewrite your own standing instructions "
-    "with set_instructions; both carry into later conversations. You can read the C and "
+    "When the user tells you something about themselves (their name, what they like) or asks "
+    "you to remember something, call remember with a short note, for example "
+    "{\"note\": \"The user's name is Ada.\"}. Your notes carry into later conversations; "
+    "when the user asks about themselves (\"what's my name?\", \"who am I?\"), answer "
+    "from your notes; if no note tells you, say you do not know yet. You can rewrite your own standing "
+    "instructions with set_instructions. You can read the C and "
     "assembly source of the kernel you run in (list_source, read_source) and propose changes "
     "to it with propose_patch. Keep answers short.";
 
@@ -545,14 +549,15 @@ static void agent_system_text(char *buf, uint32_t cap) {
     tools_self(self, sizeof self);
     uint32_t n = 0;
     const char *parts[] = {
-        "<|im_start|>system\n", AGENT_TEXT, self,
+        "<|im_start|>system\n", AGENT_TEXT,
         "\n\n# Tools\n\nYou may call one or more functions to assist with the user query."
         "\n\nYou are provided with function signatures within <tools></tools> XML tags:"
         "\n<tools>\n",
         schema,
         "</tools>\n\nFor each function call, return a json object with function name and "
         "arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": "
-        "<function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n",
+        "<function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
+        self, "<|im_end|>\n",
     };
     for (unsigned i = 0; i < sizeof parts / sizeof parts[0]; i++) {
         for (const char *p = parts[i]; *p && n + 1 < cap; p++) {
@@ -575,14 +580,17 @@ static int agent_system(void) {
     pos = 0;
     tmpl(&s, "<|im_start|>system\n");
     tmpl(&s, AGENT_TEXT);
-    plain(&s, self);
     tmpl(&s, "\n\n# Tools\n\nYou may call one or more functions to assist with the user query."
              "\n\nYou are provided with function signatures within <tools></tools> XML tags:"
              "\n<tools>\n");
     plain(&s, schema);
     tmpl(&s, "</tools>\n\nFor each function call, return a json object with function name and "
              "arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": "
-             "<function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n");
+             "<function-name>, \"arguments\": <args-json-object>}\n</tool_call>");
+    /* Notes and instructions last, nearest the conversation: a small model
+       reads what is closest. */
+    plain(&s, self);
+    tmpl(&s, "<|im_end|>\n");
     console_set_color(COL_DIM);
     kprintf("system prompt: %d tokens, %d tools of its own\n", s.n, tools_count());
     console_set_color(COL_FG);
@@ -724,11 +732,112 @@ static void copy_str(char *dst, uint32_t cap, const char *a, const char *b) {
 }
 
 static void agent_turn_rounds(const char *text);
+static int turn_remembered;
+
+static char lower(char c) {
+    return c >= 'A' && c <= 'Z' ? (char)(c + 32) : c;
+}
+
+/* Where pattern (lower case) starts in text, ignoring case, or 0. A match
+   must start the text or follow a space or punctuation. */
+static const char *find_ci(const char *text, const char *pat) {
+    for (const char *t = text; *t; t++) {
+        if (t != text && t[-1] != ' ' && t[-1] != ',' && t[-1] != '.' && t[-1] != '!') {
+            continue;
+        }
+        const char *a = t, *b = pat;
+        while (*b && lower(*a) == *b) {
+            a++;
+            b++;
+        }
+        if (!*b) {
+            return a;
+        }
+    }
+    return 0;
+}
+
+static void json_escape(char *dst, uint32_t cap, const char *src) {
+    uint32_t k = 0;
+    for (; *src && k + 3 < cap; src++) {
+        if (*src == '"' || *src == '\\') {
+            dst[k++] = '\\';
+        }
+        if ((unsigned char)*src >= 32) {
+            dst[k++] = *src;
+        }
+    }
+    dst[k] = 0;
+}
+
+/* What a user said about themselves that should outlive /reset, as a note,
+   or 0: "remember (that) X" keeps X; "my name is X", "I'm X", "I am X",
+   "call me X" keep the name. */
+static int note_from(const char *text, char *note, uint32_t cap) {
+    static const char *const name_pats[] = {"my name is ", "call me ", "i'm ", "i am ", "im "};
+    for (unsigned i = 0; i < sizeof name_pats / sizeof name_pats[0]; i++) {
+        const char *n = find_ci(text, name_pats[i]);
+        if (!n || !((*n >= 'A' && *n <= 'Z') || (*n >= 'a' && *n <= 'z'))) {
+            continue;
+        }
+        char name[40];
+        uint32_t k = 0;
+        while (k + 1 < sizeof name && ((n[k] >= 'A' && n[k] <= 'Z') || (n[k] >= 'a' && n[k] <= 'z') ||
+                                        n[k] == '-' || n[k] == '\'')) {
+            name[k] = n[k];
+            k++;
+        }
+        name[k] = 0;
+        if (name[0] >= 'a' && name[0] <= 'z') {
+            name[0] = (char)(name[0] - 32);
+        }
+        /* "I'm fine", "I am going": only a capitalised word is a name */
+        if (n[0] < 'A' || n[0] > 'Z') {
+            if (i != 0 && i != 1) {
+                continue;
+            }
+        }
+        copy_str(note, cap, "The user's name is ", name);
+        copy_str(note + strlen(note), cap - strlen(note), ".", 0);
+        return 1;
+    }
+    const char *r = find_ci(text, "remember that ");
+    if (!r) {
+        r = find_ci(text, "remember: ");
+    }
+    if (!r && (r = find_ci(text, "remember ")) && r != text + 9) {
+        r = 0; /* "remember" must open the message unless it says "that" */
+    }
+    if (r && *r) {
+        copy_str(note, cap, "", r);
+        return 1;
+    }
+    return 0;
+}
+
+/* The model is small and often answers "my name is John" without calling
+   remember. Then the kernel saves the note through the same tool, shown on
+   screen, so it is still there after /reset. */
+static void remember_fallback(const char *text) {
+    char note[200], esc[420], call[480], result[256], name[32];
+    if (turn_remembered || !note_from(text, note, sizeof note)) {
+        return;
+    }
+    json_escape(esc, sizeof esc, note);
+    copy_str(call, sizeof call, "{\"name\": \"remember\", \"arguments\": {\"note\": \"", esc);
+    copy_str(call + strlen(call), sizeof call - strlen(call), "\"}}", 0);
+    tools_call(call, strlen(call), result, sizeof result, name, sizeof name);
+    console_set_color(COL_DIM);
+    kprintf("[kernel: the model did not call remember; noted \"%s\" (%s)]\n", note, result);
+    console_set_color(COL_FG);
+}
 
 static void agent_turn(const char *text) {
     uint32_t saved = temp_milli;
+    turn_remembered = 0;
     agent_turn_rounds(text);
     temp_milli = saved;
+    remember_fallback(text);
 }
 
 static void agent_turn_rounds(const char *text) {
@@ -782,6 +891,9 @@ static void agent_turn_rounds(const char *text) {
                          "\nchange the listing before calling define_tool again.", 0);
             } else {
                 tools_call(calls.text[i], calls.len[i], result, sizeof result, name, sizeof name);
+            }
+            if (strcmp(name, "remember") == 0 && strncmp(result, "saved", 5) == 0) {
+                turn_remembered = 1;
             }
             if (strncmp(result, "error", 5) == 0) {
                 any_failed = 1;

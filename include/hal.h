@@ -24,6 +24,10 @@ void hal_reboot(void);
 #define HAL_FPU_SSE 1
 #define HAL_FPU_AVX2_FMA 2
 int hal_fpu_init(void);
+/* Identity-map RAM above the boot map (4 GiB), up to HAL_MAP_LIMIT. 0 on
+   success. */
+#define HAL_MAP_LIMIT 0x1000000000ull /* 64 GiB */
+int hal_map_ram(uint64_t base, uint64_t length);
 void hal_halt(void) __attribute__((noreturn));
 
 #endif

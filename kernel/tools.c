@@ -652,7 +652,7 @@ void tools_self(char *buf, uint32_t cap) {
         put(&o, instructions);
     }
     if (nnotes) {
-        put(&o, "\n\nYour notes (from remember):");
+        put(&o, "\n\nYour notes (from remember), what you know about the user you are talking to:");
         for (int i = 0; i < nnotes; i++) {
             put(&o, "\n");
             put_i(&o, i + 1);

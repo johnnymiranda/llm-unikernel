@@ -3,7 +3,9 @@
 extern uint64_t pml4[512];
 extern uint64_t pdpt[512];
 extern uint64_t pd[4][512];
-extern uint64_t spare_pd[4][512];
+/* One page directory per GiB past the first four: up to 64 GiB. */
+#define SPARE_PDS 60
+extern uint64_t spare_pd[SPARE_PDS][512];
 
 static int spare_used;
 
@@ -20,7 +22,7 @@ static uint64_t *pd_for(uint64_t gb_index) {
     if (pdpt[gb_index] & 1ull) {
         return (uint64_t *)(uintptr_t)(pdpt[gb_index] & ~0xfffull);
     }
-    if (spare_used >= 4) {
+    if (spare_used >= SPARE_PDS) {
         return 0;
     }
     uint64_t *page = spare_pd[spare_used++];

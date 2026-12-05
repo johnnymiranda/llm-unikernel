@@ -78,3 +78,10 @@ void hal_halt(void) {
         __asm__ volatile("cli; hlt");
     }
 }
+
+int hal_map_ram(uint64_t base, uint64_t length) {
+    if (base + length > HAL_MAP_LIMIT) {
+        return -1;
+    }
+    return arch_map_physical(base, length);
+}

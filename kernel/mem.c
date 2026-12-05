@@ -1,6 +1,7 @@
 #include "mem.h"
 
 #include "console.h"
+#include "hal.h"
 #include "string.h"
 
 /* Free physical memory as a sorted list of disjoint [base, end) ranges.
@@ -11,6 +12,9 @@
 #define MAX_RANGES 256
 #define LOW_LIMIT 0x100000ull          /* first MiB: firmware, AP trampoline */
 #define HIGH_LIMIT 0x100000000ull      /* end of the boot identity map */
+/* RAM above it is mapped here, at boot, up to HAL_MAP_LIMIT: a 1.7B model's
+   KV cache and activations do not fit beside it in the low 2-3 GiB. */
+static uint64_t mapped_limit = HIGH_LIMIT;
 
 struct range {
     uint64_t base;
@@ -126,6 +130,14 @@ void mem_init(const struct boot_info *info) {
             base = LOW_LIMIT;
         }
         if (end > HIGH_LIMIT) {
+            uint64_t hb = base > HIGH_LIMIT ? base : HIGH_LIMIT;
+            uint64_t he = end > HAL_MAP_LIMIT ? HAL_MAP_LIMIT : end;
+            if (he > hb && hal_map_ram(hb, he - hb) == 0) {
+                add_free(hb, he);
+                if (he > mapped_limit) {
+                    mapped_limit = he;
+                }
+            }
             end = HIGH_LIMIT;
         }
         add_free(base, end);
@@ -209,7 +221,7 @@ void mem_dump(void) {
 }
 
 static int overlaps_hole(uint64_t base, uint64_t end) {
-    if (base < LOW_LIMIT || end > HIGH_LIMIT) {
+    if (base < LOW_LIMIT || end > mapped_limit) {
         return 1;
     }
     for (int i = 0; i < nholes; i++) {
