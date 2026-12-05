@@ -2,7 +2,7 @@
 
 Fine-tune a small model so it emits the assembly dialect in `docs/DESIGN.md`. The kernel runs the result on the CPU. Training does not.
 
-This is sized for one 32 GB NVIDIA GPU (RTX 5090 class) on Windows. The toolchain lives in WSL2. No hostnames, no machine names, no paths off this repo. `training/` holds the fine-tune. Weights, the JSONL, and GGUFs stay in `training/out/` and are not committed. Regenerate them with the commands below.
+This is sized for one GPU with about 32 GB. No hostnames, no machine names, no paths off this repo. `training/` holds the fine-tune. Weights, the JSONL, and GGUFs stay in `training/out/` and are not committed. Regenerate them with the commands below.
 
 ## Recommendation
 
@@ -79,14 +79,14 @@ The harness is headless QEMU on `build/llm-unikernel.iso`, the same image `make 
 
 ## Tooling
 
-Windows host, WSL2, `uv`. The NVIDIA driver is installed on Windows. WSL sees the GPU. Do not install a second CUDA toolkit as the primary path. Check with `nvidia-smi` inside WSL before spending time on a CPU torch wheel.
+`uv`. The NVIDIA driver has to be visible to the process that runs torch. Do not install a second CUDA toolkit as the primary path. Check with `nvidia-smi` before spending time on a CPU torch wheel.
 
 ```sh
 cd training
 uv sync
 ```
 
-`uv sync` on the committed `pyproject.toml` will pull a default torch build, which may be CPU-only. Install the CUDA build of torch that matches the driver WSL reports before a real run. Outputs go to `training/out/` and stay gitignored.
+`uv sync` on the committed `pyproject.toml` will pull a default torch build, which may be CPU-only. Install the CUDA build of torch that matches `nvidia-smi` before a real run. Outputs go to `training/out/` and stay gitignored.
 
 The pipeline:
 
@@ -100,7 +100,7 @@ The pipeline:
 
 ## Round 1
 
-Measured 5 Dec 2026 on one 32 GB GPU. Full fine-tune of `Qwen/Qwen3-0.6B`, 1 epoch, 87 steps, lr `2e-5`, batch 1, grad accum 8. `uv sync` pulled torch `2.15.0+cu132` (sm_120). Peak GPU memory about 12.7 GB. Wall time 61 s. Loss 5.7884 at step 8, 0.6845 at step 87. The flywheel wrote 8 seeds, 18 mutations, 26 programs (32 prompt rows), 55 fixed repair pairs, 87 records. The sample stage was skipped (no `--model-bin`). Leak check clean: 11 holdouts, max 5-word overlap 0.
+Measured 5 Dec 2026. Full fine-tune of `Qwen/Qwen3-0.6B`, 1 epoch, 87 steps, lr `2e-5`, batch 1, grad accum 8. Peak GPU memory about 12.7 GB. Wall time 61 s. Loss 5.7884 at step 8, 0.6845 at step 87. The flywheel wrote 8 seeds, 18 mutations, 26 programs (32 prompt rows), 55 fixed repair pairs, 87 records. The sample stage was skipped (no `--model-bin`). Leak check clean: 11 holdouts, max 5-word overlap 0.
 
 The packed image `training/out/qwen3-0.6b.bin` is not committed. sha256 `95a7d310795540d0de5fc53493c98fd7e667524e8b50ae7fe86b85f291aa87e8`.
 
