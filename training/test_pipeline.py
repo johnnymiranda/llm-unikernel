@@ -122,6 +122,24 @@ def test_parse_generation():
     print("generation stop ok")
 
 
+def test_plan_steps():
+    import train_sft
+    micro, opt_n, epochs = train_sft.plan_steps(87, 1, 1, 8, 0)
+    if micro != 87 or opt_n != 11:
+        fail(f"round-1 step plan: micro {micro} opt {opt_n}")
+    micro, opt_n, epochs = train_sft.plan_steps(87, 1, 1, 8, 100)
+    if opt_n != 100 or micro != 800:
+        fail(f"min optimizer steps not reached: micro {micro} opt {opt_n} epochs {epochs}")
+    xs, ys = train_sft.pad_batch([([1, 2], [3, 4]), ([5], [6])], 0)
+    if xs != [[1, 2], [5, 0]] or ys != [[3, 4], [6, -100]]:
+        fail(f"pad_batch: {xs} {ys}")
+    if abs(train_sft.lr_at(5, 100, 2e-5) - 2e-5) > 1e-12:
+        fail("warmup did not reach the base lr")
+    if train_sft.lr_at(100, 100, 2e-5) > 1e-8:
+        fail("cosine did not decay")
+    print("trainer schedule ok")
+
+
 def test_extract():
     text = "Sure.\nstart:\n    mov rdi, 1\n    call halt_guest\n"
     got = dialect.extract_listing(text)
@@ -291,6 +309,7 @@ def main():
     test_semantic_color_plant()
     test_phrase_boundary()
     test_parse_generation()
+    test_plan_steps()
     test_extract()
     test_assemble_and_mutate()
     test_export_and_pack()

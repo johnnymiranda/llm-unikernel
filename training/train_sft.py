@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Full fine-tune of Qwen3 on the flywheel JSONL.
 
-The kept run is every parameter, BF16, AdamW, on CUDA. A CPU machine is
-refused for that run. --smoke builds a tiny random Qwen3, takes one step,
-and saves Hugging Face weights so export_q8.py can pack them. That proves
-the pipeline. It is not a checkpoint to boot.
+The kept run is every parameter on CUDA. Master weights stay fp32 so AdamW
+at 2e-5 is a real update. The forward pass is bf16 autocast. The saved
+checkpoint is bf16. A CPU machine is refused for that run. --smoke builds a
+tiny random Qwen3, takes one step, and saves Hugging Face weights so
+export_q8.py can pack them. That proves the pipeline. It is not a checkpoint
+to boot.
 
 The user turn for a program is training/dialect.py's prefix plus the task.
 A repair turn is the kernel's repair prompt, and the target is the one
@@ -108,6 +110,47 @@ def build_tiny(torch):
     return model, vocab
 
 
+def pad_batch(batch, pad_id):
+    """Pad rows to the longest. Pad labels are -100 so they add no loss."""
+    width = max(len(ids) for ids, _lab in batch)
+    xs, ys = [], []
+    for ids, lab in batch:
+        pad = width - len(ids)
+        xs.append(ids + [pad_id] * pad)
+        ys.append(lab + [-100] * pad)
+    return xs, ys
+
+
+def plan_steps(n_rows, epochs, batch, accum, min_opt):
+    """Forward count, optimizer steps, and the epoch count that produces them.
+
+    `min_opt` lengthens the run by repeating rows. It does not raise the
+    accumulation, which would make the step count smaller.
+    """
+    batch = max(1, int(batch))
+    accum = max(1, int(accum))
+    micro = max(1, math.ceil(n_rows * epochs / batch))
+    opt_n = max(1, math.ceil(micro / accum))
+    if min_opt and opt_n < min_opt:
+        micro = int(min_opt) * accum
+        opt_n = int(min_opt)
+        epochs = (micro * batch) / n_rows
+    return micro, opt_n, epochs
+
+
+def lr_at(opt_i, opt_n, base):
+    """Linear warmup over about 5% of optimizer steps, then cosine to zero.
+
+    `opt_i` is 1-based.
+    """
+    warm = max(1, int(round(opt_n * 0.05)))
+    if opt_i <= warm:
+        return base * opt_i / warm
+    span = max(1, opt_n - warm)
+    prog = min(1.0, (opt_i - warm) / span)
+    return base * 0.5 * (1.0 + math.cos(math.pi * prog))
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--data", required=True)
@@ -116,8 +159,11 @@ def main():
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--epochs", type=float, default=1.0)
     p.add_argument("--lr", type=float, default=2e-5)
-    p.add_argument("--batch", type=int, default=1)
+    p.add_argument("--batch", type=int, default=1,
+                   help="rows per forward pass, padded to the longest")
     p.add_argument("--accum", type=int, default=8)
+    p.add_argument("--min-opt-steps", type=int, default=0,
+                   help="repeat rows until at least this many optimizer steps")
     p.add_argument("--max-len", type=int, default=2048)
     p.add_argument("--limit", type=int, default=0)
     a = p.parse_args()
@@ -143,9 +189,6 @@ def main():
         # The shared prefix is a few hundred bytes. A 256 cap would drop every
         # program row and train only on the short repair lines.
         data, clipped = window(rows, tok, min(a.max_len, 1024))
-        steps = 1
-        lr = 1e-4
-        accum = 1
     else:
         if not a.base:
             raise SystemExit("pass --base, or --smoke for the CPU pipeline check")
@@ -160,21 +203,31 @@ def main():
         def tok(text):
             return tok_hf(text, add_special_tokens=False)["input_ids"]
 
-        model = AutoModelForCausalLM.from_pretrained(a.base, dtype=torch.bfloat16)
+        model = AutoModelForCausalLM.from_pretrained(a.base, dtype=torch.float32)
         model.to(dev)
         model.gradient_checkpointing_enable()
         model.config.use_cache = False
         data, clipped = window(rows, tok, a.max_len)
-        steps = max(1, math.ceil(len(data) * a.epochs))
         lr = a.lr
-        accum = a.accum
+        pad_id = tok_hf.pad_token_id
+        if pad_id is None:
+            pad_id = tok_hf.eos_token_id if tok_hf.eos_token_id is not None else 0
+        micro, opt_n, epochs = plan_steps(len(data), a.epochs, a.batch, a.accum, a.min_opt_steps)
+        batch, accum = max(1, a.batch), max(1, a.accum)
 
     if not data:
         raise SystemExit("every row was empty after tokenization")
+    if a.smoke:
+        micro, opt_n, epochs = 1, 1, 1.0
+        batch, accum, pad_id = 1, 1, 0
+        lr = 1e-4
     trained = sum(sum(1 for x in lab if x != -100) for _, lab in data)
+    warm = max(1, int(round(opt_n * 0.05)))
     print(f"{len(rows)} records, {len(data)} fit in the window, {clipped} clipped, "
           f"{sum(len(i) for i, _ in data)} tokens, {trained} trained, {dev}",
           flush=True)
+    print(f"optimizer steps {opt_n}  warmup {warm}  epochs {epochs:.2f}  "
+          f"batch {batch}  accum {accum}", flush=True)
 
     params = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.01)
@@ -182,24 +235,39 @@ def main():
     t0 = time.time()
     opt.zero_grad()
     running = 0.0
-    for step in range(steps):
-        ids, lab = data[step % len(data)]
-        x = torch.tensor([ids], device=dev)
-        y = torch.tensor([lab], device=dev)
-        loss = model(input_ids=x, labels=y).loss / accum
+    idx = 0
+    opt_i = 0
+    for micro_i in range(micro):
+        chunk = []
+        for _ in range(batch):
+            chunk.append(data[idx % len(data)])
+            idx += 1
+        xs, ys = pad_batch(chunk, pad_id)
+        x = torch.tensor(xs, device=dev)
+        y = torch.tensor(ys, device=dev)
+        if dev == "cuda":
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                loss = model(input_ids=x, labels=y).loss
+        else:
+            loss = model(input_ids=x, labels=y).loss
+        loss = loss / accum
         loss.backward()
-        running += loss.item()
-        if (step + 1) % accum == 0 or step + 1 == steps:
+        running += float(loss.detach())
+        if (micro_i + 1) % accum == 0 or micro_i + 1 == micro:
+            opt_i += 1
+            cur = lr_at(opt_i, opt_n, lr)
+            for group in opt.param_groups:
+                group["lr"] = cur
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             opt.zero_grad()
             el = time.time() - t0
-            print(f"step {step + 1}/{steps}  loss {running:.4f}  {el / (step + 1):.2f} s/step",
-                  flush=True)
+            print(f"opt {opt_i}/{opt_n}  lr {cur:.3e}  loss {running:.4f}  "
+                  f"{el / opt_i:.2f} s/opt", flush=True)
             running = 0.0
 
     if not a.smoke:
-        model = model.to(torch.bfloat16)
+        model = model.to(dtype=torch.bfloat16)
     os.makedirs(a.out, exist_ok=True)
     model.save_pretrained(a.out, safe_serialization=True)
     if not a.smoke:
