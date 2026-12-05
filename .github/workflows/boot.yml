@@ -22,7 +22,7 @@ jobs:
             grub-pc-bin grub-efi-amd64-bin grub-common \
             xorriso mtools fdisk gcc-mingw-w64-x86-64 \
             qemu-system-x86 qemu-utils ovmf \
-            python3
+            python3 python3-numpy
       - name: tool versions
         run: |
           gcc --version | head -1
@@ -41,6 +41,9 @@ jobs:
       - name: boot the native EFI stub on OVMF
         if: success() || failure()
         run: make test-native
+      - name: the model engine in the kernel equals the host build (tiny model, -cpu max)
+        if: success() || failure()
+        run: make test-llm
       - name: upload boot logs
         if: always()
         uses: actions/upload-artifact@v4

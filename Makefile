@@ -43,6 +43,7 @@ C_SRCS := \
 	kernel/asm.c \
 	kernel/guest.c \
 	kernel/repair.c \
+	kernel/model.c \
 	arch/$(ARCH)/multiboot.c \
 	arch/$(ARCH)/paging.c \
 	arch/$(ARCH)/hal.c \
@@ -53,11 +54,19 @@ C_SRCS := \
 	arch/$(ARCH)/idt.c \
 	arch/$(ARCH)/ps2.c
 
+# The model engine is the one part built with vector instructions (AVX2,
+# FMA, F16C: x86-64-v3). Nothing else may use SSE: interrupt handlers do not
+# save vector state. Its API takes no floats, so callers stay integer-only.
+LLM_SRCS := kernel/llm/qwen3.c kernel/llm/tokenizer.c
+LLM_OBJS := $(patsubst %.c,$(BUILD)/%.o,$(LLM_SRCS))
+LLM_CFLAGS := $(filter-out -mgeneral-regs-only -march=x86-64,$(CFLAGS)) \
+	-march=x86-64-v3 -fno-math-errno -I kernel/llm
+
 # Guest listings, embedded as C strings (the shell's progs and run).
 GUEST_SRCS := $(sort $(wildcard guest/*.s))
 GUEST_C := $(BUILD)/gen/guest_progs.c
 
-C_OBJS := $(patsubst %.c,$(BUILD)/%.o,$(C_SRCS)) $(BUILD)/gen/guest_progs.o
+C_OBJS := $(patsubst %.c,$(BUILD)/%.o,$(C_SRCS)) $(BUILD)/gen/guest_progs.o $(LLM_OBJS)
 ASM_OBJS := $(BUILD)/arch/$(ARCH)/boot.o $(BUILD)/arch/$(ARCH)/idt_asm.o \
 	$(BUILD)/arch/$(ARCH)/sandbox_asm.o
 OBJS := $(ASM_OBJS) $(C_OBJS)
@@ -75,7 +84,7 @@ EFI_CFLAGS := -std=c11 -ffreestanding -fno-stack-protector -fno-builtin \
 	-I include -I arch/$(ARCH)/efi
 EFI_LDFLAGS := -nostdlib -Wl,--subsystem,10 -e efi_main -s
 
-.PHONY: all image iso efi efi-img run test test-uefi test-native asm-test repair-pairs clean
+.PHONY: all image iso efi efi-img model-bin iso-model test-llm run test test-uefi test-native asm-test repair-pairs clean
 
 all: iso
 
@@ -89,6 +98,46 @@ $(ISO): $(ELF) boot/grub/grub.cfg
 	cp $(ELF) $(BUILD)/isodir/boot/llm-unikernel.elf
 	cp boot/grub/grub.cfg $(BUILD)/isodir/boot/grub/grub.cfg
 	grub-mkrescue -o $(ISO) $(BUILD)/isodir
+
+# The model. MODEL_GGUF (scripts/fetch-model.sh) -> MODEL_BIN, the packed
+# image the kernel reads, then an ISO whose GRUB loads it as module "model".
+# Boot that ISO on a q35 VM: the module loads in seconds over AHCI, and in
+# about a minute over i440fx IDE.
+MODEL_GGUF ?= models/Qwen3-0.6B-Q8_0.gguf
+MODEL_BIN ?= $(BUILD)/model.bin
+MODEL_ISO := $(BUILD)/llm-unikernel-model.iso
+
+model-bin: $(MODEL_BIN)
+
+$(MODEL_BIN): $(MODEL_GGUF) tools/pack_model.py tools/gguf.py
+	@mkdir -p $(dir $@)
+	python3 tools/pack_model.py $(MODEL_GGUF) $@
+
+iso-model: $(MODEL_ISO)
+
+$(MODEL_ISO): $(ELF) $(MODEL_BIN)
+	rm -rf $(BUILD)/isodir-model
+	mkdir -p $(BUILD)/isodir-model/boot/grub
+	cp $(ELF) $(BUILD)/isodir-model/boot/llm-unikernel.elf
+	cp $(MODEL_BIN) $(BUILD)/isodir-model/boot/model.bin
+	printf '%s\n' 'set timeout=0' 'set default=0' 'insmod all_video' \
+		'set gfxpayload=1024x768x32' '' 'menuentry "llm-unikernel with model" {' \
+		'    multiboot2 /boot/llm-unikernel.elf' '    module2 /boot/model.bin model' \
+		'    boot' '}' > $(BUILD)/isodir-model/boot/grub/grub.cfg
+	grub-mkrescue -o $@ $(BUILD)/isodir-model
+
+# The engine on the host, for checking it against llama.cpp.
+$(BUILD)/host/llm_host: $(LLM_SRCS) tools/llm_host.c include/llm.h kernel/llm/llm_internal.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -march=x86-64-v3 -fno-math-errno -Wall -Wextra -Werror \
+		-I include -I kernel/llm -o $@ $(LLM_SRCS) tools/llm_host.c
+
+# The engine in the kernel against the engine on the host, on a tiny random
+# model: no download, fast enough for CI under TCG.
+test-llm: $(BUILD)/host/llm_host $(ELF)
+	python3 tools/pack_model.py --synthetic $(BUILD)/tiny.bin
+	$(MAKE) iso-model MODEL_BIN=$(BUILD)/tiny.bin MODEL_GGUF=
+	python3 scripts/llm_test.py
 
 efi: $(EFI)
 
@@ -114,6 +163,10 @@ $(BUILD)/arch/$(ARCH)/boot.o: arch/$(ARCH)/boot.asm
 
 $(GUEST_C): $(GUEST_SRCS) scripts/embed_guest.py
 	python3 scripts/embed_guest.py $@ $(GUEST_SRCS)
+
+$(BUILD)/kernel/llm/%.o: kernel/llm/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(LLM_CFLAGS) -c $< -o $@
 
 $(BUILD)/gen/guest_progs.o: $(GUEST_C)
 	$(CC) $(CFLAGS) -c $< -o $@

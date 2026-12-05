@@ -23,7 +23,7 @@ static int ready;
 static char cells[CON_ROWS][CON_COLS];
 static uint32_t cell_fg[CON_ROWS][CON_COLS];
 static int cursor_phase = -1;
-static const char *status_text = "  phase 5   no model";
+static const char *status_text = "  no model";
 /* Cell the blinking cursor bar is painted on, or -1. Output moves col/row
    without repainting that cell, so every write erases the bar first;
    otherwise a newline or backspace leaves a stray bar behind. */
@@ -190,6 +190,13 @@ void console_refresh(void) {
 }
 
 void console_status(const char *text) {
+    /* 0 restores the resting text (the model line, once one is loaded). */
+    static const char *resting = "  no model";
+    if (!text) {
+        text = resting;
+    } else if (text[0] == ' ' && text[1] == ' ' && text[2] == 'q') {
+        resting = text;
+    }
     status_text = text;
     paint_status();
 }

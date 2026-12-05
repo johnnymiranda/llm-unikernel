@@ -1,0 +1,16 @@
+#ifndef LLM_UNIKERNEL_MODEL_H
+#define LLM_UNIKERNEL_MODEL_H
+
+#include "bootinfo.h"
+
+/* The boot module named "model" (a tools/pack_model.py image), bound to the
+   engine in include/llm.h, and the shell commands that talk to it. */
+void model_init(const struct boot_info *info);
+void model_line(void);
+void model_ask(const char *text);
+void model_chat(void);
+void model_status(void);
+void model_set_temp(const char *arg);
+void model_test(const char *arg);
+
+#endif

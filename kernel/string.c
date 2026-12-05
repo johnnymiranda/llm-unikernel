@@ -2,20 +2,17 @@
 
 #include "string.h"
 
+/* rep movsb / rep stosb: fast on every CPU with ERMSB, and correct on all.
+   The model's KV cache is hundreds of MiB, so a byte loop would show. */
 void *memcpy(void *dst, const void *src, size_t n) {
-    uint8_t *d = dst;
-    const uint8_t *s = src;
-    while (n--) {
-        *d++ = *s++;
-    }
+    void *d = dst;
+    __asm__ volatile("rep movsb" : "+D"(d), "+S"(src), "+c"(n) : : "memory");
     return dst;
 }
 
 void *memset(void *dst, int c, size_t n) {
-    uint8_t *d = dst;
-    while (n--) {
-        *d++ = (uint8_t)c;
-    }
+    void *d = dst;
+    __asm__ volatile("rep stosb" : "+D"(d), "+c"(n) : "a"(c) : "memory");
     return dst;
 }
 

@@ -285,7 +285,7 @@ void guest_command(const char *name) {
         }
         console_refresh();
     }
-    console_status("  phase 5   no model");
+    console_status(0);
     guest_print_report(p->name, p->src, &rep);
 }
 
@@ -301,7 +301,7 @@ void guest_repair_command(const char *name) {
     console_status("  repair loop   esc stops a guest");
     repair_run(p->name, p->about, p->src, 0, 0, &sum);
     console_refresh();
-    console_status("  phase 5   no model");
+    console_status(0);
 }
 
 void guest_list(void) {

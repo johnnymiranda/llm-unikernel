@@ -33,6 +33,25 @@ The shell understands `help`, `status`, `mem`, `progs`, `run NAME`, `pong`, `rep
 
 Phase 1 does not load a model. The ISO is a few megabytes of GRUB plus a kernel of a few tens of kilobytes.
 
+## Talking to the model
+
+```sh
+scripts/fetch-model.sh   # models/Qwen3-0.6B-Q8_0.gguf, about 610 MiB
+make iso-model           # packs it (needs python3-numpy) into build/llm-unikernel-model.iso
+```
+
+Boot that ISO with at least 2 GiB of RAM (4 GiB gives a 2048-token context) on a CPU with AVX2 and FMA. On Proxmox: machine `q35` (the module loads in about a second over AHCI, against a minute over i440fx IDE), CPU type `host`, the ISO on `ide2`. Then, at the prompt:
+
+```
+llm-unikernel> ask What is the capital of France?
+The capital of France is Paris.
+[prefill 24 tok, 13.11 tok/s, decode 7 tok, 11.29 tok/s, ctx 32/2048]
+llm-unikernel> chat
+you> ...
+```
+
+`model` shows the shape, context, and sampling; `temp 0` makes answers greedy and repeatable.
+
 ## Model weights
 
 Not in git. The base file the inference phase will pack is Qwen3-0.6B Q8_0, Apache-2.0:

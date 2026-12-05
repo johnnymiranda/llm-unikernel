@@ -2,7 +2,7 @@
 
 A diskless x86-64 kernel that boots to a framebuffer prompt. The end state is a small model, running on the CPU inside that kernel, writing x86-64 assembly against a fixed app ABI. An in-kernel assembler turns the text into bytes, a ring-3 W^X sandbox runs it, and a fault is handed back to the model as a short patch. Playable Doom is the last milestone, and it is a staged Doom-like with original maps, not one generated listing and not id's game.
 
-Phases 1 to 5 are in the image: the boot scaffold, a native UEFI entry beside the GRUB one, a page allocator, the local APIC timer, the assembler, the ring-3 sandbox running a hand-written Pong, and the repair loop with scripted patches. `make iso` builds the GRUB image, `make efi-img` the native one. Inference is specified here and is not in the binary yet.
+Phases 1 to 6 are in the image: the boot scaffold, a native UEFI entry beside the GRUB one, a page allocator, the local APIC timer, the assembler, the ring-3 sandbox running a hand-written Pong, the repair loop with scripted patches, and Qwen3-0.6B running on one CPU core (`ask`, `chat`). `make iso` builds the GRUB image, `make iso-model` the same with the model, `make efi-img` the native one. The model does not write programs yet; that is phases 7 and 8.
 
 ## Language
 
@@ -78,7 +78,7 @@ On a laptop the internal keyboard is often an 8042 behind the embedded controlle
 
 ## Loading the model
 
-Phase 1 loads nothing. `modules` is 0. Weights are not in git. `scripts/fetch-model.sh` downloads the base GGUF into `models/`, which is gitignored.
+Weights are not in git. `scripts/fetch-model.sh` downloads the base GGUF into `models/`, which is gitignored. `make iso-model` packs it (below) and builds an ISO whose GRUB loads it as module `model`; `make efi-img MODEL=build/model.bin` puts it on the native image as `\boot\model.bin`.
 
 There is no filesystem in the early kernel, and there should not be one just to hold a weight file. A module is a physical range. A RAM disk is a filesystem driver plus a module. The driver does not pay for itself.
 
@@ -120,13 +120,34 @@ The controller is the whole story. On q35 the same CD-ROM or disk sits on an AHC
 
 3. **A GPT partition on USB or NVMe**, for the laptop, where there is no NVDIMM and a 610 MiB module may or may not survive GRUB. FAT32, so the file can be copied on from another OS. A tiny read-only FAT32 reader plus xHCI mass storage, then NVMe if the weights live on the internal drive. This is phase 12, and it is a lot of driver. It is not a reason to invent a RAM disk now.
 
-The kernel will not grow a full GGUF parser. A host packer, written when inference starts, turns the Q8_0 GGUF into a flat image: a header (layer counts, dimensions), the tensors in a fixed order, and a tokenizer blob. The in-kernel quantizer accepts one layout, **Q8_0**: groups of 32 int8 values with an fp16 scale, weight = int8 × scale. Q4_K is smaller and much more code. It is a later option if RAM forces it, not the first format.
+The kernel will not grow a full GGUF parser. The host packer (`tools/pack_model.py`, with a 150-line GGUF reader in `tools/gguf.py`) turns the Q8_0 GGUF into the flat image `include/llm.h` describes: a header (shape, special tokens, offsets), each Q8 matrix as a scale array then a quant array, the norms as f32, a precomputed RoPE table, and the tokenizer as raw bytes per token plus a merge table sorted by pair. Qwen3-0.6B packs to 645.5 MiB. The in-kernel quantizer accepts one layout, **Q8_0**: groups of 32 int8 values with an fp16 scale, weight = int8 × scale. Q4_K is smaller and much more code. It is a later option if RAM forces it, not the first format.
 
 The block family is Qwen3: RMSNorm, grouped-query attention, SwiGLU. Qwen3-0.6B and Qwen3-1.7B share it, so a step up in size is not a second inference engine. The inspiration fine-tuned MiniCPM5-2B. That model is a different block, and supporting it doubles the kernel. We do not start there. See `docs/TRAINING.md` for the fine-tune.
 
 AVX2, FMA, and F16C are the fast path, turned on later: clear `CR0.EM` and `CR0.TS`, set `CR0.MP` and `CR0.NE`, set `CR4.OSFXSR`, `CR4.OSXMMEXCPT`, and `CR4.OSXSAVE`, then set `XCR0`. Phase 1 is compiled with `-mgeneral-regs-only` and does not touch XMM. One core first. SMP matmul is an optimization after the results match a host reference. The inspiration's ~37 tok/s decode is a hand-scheduled NASM kernel on a large EPYC. A C kernel on QEMU TCG will not post that number. On a host with AVX2, the same order of magnitude is the goal.
 
 RAM: the 0.6B Q8_0 weights are about 610 MiB, and a short assembly context does not need the model's 32k window. Cap the context (2k is plenty for a game listing) and a 2 GiB VM holds it. A 1.7B Q8_0 is around 2 GiB of weights and wants 4–8 GiB. A 7B model makes CPU decode in this kernel worse and does not fix a missing ABI. Don't plan one.
+
+## Inference
+
+`kernel/llm/` is the engine: `qwen3.c` (the forward pass and sampling) and `tokenizer.c`. It is the only code in the kernel built with vector instructions (`-march=x86-64-v3`: AVX2, FMA, F16C). Everything else stays `-mgeneral-regs-only`, so interrupt handlers never touch vector state and need not save it, and the API in `include/llm.h` takes no floats, so integer-only code can call it. `hal_fpu_init` turns on SSE and, through `XCR0`, AVX when the model is present; without AVX2 and FMA the model is not loaded and the shell says why (on Proxmox: CPU type `host`).
+
+- **Weights in place.** The image is a boot module; nothing is copied. Each matrix-vector product quantizes the activation to Q8 per 32-block (scale rounded to fp16, as GGML does) and runs AVX2 `maddubs`/`madd` integer dot products, two rows at a time.
+- **The block.** RMSNorm, Q/K/V, per-head RMSNorm on Q and K (Qwen3's `q_norm`/`k_norm`), NeoX RoPE from the table, grouped-query attention (16 query heads over 8 KV heads) with an f32 KV cache, output projection, SwiGLU. Tied embeddings are the output head.
+- **Tokenizer.** Qwen2's byte-level BPE: the pre-tokenizer regex done as hand-written rules (UTF-8 bytes count as letters), then merges by rank through a binary search of the merge table.
+- **Context.** Chosen at boot from free memory, up to the RoPE table (4096): a 4 GiB VM gets 2048 positions and a 448 MiB KV cache. The allocator only hands out memory below 4 GiB for now, so RAM above that is unused.
+
+Checked three ways:
+
+| Check | Result |
+| --- | --- |
+| Tokenizer against `llama-tokenize` (llama.cpp b13002), 14 strings: contractions, whitespace runs, digits, punctuation, emoji, accents, a URL | 14 of 14 identical |
+| Greedy generation against `llama-completion --temp 0`, 6 prompts, 60 to 80 tokens | 5 identical; the 6th splits at a near-tie (top-2 logit margin 0.075) |
+| The kernel's `llmtest` against `build/host/llm_host` (same engine, hosted), `make test-llm` on a tiny random model, in CI under TCG `-cpu max` | identical tokens and logits |
+
+Speed, one core of a Ryzen 7 3800X under KVM: 13 tokens/s prefill, 12.7 tokens/s decode (llama.cpp on one thread of the same CPU: 21.5). The boot test VM reaches the prompt 13 s after power-on with the 645 MiB module on q35.
+
+The shell: `ask TEXT` answers one question; `chat` keeps a conversation in the KV cache until `/reset` (Esc on an empty line leaves); `temp N` sets the temperature in thousandths (0 is greedy; the default is Qwen3's recommendation for non-thinking mode, 0.7 with top-k 20 and top-p 0.8). Answers stream as they decode; Esc stops one. The chat template puts an empty `<think></think>` block before the answer, which is Qwen3's switch for answering without a reasoning trace.
 
 ## Assembler
 
@@ -257,7 +278,7 @@ The corpus is original programs written against the ABI. It is not id's source a
 3. **Host assembler.** Done. The dialect above, golden bytes for the seed programs, the forbidden-encoding scan. No kernel changes required to land this.
 4. **Ring-3 sandbox.** Done. The windows, the TSS, the trampoline, `iretq`. A hand-written Pong runs for 60 seconds, paddles answer the keyboard, the ball is not a fault. This is the `run_ok` oracle. The model is not involved.
 5. **Repair loop.** Done. Scripted patches, not a model. Faults print the line and `CR2`, the listing is reassembled, the cap is enforced. This is what emits real repair pairs.
-6. **CPU inference.** Qwen3-0.6B Q8_0, one core, AVX2, the flat image from the packer, loaded as a module if GRUB can hold it. Token stream on the console. No games yet.
+6. **CPU inference.** Done. Qwen3-0.6B Q8_0, one core, AVX2, the flat image from the packer, loaded as a module if GRUB can hold it. Token stream on the console. No games yet.
 7. **Fine-tune.** `docs/TRAINING.md`. The oracle is phase 3 plus phase 4, and the repair pairs are phase 5. Do this before asking the base model to write Pong.
 8. **Model-written Pong.** Held-out prompt, `smoke_ok` as defined in the training doc.
 9. **Flappy.** Same bar. Expect to need the fine-tune. If `smoke_ok` is still ~0 after a real data flywheel, that is the signal to full-fine-tune Qwen3-1.7B, not to jump to a 7B.

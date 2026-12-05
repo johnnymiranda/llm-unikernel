@@ -1,5 +1,6 @@
 #include "console.h"
 #include "guest.h"
+#include "model.h"
 #include "hal.h"
 #include "mem.h"
 #include "string.h"
@@ -57,7 +58,7 @@ static void status(void) {
     kprintf("modules    %d\n", b->module_count);
     kprintf("timer      %s, 100 hz\n", hal_timer_name());
     console_write("input      ps/2 scancode set 1, serial 115200 8n1\n");
-    console_write("model      not loaded\n");
+    model_line();
 }
 
 static void help(void) {
@@ -69,6 +70,9 @@ static void help(void) {
     console_write("pong     run pong (w/s move, q quits, esc stops any guest)\n");
     console_write("repair X run X through the repair loop with its scripted patches\n");
     console_write("load     read a listing until a line .end; it becomes program user\n");
+    console_write("ask X    one question to the model, answer streamed (esc stops)\n");
+    console_write("chat     talk to the model; /reset clears it, esc on an empty line leaves\n");
+    console_write("model    model shape, context, sampling; temp N sets temperature x1000\n");
     console_write("clear    clear the screen\n");
     console_write("echo     print the rest of the line\n");
     console_write("reboot   pulse the 8042\n");
@@ -105,6 +109,16 @@ static void run_command(char *line) {
         guest_command(arg);
     } else if (strcmp(cmd, "repair") == 0) {
         guest_repair_command(arg);
+    } else if (strcmp(cmd, "ask") == 0) {
+        model_ask(arg);
+    } else if (strcmp(cmd, "chat") == 0) {
+        model_chat();
+    } else if (strcmp(cmd, "model") == 0) {
+        model_status();
+    } else if (strcmp(cmd, "temp") == 0) {
+        model_set_temp(arg);
+    } else if (strcmp(cmd, "llmtest") == 0) {
+        model_test(arg);
     } else if (strcmp(cmd, "load") == 0) {
         int n = guest_load_user();
         kprintf("loaded     %d lines as program user\n", n);
@@ -128,11 +142,11 @@ static void run_command(char *line) {
     }
 }
 
-void shell(void) {
-    char line[192];
+/* Read one line with echo, backspace, and the blinking cursor. Returns its
+   length, or -1 if Esc was pressed on an empty line. */
+int shell_readline(char *line, int cap) {
     int n = 0;
-    int skip_lf = 0;
-    prompt();
+    static int skip_lf;
     for (;;) {
         int c = hal_poll_char();
         if (c < 0) {
@@ -145,14 +159,18 @@ void shell(void) {
             continue;
         }
         skip_lf = 0;
+        if (c == 27) {
+            if (n == 0) {
+                console_putc('\n');
+                return -1;
+            }
+            continue;
+        }
         if (c == '\r' || c == '\n') {
             skip_lf = (c == '\r');
             console_putc('\n');
             line[n] = 0;
-            run_command(line);
-            n = 0;
-            prompt();
-            continue;
+            return n;
         }
         if (c == '\b' || c == 127) {
             if (n > 0) {
@@ -161,9 +179,19 @@ void shell(void) {
             }
             continue;
         }
-        if (c >= 32 && c < 127 && n + 1 < (int)sizeof line) {
+        if (c >= 32 && c < 127 && n + 1 < cap) {
             line[n++] = (char)c;
             console_putc((char)c);
+        }
+    }
+}
+
+void shell(void) {
+    static char line[1024];
+    for (;;) {
+        prompt();
+        if (shell_readline(line, sizeof line) >= 0) {
+            run_command(line);
         }
     }
 }

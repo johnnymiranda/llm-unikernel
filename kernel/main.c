@@ -2,6 +2,7 @@
 #include "console.h"
 #include "hal.h"
 #include "mem.h"
+#include "model.h"
 #include "string.h"
 
 const struct boot_info *g_boot;
@@ -109,11 +110,12 @@ void kernel_main(const struct boot_info *info) {
     mem_init(info);
     mem_selftest();
     console_write("keyboard   ps/2 irq 1, scancode set 1; serial on com1\n");
-    console_write("model      not loaded\n");
+    model_init(info);
+    model_line();
     console_putc('\n');
     console_set_color(COL_DIM);
-    console_write("phase 1 scaffold. inference, the assembler, and the sandbox\n");
-    console_write("are specified in docs/DESIGN.md and are not in this image.\n");
+    console_write("phases 1-6: assembler, ring-3 sandbox, repair loop, and qwen3 on the cpu.\n");
+    console_write("help lists the commands. ask, chat, pong, repair, progs.\n");
     console_set_color(COL_FG);
     console_putc('\n');
 

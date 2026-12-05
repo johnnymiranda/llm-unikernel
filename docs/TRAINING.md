@@ -88,6 +88,6 @@ uv sync
 
 `uv sync` on the committed `pyproject.toml` will pull a default torch build, which may be CPU-only. Install the CUDA build of torch that matches the driver WSL reports before a real run. Outputs go to `training/out/` and stay gitignored.
 
-Export, when there is a checkpoint worth exporting: the Hugging Face BF16 weights, then `llama.cpp`'s convert and quantize to Q8_0 GGUF, then the packer the inference phase adds. Point `LLM_UNIKERNEL_MODEL_PATH` at that GGUF. The kernel still does not load it until phase 6.
+Export, when there is a checkpoint worth exporting: the Hugging Face BF16 weights, then `llama.cpp`'s convert and quantize to Q8_0 GGUF, then the packer the inference phase adds. Point `LLM_UNIKERNEL_MODEL_PATH` at that GGUF, or build with `make iso-model MODEL_GGUF=path`.
 
-There is no trainer and no packer yet. The repair-pair writer exists (`scripts/repair_pairs.py`, phase 5); the packer comes with inference (phase 6) and the trainer with phase 7.
+There is no trainer yet. The repair-pair writer (`scripts/repair_pairs.py`, phase 5) and the packer (`tools/pack_model.py`, phase 6) exist; the trainer is phase 7.

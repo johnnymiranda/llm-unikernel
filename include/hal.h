@@ -17,6 +17,13 @@ int hal_poll_char(void);
 uint64_t hal_ticks(void);
 const char *hal_timer_name(void);
 void hal_reboot(void);
+
+/* Turn on SSE, and AVX when the CPU and firmware allow it. Returns
+   HAL_FPU_* bits. Only code built for it (the model engine) uses them;
+   interrupt handlers never touch vector registers. */
+#define HAL_FPU_SSE 1
+#define HAL_FPU_AVX2_FMA 2
+int hal_fpu_init(void);
 void hal_halt(void) __attribute__((noreturn));
 
 #endif
