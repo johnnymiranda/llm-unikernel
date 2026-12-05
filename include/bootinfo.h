@@ -35,8 +35,18 @@ struct boot_module {
     char name[64];
 };
 
-#define BOOT_MAX_REGIONS 64
+/* RAM the boot path still uses or that holds the kernel: the image, the
+   Multiboot info, the stub's tables. Modules are listed separately. The page
+   allocator never hands out a frame in any of these, or in a module. */
+struct mem_range {
+    uint64_t base;
+    uint64_t length;
+    char what[16];
+};
+
+#define BOOT_MAX_REGIONS 128
 #define BOOT_MAX_MODULES 8
+#define BOOT_MAX_RESERVED 8
 
 struct boot_info {
     enum boot_method method;
@@ -45,6 +55,8 @@ struct boot_info {
     int mem_count;
     struct boot_module modules[BOOT_MAX_MODULES];
     int module_count;
+    struct mem_range reserved[BOOT_MAX_RESERVED];
+    int reserved_count;
     uint64_t usable_bytes;
 };
 

@@ -17,6 +17,7 @@ PHDRS
 SECTIONS
 {
     . = 1M;
+    __image_start = .;
 
     .multiboot ALIGN(8) : {
         *(.multiboot)

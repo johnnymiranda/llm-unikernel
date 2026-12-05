@@ -23,8 +23,12 @@ int hal_poll_char(void) {
     return serial_poll();
 }
 
+const char *hal_timer_name(void) {
+    return timer_source()[0] == 'l' ? "lapic timer" : "pit irq0";
+}
+
 uint64_t hal_ticks(void) {
-    return pit_ticks;
+    return timer_ticks;
 }
 
 void hal_reboot(void) {

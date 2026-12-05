@@ -16,18 +16,20 @@ llm-unikernel does not copy that kernel. The boot stub is NASM. The rest is free
 
 ## Build
 
-Host packages: `gcc`, `nasm`, `make`, `grub-pc-bin`, `grub-efi-amd64-bin`, `grub-common`, `xorriso`, `mtools`, `qemu-system-x86`, `python3`. The UEFI test also wants `ovmf`. The Proxmox-shaped tests want `qemu-img` (`qemu-utils`).
+Host packages: `gcc`, `nasm`, `make`, `grub-pc-bin`, `grub-efi-amd64-bin`, `grub-common`, `xorriso`, `mtools`, `qemu-system-x86`, `python3`. The UEFI tests also want `ovmf`, and `make efi-img` wants `gcc-mingw-w64-x86-64` and `sfdisk` (`fdisk`). The Proxmox-shaped tests want `qemu-img` (`qemu-utils`).
 
 ```sh
 make image    # build/llm-unikernel.iso, hybrid BIOS and UEFI
 make run      # QEMU, serial on the terminal
 make test     # SeaBIOS, serial log, PS/2 keys, framebuffer screenshot
 make test-uefi
+make efi-img      # FAT32 disk image with the native EFI stub, no GRUB
+make test-native  # boots it on OVMF
 ```
 
 `make run` uses a window when `DISPLAY` is set, and `-display none` otherwise. The serial console still works headless: the prompt is `llm-unikernel>`. Copy `local.mk.example` to `local.mk` for a local QEMU override (`-enable-kvm`, memory, a gtk display). `local.mk` is gitignored.
 
-The shell understands `help`, `status`, `clear`, `echo`, `reboot`, and `halt`. Input is PS/2 scancode set 1 and COM1 at 115200 8n1.
+The shell understands `help`, `status`, `mem`, `clear`, `echo`, `reboot`, and `halt`. Input is PS/2 scancode set 1 and COM1 at 115200 8n1.
 
 Phase 1 does not load a model. The ISO is a few megabytes of GRUB plus a kernel of a few tens of kilobytes.
 

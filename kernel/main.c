@@ -1,6 +1,7 @@
 #include "bootinfo.h"
 #include "console.h"
 #include "hal.h"
+#include "mem.h"
 #include "string.h"
 
 const struct boot_info *g_boot;
@@ -85,6 +86,8 @@ void kernel_main(const struct boot_info *info) {
 
     if (info->method == BOOT_MULTIBOOT2) {
         console_write("boot       multiboot2\n");
+    } else if (info->method == BOOT_UEFI) {
+        console_write("boot       uefi (native stub)\n");
     } else {
         console_write("boot       other\n");
     }
@@ -103,6 +106,8 @@ void kernel_main(const struct boot_info *info) {
             (unsigned long long)(info->usable_bytes / (1024ull * 1024ull)));
     kprintf("modules    %d\n", info->module_count);
     module_report(info);
+    mem_init(info);
+    mem_selftest();
     console_write("keyboard   ps/2 irq 1, scancode set 1; serial on com1\n");
     console_write("model      not loaded\n");
     console_putc('\n');
@@ -121,7 +126,7 @@ void kernel_main(const struct boot_info *info) {
         console_write("timer      pit irq0 did not tick\n");
         console_set_color(COL_FG);
     } else {
-        console_write("timer      pit irq0 is running\n");
+        kprintf("timer      %s is running at 100 hz\n", hal_timer_name());
     }
     console_putc('\n');
 

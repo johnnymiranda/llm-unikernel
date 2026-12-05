@@ -39,11 +39,13 @@ C_SRCS := \
 	kernel/printf.c \
 	kernel/string.c \
 	kernel/font.c \
+	kernel/mem.c \
 	arch/$(ARCH)/multiboot.c \
 	arch/$(ARCH)/paging.c \
 	arch/$(ARCH)/hal.c \
 	arch/$(ARCH)/serial.c \
 	arch/$(ARCH)/irq.c \
+	arch/$(ARCH)/apic.c \
 	arch/$(ARCH)/idt.c \
 	arch/$(ARCH)/ps2.c
 
@@ -54,8 +56,17 @@ DEPS := $(C_OBJS:.o=.d)
 
 ELF := $(BUILD)/llm-unikernel.elf
 ISO := $(BUILD)/llm-unikernel.iso
+EFI := $(BUILD)/BOOTX64.EFI
+EFI_IMG := $(BUILD)/llm-unikernel-efi.img
 
-.PHONY: all image iso run test test-uefi clean
+# The native UEFI stub is a PE32+ app, so it is built with mingw-w64.
+MINGW_CC ?= x86_64-w64-mingw32-gcc
+EFI_CFLAGS := -std=c11 -ffreestanding -fno-stack-protector -fno-builtin \
+	-mno-red-zone -mgeneral-regs-only -O2 -Wall -Wextra -Werror \
+	-I include -I arch/$(ARCH)/efi
+EFI_LDFLAGS := -nostdlib -Wl,--subsystem,10 -e efi_main -s
+
+.PHONY: all image iso efi efi-img run test test-uefi test-native clean
 
 all: iso
 
@@ -69,6 +80,20 @@ $(ISO): $(ELF) boot/grub/grub.cfg
 	cp $(ELF) $(BUILD)/isodir/boot/llm-unikernel.elf
 	cp boot/grub/grub.cfg $(BUILD)/isodir/boot/grub/grub.cfg
 	grub-mkrescue -o $(ISO) $(BUILD)/isodir
+
+efi: $(EFI)
+
+$(EFI): arch/$(ARCH)/efi/stub.c arch/$(ARCH)/efi/efi.h include/bootinfo.h
+	@mkdir -p $(dir $@)
+	$(MINGW_CC) $(EFI_CFLAGS) $(EFI_LDFLAGS) -o $@ $<
+
+# A raw disk image with an EFI system partition: the stub as
+# \EFI\BOOT\BOOTX64.EFI and the kernel ELF. Write it to a USB stick, or
+# attach it to a VM. MODEL=path adds \boot\model.bin.
+efi-img: $(EFI_IMG)
+
+$(EFI_IMG): $(EFI) $(ELF) scripts/mkefiimg.sh
+	sh scripts/mkefiimg.sh $@ $(EFI) $(ELF) $(MODEL)
 
 $(ELF): $(OBJS) arch/$(ARCH)/linker.ld
 	ld $(LDFLAGS) -o $@ $(OBJS)
@@ -97,6 +122,9 @@ test: iso
 
 test-uefi: iso
 	python3 scripts/boot_test.py --firmware uefi
+
+test-native: efi-img
+	python3 scripts/boot_test.py --firmware uefi-native
 
 clean:
 	rm -rf $(BUILD)

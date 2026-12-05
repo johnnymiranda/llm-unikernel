@@ -20,7 +20,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             nasm gcc make binutils \
             grub-pc-bin grub-efi-amd64-bin grub-common \
-            xorriso mtools \
+            xorriso mtools fdisk gcc-mingw-w64-x86-64 \
             qemu-system-x86 qemu-utils ovmf \
             python3
       - name: tool versions
@@ -32,12 +32,15 @@ jobs:
           qemu-system-x86_64 --version | head -1
           ls -l /dev/kvm || echo "no /dev/kvm"
       - name: build
-        run: make iso
+        run: make iso efi-img
       - name: boot on SeaBIOS
         run: make test
       - name: boot on OVMF
         if: success() || failure()
         run: make test-uefi
+      - name: boot the native EFI stub on OVMF
+        if: success() || failure()
+        run: make test-native
       - name: upload boot logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -48,6 +51,7 @@ jobs:
             build/*.png
             build/llm-unikernel.elf
             build/llm-unikernel.iso
+            build/BOOTX64.EFI
           if-no-files-found: ignore
 
   # Can GRUB hand the kernel a model-sized Multiboot2 module? 640 MiB is the

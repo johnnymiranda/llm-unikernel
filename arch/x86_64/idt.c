@@ -13,9 +13,9 @@ struct idt_entry {
     uint32_t zero;
 } __attribute__((packed));
 
-static struct idt_entry idt[48];
+static struct idt_entry idt[256];
 
-extern void *isr_stub_table[48];
+extern void *isr_stub_table[256];
 
 static void set_gate(int vec, void *handler) {
     uint64_t off = (uint64_t)handler;
@@ -29,7 +29,7 @@ static void set_gate(int vec, void *handler) {
 }
 
 void idt_init(void) {
-    for (int i = 0; i < 48; i++) {
+    for (int i = 0; i < 256; i++) {
         set_gate(i, isr_stub_table[i]);
     }
     struct {
@@ -63,6 +63,14 @@ static void hex64(uint64_t v) {
 }
 
 void isr_dispatch(struct isr_frame *frame) {
+    if (frame->vec == VEC_APIC_TIMER) {
+        timer_ticks++;
+        apic_eoi();
+        return;
+    }
+    if (frame->vec == VEC_APIC_SPURIOUS) {
+        return; /* no EOI for a spurious vector */
+    }
     if (frame->vec >= 32 && frame->vec < 48) {
         int irq = (int)frame->vec - 32;
         if (irq == 7) {
@@ -72,7 +80,7 @@ void isr_dispatch(struct isr_frame *frame) {
             }
         }
         if (irq == 0) {
-            pit_ticks++;
+            timer_ticks++;
         } else if (irq == 1) {
             ps2_push_scancode(inb(0x60));
         }

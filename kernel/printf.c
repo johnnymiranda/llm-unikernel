@@ -3,17 +3,16 @@
 
 #include "console.h"
 
-static void put_u(unsigned long long v, unsigned base, int hex) {
+static void put_u(unsigned long long v, unsigned base, int hex, int width, char pad) {
     char tmp[32];
     const char *digits = hex ? "0123456789abcdef" : "0123456789";
     int i = 0;
-    if (v == 0) {
-        console_putc('0');
-        return;
-    }
-    while (v) {
+    do {
         tmp[i++] = digits[v % base];
         v /= base;
+    } while (v);
+    while (width-- > i) {
+        console_putc(pad);
     }
     while (i--) {
         console_putc(tmp[i]);
@@ -29,6 +28,15 @@ void kprintf(const char *fmt, ...) {
             continue;
         }
         fmt++;
+        char pad = ' ';
+        int width = 0;
+        if (*fmt == '0') {
+            pad = '0';
+            fmt++;
+        }
+        while (*fmt >= '0' && *fmt <= '9') {
+            width = width * 10 + (*fmt++ - '0');
+        }
         int lng = 0;
         while (*fmt == 'l') {
             lng++;
@@ -36,6 +44,8 @@ void kprintf(const char *fmt, ...) {
         }
         if (*fmt == '%') {
             console_putc('%');
+        } else if (*fmt == 'c') {
+            console_putc((char)va_arg(ap, int));
         } else if (*fmt == 's') {
             const char *s = va_arg(ap, const char *);
             console_write(s ? s : "(null)");
@@ -47,6 +57,10 @@ void kprintf(const char *fmt, ...) {
                 v = (unsigned long long)(uintptr_t)va_arg(ap, void *);
             } else if (lng >= 2) {
                 v = va_arg(ap, unsigned long long);
+                if (sign && (long long)v < 0) {
+                    console_putc('-');
+                    v = 0ull - v;
+                }
             } else if (lng == 1) {
                 v = va_arg(ap, unsigned long);
             } else if (sign) {
@@ -62,7 +76,7 @@ void kprintf(const char *fmt, ...) {
                 v = va_arg(ap, unsigned);
             }
             (void)sign;
-            put_u(v, hex ? 16u : 10u, hex);
+            put_u(v, hex ? 16u : 10u, hex, width, pad);
         } else if (*fmt) {
             console_putc('%');
             console_putc(*fmt);

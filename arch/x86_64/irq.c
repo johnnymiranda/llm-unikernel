@@ -1,6 +1,6 @@
 #include "x86.h"
 
-volatile uint64_t pit_ticks;
+volatile uint64_t timer_ticks;
 
 static void pic_remap(void) {
     outb(0x20, 0x11);
@@ -38,9 +38,16 @@ void pic_eoi(int irq) {
     outb(0x20, 0x20);
 }
 
+void pic_mask_timer(void) {
+    outb(0x21, inb(0x21) | 0x01);
+}
+
 void irq_init(void) {
     pic_remap();
     pit_init();
     ps2_drain();
     __asm__ volatile("sti");
+    /* The PIT keeps hal_ticks running if there is no APIC or calibration
+       fails. Otherwise the APIC timer replaces it and IRQ0 is masked. */
+    apic_timer_init();
 }

@@ -9,6 +9,24 @@ void kernel_main(const struct boot_info *info);
 
 static struct boot_info info;
 
+extern char __image_start[];
+extern char __image_end[];
+
+void boot_reserve(struct boot_info *bi, uint64_t base, uint64_t length, const char *what) {
+    if (bi->reserved_count >= BOOT_MAX_RESERVED || length == 0) {
+        return;
+    }
+    struct mem_range *r = &bi->reserved[bi->reserved_count++];
+    r->base = base;
+    r->length = length;
+    size_t i = 0;
+    while (what[i] && i + 1 < sizeof r->what) {
+        r->what[i] = what[i];
+        i++;
+    }
+    r->what[i] = 0;
+}
+
 static void copy_name(char *dst, const char *src) {
     size_t i = 0;
     if (!src) {
@@ -85,6 +103,37 @@ static void parse_mb2(uint32_t info_phys) {
     }
 }
 
+static void serial_puts(const char *msg) {
+    while (*msg) {
+        hal_serial_putc(*msg++);
+    }
+}
+
+static void map_framebuffer(void) {
+    if (info.fb.present) {
+        uint64_t bytes = (uint64_t)info.fb.height * (uint64_t)info.fb.pitch;
+        if (info.fb.bpp != 32 || arch_map_physical(info.fb.addr, bytes) != 0) {
+            serial_puts("llm-unikernel: framebuffer unusable\r\n");
+            info.fb.present = 0;
+        }
+    }
+}
+
+/* From _start64, after the native EFI stub. The stub's boot_info lives in
+   loader memory the page allocator will hand out, so copy it first. */
+void kentry_efi(const struct boot_info *src) {
+    hal_serial_init();
+    serial_puts("llm-unikernel: long mode (native uefi)\r\n");
+    memcpy(&info, src, sizeof info);
+    info.method = BOOT_UEFI;
+    info.reserved_count = 0;
+    boot_reserve(&info, (uint64_t)(uintptr_t)__image_start,
+                 (uint64_t)(__image_end - __image_start), "kernel");
+    map_framebuffer();
+    kernel_main(&info);
+    hal_halt();
+}
+
 void kentry(uint32_t magic, uint32_t info_phys) {
     hal_serial_init();
     memset(&info, 0, sizeof info);
@@ -99,18 +148,11 @@ void kentry(uint32_t magic, uint32_t info_phys) {
     }
 
     parse_mb2(info_phys);
+    boot_reserve(&info, (uint64_t)(uintptr_t)__image_start,
+                 (uint64_t)(__image_end - __image_start), "kernel");
+    boot_reserve(&info, info_phys, *(const uint32_t *)(uintptr_t)info_phys, "multiboot");
 
-    if (info.fb.present) {
-        uint64_t bytes = (uint64_t)info.fb.height * (uint64_t)info.fb.pitch;
-        if (info.fb.bpp != 32 || arch_map_physical(info.fb.addr, bytes) != 0) {
-            const char *msg = "llm-unikernel: framebuffer unusable\r\n";
-            while (*msg) {
-                hal_serial_putc(*msg++);
-            }
-            info.fb.present = 0;
-        }
-    }
-
+    map_framebuffer();
     kernel_main(&info);
     hal_halt();
 }

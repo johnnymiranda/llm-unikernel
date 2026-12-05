@@ -1,5 +1,6 @@
 #include "console.h"
 #include "hal.h"
+#include "mem.h"
 #include "string.h"
 
 static void prompt(void) {
@@ -31,7 +32,7 @@ static void status(void) {
     if (b->method == BOOT_MULTIBOOT2) {
         method = "multiboot2";
     } else if (b->method == BOOT_UEFI) {
-        method = "uefi";
+        method = "uefi (native stub)";
     }
     kprintf("boot       %s\n", method);
     cpu_line();
@@ -49,7 +50,11 @@ static void status(void) {
     kprintf("memory     %llu MiB usable across %d regions\n",
             (unsigned long long)(b->usable_bytes / (1024ull * 1024ull)),
             b->mem_count);
+    kprintf("pages      %llu MiB free in %d ranges, largest %llu MiB\n",
+            (unsigned long long)(mem_free_bytes() >> 20), mem_free_ranges(),
+            (unsigned long long)(mem_largest_free() >> 20));
     kprintf("modules    %d\n", b->module_count);
+    kprintf("timer      %s, 100 hz\n", hal_timer_name());
     console_write("input      ps/2 scancode set 1, serial 115200 8n1\n");
     console_write("model      not loaded\n");
 }
@@ -57,6 +62,7 @@ static void status(void) {
 static void help(void) {
     console_write("help     show this list\n");
     console_write("status   firmware, cpu, framebuffer, memory\n");
+    console_write("mem      free and reserved physical ranges\n");
     console_write("clear    clear the screen\n");
     console_write("echo     print the rest of the line\n");
     console_write("reboot   pulse the 8042\n");
@@ -85,6 +91,8 @@ static void run_command(char *line) {
         help();
     } else if (strcmp(cmd, "status") == 0) {
         status();
+    } else if (strcmp(cmd, "mem") == 0) {
+        mem_dump();
     } else if (strcmp(cmd, "clear") == 0) {
         console_clear();
     } else if (strcmp(cmd, "echo") == 0) {

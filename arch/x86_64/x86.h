@@ -21,6 +21,24 @@ static inline void io_wait(void) {
    later, a high module) is writable. Returns 0 on success. */
 int arch_map_physical(uint64_t phys, uint64_t length);
 
+struct boot_info;
+void boot_reserve(struct boot_info *bi, uint64_t base, uint64_t length, const char *what);
+
+static inline void cpuid(uint32_t leaf, uint32_t sub, uint32_t *a, uint32_t *b, uint32_t *c,
+                         uint32_t *d) {
+    __asm__ volatile("cpuid" : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(*d) : "a"(leaf), "c"(sub));
+}
+
+static inline uint64_t rdmsr(uint32_t msr) {
+    uint32_t lo, hi;
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static inline void wrmsr(uint32_t msr, uint64_t v) {
+    __asm__ volatile("wrmsr" : : "c"(msr), "a"((uint32_t)v), "d"((uint32_t)(v >> 32)));
+}
+
 struct isr_frame {
     uint64_t r15, r14, r13, r12, r11, r10, r9, r8;
     uint64_t rdi, rsi, rbp, rbx, rdx, rcx, rax;
@@ -41,7 +59,18 @@ int ps2_poll_ascii(void);
 void idt_init(void);
 void irq_init(void);
 void pic_eoi(int irq);
+void pic_mask_timer(void);
 
-extern volatile uint64_t pit_ticks;
+/* Local APIC timer. apic_timer_init calibrates against the PIT (which must
+   be ticking) and takes over hal_ticks. Returns 0 on success. */
+int apic_timer_init(void);
+void apic_eoi(void);
+const char *timer_source(void);
+uint32_t apic_counts_per_tick(void);
+
+#define VEC_APIC_TIMER 64
+#define VEC_APIC_SPURIOUS 0xFF
+
+extern volatile uint64_t timer_ticks;
 
 #endif

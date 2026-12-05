@@ -20,7 +20,7 @@ isr_stub_%1:
 %endmacro
 
 %assign i 0
-%rep 48
+%rep 256
     stub i
 %assign i i+1
 %endrep
@@ -69,7 +69,7 @@ section .rodata
 global isr_stub_table
 isr_stub_table:
 %assign i 0
-%rep 48
+%rep 256
     dq isr_stub_%+i
 %assign i i+1
 %endrep

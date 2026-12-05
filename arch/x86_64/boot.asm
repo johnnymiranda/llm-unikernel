@@ -26,6 +26,12 @@ mb_header:
     dd 8
 mb_header_end:
 
+; The native EFI stub (arch/x86_64/efi/stub.c) finds the 64-bit entry by
+; this marker rather than by symbol, so it can load the same ELF GRUB loads.
+align 8
+    dq 0x003436554b4d4c4c ; "LLMUK64"
+    dq _start64
+
 section .data
 align 4
 mb_magic: dd 0
@@ -39,6 +45,7 @@ msg_no64: db "llm-unikernel: CPU has no long mode", 13, 10, 0
 section .boot
 global _start
 extern kentry
+extern kentry_efi
 extern __bss_start
 extern __bss_end
 extern __pages_start
@@ -188,7 +195,80 @@ gdtr:
     dw gdt_end - gdt - 1
     dd gdt
 
+align 8
+gdtr64:
+    dw gdt_end - gdt - 1
+    dq gdt
+
 BITS 64
+; Entry from the native EFI stub: already in long mode on the firmware's
+; page tables and GDT, interrupts off, rdi = struct boot_info * below 4 GiB.
+; Take our own stack, tables, and GDT, then hand boot_info to C.
+global _start64
+_start64:
+    cli
+    cld
+    mov r12, rdi
+    mov rsp, stack_top
+
+    mov rdi, __pages_start
+    mov rcx, __pages_end
+    sub rcx, rdi
+    xor eax, eax
+    rep stosb
+    mov rdi, __bss_start
+    mov rcx, __bss_end
+    sub rcx, rdi
+    rep stosb
+
+    mov rax, pdpt
+    or rax, 3
+    mov [pml4], rax
+    xor ecx, ecx
+.pdpt64:
+    mov rax, rcx
+    shl rax, 12
+    add rax, pd
+    or rax, 3
+    mov [pdpt + rcx * 8], rax
+    inc ecx
+    cmp ecx, 4
+    jb .pdpt64
+    xor ecx, ecx
+    mov rdi, pd
+.pd64:
+    mov rax, rcx
+    shl rax, 21
+    or rax, 0x83
+    mov [rdi], rax
+    add rdi, 8
+    inc ecx
+    cmp ecx, 2048
+    jb .pd64
+
+    lgdt [gdtr64]
+    mov rax, pml4
+    mov cr3, rax
+    push 0x08
+    lea rax, [rel .cs64]
+    push rax
+    retfq
+.cs64:
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    xor ax, ax
+    mov fs, ax
+    mov gs, ax
+    mov rsp, stack_top
+    mov rdi, r12
+    call kentry_efi
+.hang64:
+    cli
+    hlt
+    jmp .hang64
+
 lm_entry:
     mov ax, 0x10
     mov ds, ax

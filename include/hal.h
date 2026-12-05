@@ -13,7 +13,9 @@ void hal_interrupts_init(void);
 /* ASCII from the PS/2 keyboard, or a byte from the serial port. -1 if none. */
 int hal_poll_char(void);
 
+/* 100 Hz. The PIT until the local APIC timer is calibrated, then the APIC. */
 uint64_t hal_ticks(void);
+const char *hal_timer_name(void);
 void hal_reboot(void);
 void hal_halt(void) __attribute__((noreturn));
 

@@ -17,7 +17,7 @@ export BOOT_TEST_ACCEL=kvm
 MODULES=${KVM_TEST_MODULES-"64 640 1024 1536 2047 2048"}
 
 mkdir -p build
-if ! make iso >build/make.log 2>&1; then
+if ! make iso efi-img >build/make.log 2>&1; then
     cat build/make.log >&2
     exit 1
 fi
@@ -31,6 +31,7 @@ run() {
 # All three profiles on both firmwares, as the CI boot job does.
 run --firmware bios
 run --firmware uefi
+run --firmware uefi-native
 
 for mib in $MODULES; do
     for fw in bios uefi; do

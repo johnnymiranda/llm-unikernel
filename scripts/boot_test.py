@@ -14,6 +14,13 @@ import zlib
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(ROOT, "build")
 ISO = os.path.join(BUILD, "llm-unikernel.iso")
+# --firmware uefi-native boots this disk image (make efi-img) instead of the
+# ISO: OVMF runs the stub at \EFI\BOOT\BOOTX64.EFI, no GRUB.
+DISK = None
+EFI_IMG = os.path.join(BUILD, "llm-unikernel-efi.img")
+# Serial lines that bracket the module load, per boot path.
+LOAD_NEEDLES = ("grub: loading", "grub: module loaded")
+LOADER = "grub"
 OVMF_CODE = "/usr/share/OVMF/OVMF_CODE_4M.fd"
 OVMF_VARS_SRC = "/usr/share/OVMF/OVMF_VARS_4M.fd"
 
@@ -108,6 +115,25 @@ def write_test_module(path, mib):
     with open(path, "wb") as f:
         for p in range(pages):
             f.write(TEST_MODULE_MAGIC + struct.pack("<QQ", p, pages) + pad)
+
+
+def build_module_img(mib):
+    """The native EFI disk image with \\boot\\test.mod, which the stub
+    loads as the same named module GRUB's module2 line would."""
+    for path in (os.path.join(BUILD, "BOOTX64.EFI"), os.path.join(BUILD, "llm-unikernel.elf")):
+        if not os.path.exists(path):
+            raise SystemExit(f"missing {path}; run make efi-img")
+    work = os.path.join(BUILD, f"mod-{mib}")
+    if os.path.exists(work):
+        shutil.rmtree(work)
+    os.makedirs(work)
+    mod = os.path.join(work, "test.mod")
+    write_test_module(mod, mib)
+    img = os.path.join(BUILD, f"llm-unikernel-efi-mod-{mib}.img")
+    subprocess.run(["sh", os.path.join(ROOT, "scripts", "mkefiimg.sh"), img,
+                    os.path.join(BUILD, "BOOTX64.EFI"), os.path.join(BUILD, "llm-unikernel.elf"),
+                    "", mod], check=True, stdout=subprocess.DEVNULL)
+    return img
 
 
 def build_module_iso(mib):
@@ -253,8 +279,8 @@ def machine_args(profile, tag):
     if profile == "qemu":
         return [
             "-machine", f"pc,accel={accel}", "-cpu", "qemu64", "-m", MEM_OVERRIDE or "512M", "-smp", "2",
-            "-boot", "order=d", "-cdrom", ISO,
-        ]
+        ] + (["-drive", f"file={DISK},format=raw,if=ide,index=0"] if DISK
+             else ["-boot", "order=d", "-cdrom", ISO])
     machine = "pc" if profile == "pve-i440fx" else "q35"
     blank = os.path.join(BUILD, f"blank-{tag}.qcow2")
     if os.path.exists(blank):
@@ -272,8 +298,9 @@ def machine_args(profile, tag):
         "-drive", f"file={blank},if=none,id=drive-scsi0,format=qcow2",
         "-device", "scsi-hd,bus=scsihw0.0,drive=drive-scsi0,bootindex=100",
         # ide2 = secondary channel, master. On q35 this is the ICH9 AHCI port.
-        "-drive", f"file={ISO},if=none,id=drive-ide2,media=cdrom,readonly=on",
-        "-device", "ide-cd,bus=ide.1,drive=drive-ide2,bootindex=101"
+        "-drive", (f"file={DISK},if=none,id=drive-ide2,format=raw" if DISK else
+                   f"file={ISO},if=none,id=drive-ide2,media=cdrom,readonly=on"),
+        "-device", ("ide-hd" if DISK else "ide-cd") + ",bus=ide.1,drive=drive-ide2,bootindex=101"
         + (",unit=0" if machine == "pc" else ""),
     ]
 
@@ -301,7 +328,7 @@ def boot(firmware, profile="qemu"):
         "-serial", "chardev:ser",
         "-monitor", f"unix:{mon_path},server,nowait",
     ]
-    if firmware == "uefi":
+    if firmware in ("uefi", "uefi-native"):
         if not os.path.exists(OVMF_CODE):
             raise SystemExit(f"missing {OVMF_CODE}")
         # Blank vars: no enrolled keys, so Secure Boot is off. That matches a
@@ -360,7 +387,7 @@ def boot(firmware, profile="qemu"):
             # not leave the keyboard dead.
             needles = ["llm-unikernel: long mode"]
             if MODULE_MIB:
-                needles = ["grub: loading", "grub: module loaded"] + needles
+                needles = list(LOAD_NEEDLES) + needles
             seq_start = time.time()
             banner, times = wait_seq(ser, needles, BOOT_TIMEOUT, fail=GRUB_FAILURES)
             mon_cmd(mon, "sendkey x")
@@ -421,8 +448,9 @@ def boot(firmware, profile="qemu"):
             "cr0.pg=1",
             "cr4.pae=1",
             "framebuffer",
-            "multiboot2",
-            "timer      pit irq0 is running",
+            "uefi (native stub)" if DISK else "multiboot2",
+            "timer      lapic timer is running at 100 hz",
+            "selftest ok",
             "llm-unikernel> ",
             "ps/2",
             "show this list",
@@ -451,8 +479,8 @@ def boot(firmware, profile="qemu"):
         timing = (f"  long mode at {times['llm-unikernel: long mode']:.2f}s,"
                   f" prompt at {prompt_at:.2f}s")
         if MODULE_MIB:
-            load = times["grub: module loaded"] - times["grub: loading"]
-            timing = f"  module {MODULE_MIB} MiB loaded by grub in {load:.1f}s," + timing[1:]
+            load = times[LOAD_NEEDLES[1]] - times[LOAD_NEEDLES[0]]
+            timing = f"  module {MODULE_MIB} MiB loaded by {LOADER} in {load:.1f}s," + timing[1:]
         print(f"{tag} [{pick_accel()}]: ok  fb {w}x{h}{timing}  log {log_path}  png {png_path}")
     finally:
         if proc.poll() is None:
@@ -463,7 +491,7 @@ def boot(firmware, profile="qemu"):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--firmware", choices=("bios", "uefi"), default="bios")
+    p.add_argument("--firmware", choices=("bios", "uefi", "uefi-native"), default="bios")
     p.add_argument("--profile", choices=PROFILES + ("all",), default="all")
     p.add_argument("--module-mib", type=int, default=0,
                    help="boot a copy of the ISO with a GRUB module2 of this many MiB "
@@ -472,11 +500,19 @@ def main():
     p.add_argument("--clean", action="store_true",
                    help="delete the module ISO and its staging tree afterwards")
     args = p.parse_args()
-    global ISO, MEM_OVERRIDE, BOOT_TIMEOUT, MODULE_MIB
+    global ISO, DISK, MEM_OVERRIDE, BOOT_TIMEOUT, MODULE_MIB, LOAD_NEEDLES, LOADER
     MEM_OVERRIDE = args.mem
+    native = args.firmware == "uefi-native"
+    if native:
+        DISK = EFI_IMG
+        LOAD_NEEDLES = ("llm-unikernel efi: stub", "llm-unikernel efi: exit boot services")
+        LOADER = "the efi stub"
     if args.module_mib:
         MODULE_MIB = args.module_mib
-        ISO = build_module_iso(args.module_mib)
+        if native:
+            DISK = build_module_img(args.module_mib)
+        else:
+            ISO = build_module_iso(args.module_mib)
         # Room for the module plus the kernel, GRUB, and firmware. GRUB keeps
         # modules below 4 GiB, so past about 3 GiB more RAM does not help.
         MEM_OVERRIDE = MEM_OVERRIDE or f"{max(3072, args.module_mib + 2048)}M"
@@ -484,9 +520,13 @@ def main():
         # is slow at that. The point is to measure it, not to race it.
         BOOT_TIMEOUT = 1800
         EXTRA_REQUIRED.extend([f"modules    1", TEST_MODULE_NAME, "modtest    ok"])
-    if not os.path.exists(ISO):
-        raise SystemExit(f"missing {ISO}; run make iso")
-    check_el_torito()
+    if native:
+        if not os.path.exists(DISK):
+            raise SystemExit(f"missing {DISK}; run make efi-img")
+    else:
+        if not os.path.exists(ISO):
+            raise SystemExit(f"missing {ISO}; run make iso")
+        check_el_torito()
     profiles = PROFILES if args.profile == "all" else (args.profile,)
     try:
         for profile in profiles:
@@ -495,8 +535,9 @@ def main():
         if args.clean and MODULE_MIB:
             # A 2 GiB module is about 4 GiB on disk with its ISO.
             shutil.rmtree(os.path.join(BUILD, f"mod-{MODULE_MIB}"), ignore_errors=True)
-            if os.path.exists(ISO):
-                os.remove(ISO)
+            for path in (ISO, DISK):
+                if path and os.path.exists(path) and "-mod-" in path:
+                    os.remove(path)
 
 
 if __name__ == "__main__":

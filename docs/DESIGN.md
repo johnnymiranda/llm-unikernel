@@ -2,7 +2,7 @@
 
 A diskless x86-64 kernel that boots to a framebuffer prompt. The end state is a small model, running on the CPU inside that kernel, writing x86-64 assembly against a fixed app ABI. An in-kernel assembler turns the text into bytes, a ring-3 W^X sandbox runs it, and a fault is handed back to the model as a short patch. Playable Doom is the last milestone, and it is a staged Doom-like with original maps, not one generated listing and not id's game.
 
-Phase 1 is the boot scaffold. It is the image `make iso` builds. Inference, the assembler, and the sandbox are specified here and are not in the binary.
+Phases 1 and 2 are in the image: the boot scaffold, a native UEFI entry beside the GRUB one, a page allocator, and the local APIC timer. `make iso` builds the GRUB image, `make efi-img` the native one. Inference, the assembler, and the sandbox are specified here and are not in the binary yet.
 
 ## Language
 
@@ -41,7 +41,9 @@ Measured, both from `make test` and `make test-uefi`:
 | SeaBIOS, `qemu -cdrom` | GRUB Multiboot2 | 1024×768×32 at `0xfd000000`, R16/8 G8/8 B0/8 | `cs=0x8`, `cr0.pg=1`, `cr4.pae=1`, `efer.lma=1` |
 | OVMF, same ISO | GRUB Multiboot2, GOP behind the framebuffer tag | 1024×768×32 at `0x80000000`, same pixel format | same |
 
-GRUB on UEFI still enters an i386 Multiboot2 kernel in protected mode. The stub does not care that GRUB itself was a 64-bit EFI app. That is why one ELF boots both ways. It is also why a native EFI stub is a new entry, not a new kernel: `efi_main` is already in long mode, so it skips `boot.asm`, reads GOP, takes the EFI memory map, calls `ExitBootServices`, fills the same `boot_info`, and calls `kernel_main`. That stub is phase 2. Phase 1 already runs on UEFI firmware because GRUB is in the middle.
+GRUB on UEFI still enters an i386 Multiboot2 kernel in protected mode. The stub does not care that GRUB itself was a 64-bit EFI app. That is why one ELF boots both ways. It is also why a native EFI stub is a new entry, not a new kernel: `efi_main` is already in long mode, so it skips `boot.asm`, reads GOP, takes the EFI memory map, calls `ExitBootServices`, fills the same `boot_info`, and calls `kernel_main`.
+
+That stub exists. `arch/x86_64/efi/stub.c` is a PE32+ application built with mingw-w64 (Microsoft x64 calls into the firmware), installed as `\EFI\BOOT\BOOTX64.EFI` on a FAT32 system partition by `make efi-img`. It reads `\boot\llm-unikernel.elf` from the same volume, claims the ELF's physical range with `AllocateAddress`, copies the `PT_LOAD` segments there, and finds the 64-bit entry from a marker after the Multiboot2 header (`"LLMUK64"`, then the address of `_start64`), so GRUB and the stub load the same file. Optional `\boot\model.bin` and `\boot\test.mod` become modules `model` and `llm-unikernel-test`, read into pages below 4 GiB. It sets GOP to 1024x768 when the mode exists, converts the EFI memory map (merging neighbours of the same kind, so a map of a hundred descriptors fits), exits boot services, and calls `_start64` with a `boot_info` pointer. `_start64` takes its own stack, zeroes `.pages` and `.bss`, builds the same identity map, loads its GDT, reloads `CS` with a far return, and calls `kentry_efi`, which copies `boot_info` before the page allocator can hand that memory out. `make test-native` boots it in all three QEMU profiles.
 
 The ISO is hybrid (`grub-mkrescue` with the i386-pc and x86_64-efi platforms). `dd` it to a USB stick and it is a bootable image. A native stub is for the day GRUB is in the way, not for the first time the machine powers on. The image is unsigned, so Secure Boot has to be off on every UEFI target: OVMF with enrolled keys (the Proxmox web UI default for a new EFI disk) refuses it with `Access Denied`.
 
@@ -60,6 +62,8 @@ ELF segments are split. Code is read-execute, rodata is read-only, data, page ta
             Trampoline, data, and stack sit in the same gigabyte, user-only.
 ```
 
+`kernel/mem.c` is the page allocator: a sorted list of free physical ranges built from the usable regions of the boot map, clipped to `[1 MiB, 4 GiB)` (the identity map), minus every reserved range the boot path declares (the kernel image, the Multiboot info), every module, the framebuffer, and any non-usable region that overlaps a usable one. Allocation is contiguous first-fit with an optional alignment, freeing merges neighbours. A range list rather than a bitmap because this kernel allocates a few large blocks (weights, KV cache, guest windows), not many small ones. A boot self-test allocates, writes, checks for overlap with every reserved range, frees, and checks the list returned to its starting state; the boot test requires its `selftest ok`. `mem` in the shell prints the list.
+
 The guest window is at 1 GiB so the kernel can keep living at 1 MiB. Splitting the 2 MiB pages that cover `0x40000000` is phase 5 work, in `arch/x86_64/paging.c`, which already edits the tables the stub built. Do not store kernel objects in that gigabyte.
 
 Low memory stays identity-mapped and supervisor. User pages are a different set of frames, with `U/S` set and `W`/`X` chosen per window. The kernel's identity PTEs lose `U/S` before the first `iretq`. If that step is skipped, the guest can write the kernel through the identity alias. That is the bug that would force a rewrite, so the map is fixed now.
@@ -68,7 +72,7 @@ Low memory stays identity-mapped and supervisor. User pages are a different set 
 
 The console in `kernel/console.c` reads `boot_info.fb`: physical address, pitch, geometry, and the RGB shifts from the Multiboot framebuffer tag. Phase 1 requires 32 bpp. The font is a public-domain 8×8 set, drawn double-height, so a cell is 8×16. Output is mirrored to COM1 at 115200 8n1.
 
-Input is `hal_poll_char`. The PS/2 driver owns scancode set 1 and shift state. The UART is polled, not IRQ-driven, and the PIT at 100 Hz wakes the CPU so the cursor blinks and a serial byte is noticed without a UART interrupt. IRQ0 and IRQ1 come through the 8259, remapped to vectors 32 and 33, because that is the controller GRUB leaves behind on the PC machine. `hal_ticks` hides the PIT. The APIC timer replaces it behind the same function before any SMP work and before the Framework port. The shell does not change.
+Input is `hal_poll_char`. The PS/2 driver owns scancode set 1 and shift state. The UART is polled, not IRQ-driven, and the PIT at 100 Hz wakes the CPU so the cursor blinks and a serial byte is noticed without a UART interrupt. IRQ0 and IRQ1 come through the 8259, remapped to vectors 32 and 33, because that is the controller GRUB leaves behind on the PC machine. `hal_ticks` hides the timer. At boot the PIT runs first; `arch/x86_64/apic.c` then software-enables the local APIC, counts its timer down across 10 PIT ticks to calibrate, masks IRQ0 at the 8259, and runs the APIC timer periodic at 100 Hz on vector 64. The 8259 stays for IRQ1: firmware leaves `LINT0` in ExtINT mode, so the keyboard still arrives with the APIC on. If there is no APIC, or calibration fails, the PIT keeps the job. The shell does not change.
 
 On a laptop the internal keyboard is often an 8042 behind the embedded controller, and sometimes it is not there at all. Probe the 8042. Several Framework Laptop 13 firmware builds expose the internal keyboard that way. A missing 8042 is a normal result, not a bug, and USB HID over xHCI is the fallback for the ports and for those boards. The touchpad on that machine is I2C HID and is out of scope. Both drivers, when they exist, deliver ASCII to the queue the shell already reads.
 
@@ -91,7 +95,17 @@ Three ways in, in the order we will actually use them:
    | 2047 MiB | ok, 117.7 s | ok, 132.2 s | | |
    | 2048 MiB | **fails**: `error: premature end of file /boot/test.mod.` | not run | ok, 109.7 s | ok, 123.1 s |
 
-   The KVM columns are `scripts/pve-kvm-test.sh` on a Ryzen 7 3800X Proxmox node, guest in plain QEMU (`--profile qemu`), the time between GRUB's "loading" and "loaded" echoes. KVM does not make the module load faster: both firmwares read the CD-ROM a sector at a time through port I/O, and under KVM every port access is a VM exit to QEMU, which costs about what TCG spends emulating it. The load runs at about 16 MiB/s either way. The kernel itself reaches the prompt 0.24 s after power-on (SeaBIOS, KVM) when there is no module. So GRUB is the slow part of boot with a model, and the fix is not a faster CPU: load the weights with a DMA-capable driver (virtio-blk, NVMe) or through NVDIMM, below.
+   The KVM columns are `scripts/pve-kvm-test.sh` on a Ryzen 7 3800X Proxmox node, guest in plain QEMU (`--profile qemu`), the time between GRUB's "loading" and "loaded" echoes. KVM does not make the module load faster: both firmwares read the CD-ROM a sector at a time through port I/O, and under KVM every port access is a VM exit to QEMU, which costs about what TCG spends emulating it. The load runs at about 16 MiB/s either way, and those runs boot from IDE (`-cdrom` on i440fx).
+
+The controller is the whole story. On q35 the same CD-ROM or disk sits on an AHCI port, which the firmware drives with DMA:
+
+   | 640 MiB module, KVM, q35 (`pve-q35` profile) | load |
+   | --- | --- |
+   | GRUB x86_64-efi from the ISO | 1.4 s |
+   | native EFI stub from the FAT32 image | 1.8 s |
+   | native EFI stub, i440fx IDE disk (`qemu` profile) | 62.5 s |
+
+   So a VM that loads the model uses machine type q35, and no in-kernel disk driver is needed to make that fast. On Proxmox: `qm set <vmid> --machine q35`.
 
    GRUB on BIOS cannot load a module of 2 GiB or more. It fails as a short read, not as out of memory, which fits a signed 32-bit read size in the i386-pc build (not confirmed in GRUB's source). The EFI build loads 2048 MiB. A 1 GiB module was placed at `0x12a000` (BIOS) and `0x1780000` (UEFI), right after the kernel.
 
@@ -202,7 +216,7 @@ Generating a whole Doom as one assembly listing from a 0.6B model will not work.
 The corpus is original programs written against the ABI. It is not id's source and it is not a WAD.
 
 1. **Boot scaffold.** Done. Hybrid BIOS/UEFI ISO, long mode, framebuffer console, PS/2 and serial, prompt. `arch/x86_64` behind `hal.h`. Identity map plus `arch_map_physical`.
-2. **Boot protocol and memory.** A native UEFI entry that fills `boot_info` from GOP and the EFI memory map and calls `kernel_main`. Page allocator. Load a Multiboot module and print its size. APIC timer behind `hal_ticks`. The 8259 path stays for GRUB-on-BIOS until nothing uses it. The AP trampoline page at `0x8000` stays reserved.
+2. **Boot protocol and memory.** Done. A native UEFI entry that fills `boot_info` from GOP and the EFI memory map and calls `kernel_main`. Page allocator. Load a Multiboot module and print its size. APIC timer behind `hal_ticks`. The 8259 path stays for GRUB-on-BIOS until nothing uses it. The AP trampoline page at `0x8000` stays reserved.
 3. **Host assembler.** The dialect above, golden bytes for the seed programs, the forbidden-encoding scan. No kernel changes required to land this.
 4. **Ring-3 sandbox.** The windows, the TSS, the trampoline, `iretq`. A hand-written Pong runs for 60 seconds, paddles answer the keyboard, the ball is not a fault. This is the `run_ok` oracle. The model is not involved.
 5. **Repair loop.** Scripted patches, not a model. Faults print the line and `CR2`, the listing is reassembled, the cap is enforced. This is what emits real repair pairs.
