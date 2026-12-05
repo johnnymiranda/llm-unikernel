@@ -11,6 +11,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "llm.h"
 #include "llm_internal.h"
@@ -45,7 +46,20 @@ int main(int argc, char **argv) {
         perror(argv[1]);
         return 2;
     }
-    void *img = mmap(0, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    /* Read into anonymous memory with transparent huge pages, the way the
+       kernel sees the model (2 MiB identity pages), not mmap's 4 KiB file
+       pages, whose TLB misses would understate the engine. */
+    size_t cap = ((size_t)st.st_size + (2u << 20) - 1) & ~(size_t)((2u << 20) - 1);
+    void *img = mmap(0, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    madvise(img, cap, MADV_HUGEPAGE);
+    for (size_t got = 0; got < (size_t)st.st_size;) {
+        ssize_t r = read(fd, (char *)img + got, st.st_size - got);
+        if (r <= 0) {
+            perror("read");
+            return 2;
+        }
+        got += (size_t)r;
+    }
     struct llm_alloc a = {xalloc, xfree};
     struct llm *m;
     const char *why;
@@ -63,6 +77,81 @@ int main(int argc, char **argv) {
         }
         return 0;
     }
+    if (strcmp(argv[2], "bench") == 0) {
+        /* bench N: llama-bench's pp128 and tgN. A 128-token prompt through
+           batched prefill, then N greedy decode steps from position 0. */
+        int steps = atoi(argv[3]);
+        uint32_t prompt[128];
+        for (int i = 0; i < 128; i++) {
+            prompt[i] = 100 + 37 * i;
+        }
+#ifdef LLM_PROFILE
+        extern uint64_t llm_prof[8];
+        memset(llm_prof, 0, sizeof llm_prof);
+#endif
+        double p0 = now();
+        llm_prefill(m, prompt, 128, 0);
+        double p1 = now();
+        printf("prefill %.1f tok/s\n", 128 / (p1 - p0));
+#ifdef LLM_PROFILE
+        {
+            const char *nm[] = {"norm+quant+silu", "qkv", "attention", "wo", "ffn", "logits"};
+            uint64_t tot = 0;
+            for (int i = 0; i < 6; i++) {
+                tot += llm_prof[i];
+            }
+            for (int i = 0; i < 6; i++) {
+                printf("  %-16s %5.1f%%\n", nm[i], 100.0 * llm_prof[i] / tot);
+            }
+        }
+#endif
+#ifdef LLM_PROFILE
+        extern uint64_t llm_prof[8];
+        memset(llm_prof, 0, sizeof llm_prof);
+#endif
+        /* Decode from an empty context, as llama-bench's tg test does. */
+        double t0 = now();
+        uint32_t tok = prompt[0];
+        for (int s = 0; s < steps; s++) {
+            llm_forward(m, tok, (uint32_t)s);
+            tok = llm_argmax(m, 0);
+        }
+        double t1 = now();
+        printf("decode %.2f tok/s, %.1f ms/token, %.2f GB/s of weights\n", steps / (t1 - t0),
+               (t1 - t0) * 1000 / steps, (double)st.st_size * steps / (t1 - t0) / 1e9);
+#ifdef LLM_PROFILE
+        const char *names[] = {"norm+quant", "qkv", "attention", "wo", "ffn", "logits", "", ""};
+        uint64_t tot = 0;
+        for (int i = 0; i < 6; i++) {
+            tot += llm_prof[i];
+        }
+        for (int i = 0; i < 6; i++) {
+            printf("  %-11s %5.1f%%\n", names[i], 100.0 * llm_prof[i] / tot);
+        }
+#endif
+        return 0;
+    }
+    if (strcmp(argv[2], "prefillcheck") == 0) {
+        /* Batched prefill must give the very same logits as one token at a
+           time, at every batch boundary. */
+        uint32_t n = (uint32_t)atoi(argv[3]);
+        uint32_t *p = malloc(n * sizeof *p);
+        for (uint32_t i = 0; i < n; i++) {
+            p[i] = (200 + 53 * i) % h->vocab;
+        }
+        llm_prefill(m, p, n, 0);
+        float *a = malloc(h->vocab * 4);
+        memcpy(a, m->logits, h->vocab * 4);
+        for (uint32_t i = 0; i < n; i++) {
+            llm_forward(m, p[i], i);
+        }
+        uint32_t diff = 0;
+        for (uint32_t i = 0; i < h->vocab; i++) {
+            diff += a[i] != m->logits[i];
+        }
+        printf("prefillcheck %u tokens: %u of %u logits differ\n", n, diff, h->vocab);
+        return diff != 0;
+    }
     if (strcmp(argv[2], "llmtest") == 0) {
         /* The kernel's llmtest command, same output: greedy from raw ids. */
         int steps = atoi(argv[3]);
@@ -72,9 +161,7 @@ int main(int argc, char **argv) {
                 p++;
             }
         }
-        for (int i = 0; i < n; i++) {
-            llm_forward(m, ids[i], i);
-        }
+        llm_prefill(m, ids, (uint32_t)n, 0);
         printf("llmtest");
         for (int s = 0; s < steps; s++) {
             int32_t lm;
@@ -112,9 +199,7 @@ int main(int argc, char **argv) {
     }
     printf("\n");
     double t0 = now();
-    for (int i = 0; i < n; i++) {
-        llm_forward(m, ids[i], i);
-    }
+    llm_prefill(m, ids, (uint32_t)n, 0);
     double t1 = now();
     int pos = n;
     printf("gen");

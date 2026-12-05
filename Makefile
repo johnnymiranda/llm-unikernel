@@ -129,13 +129,14 @@ $(MODEL_ISO): $(ELF) $(MODEL_BIN)
 # The engine on the host, for checking it against llama.cpp.
 $(BUILD)/host/llm_host: $(LLM_SRCS) tools/llm_host.c include/llm.h kernel/llm/llm_internal.h
 	@mkdir -p $(dir $@)
-	$(HOST_CC) -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -march=x86-64-v3 -fno-math-errno -Wall -Wextra -Werror \
+	$(HOST_CC) -std=c11 -D_DEFAULT_SOURCE -O2 -march=x86-64-v3 -fno-math-errno -Wall -Wextra -Werror \
 		-I include -I kernel/llm -o $@ $(LLM_SRCS) tools/llm_host.c
 
 # The engine in the kernel against the engine on the host, on a tiny random
 # model: no download, fast enough for CI under TCG.
 test-llm: $(BUILD)/host/llm_host $(ELF)
 	python3 tools/pack_model.py --synthetic $(BUILD)/tiny.bin
+	$(BUILD)/host/llm_host $(BUILD)/tiny.bin prefillcheck 70
 	$(MAKE) iso-model MODEL_BIN=$(BUILD)/tiny.bin MODEL_GGUF=
 	python3 scripts/llm_test.py
 

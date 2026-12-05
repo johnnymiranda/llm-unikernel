@@ -83,6 +83,10 @@ const uint8_t *llm_token_bytes(const struct llm *m, uint32_t id, uint32_t *len);
 /* Run one token at position pos (0-based, < ctx_len) through the model,
    updating the KV cache. Logits are kept inside. */
 void llm_forward(struct llm *m, uint32_t token, uint32_t pos);
+/* The same for a run of n tokens at positions pos..pos+n-1, batched so a
+   prompt reads each weight once per batch; logits for the last token. Gives
+   the same logits as n llm_forward calls. */
+void llm_prefill(struct llm *m, const uint32_t *ids, uint32_t n, uint32_t pos);
 /* Pick the next token from the last logits. temp_milli 0 is greedy;
    otherwise temperature temp_milli/1000 with top-k and top-p
    (top_p_milli/1000). rng is a caller-owned xorshift state. */

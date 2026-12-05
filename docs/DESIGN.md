@@ -132,7 +132,8 @@ RAM: the 0.6B Q8_0 weights are about 610 MiB, and a short assembly context does 
 
 `kernel/llm/` is the engine: `qwen3.c` (the forward pass and sampling) and `tokenizer.c`. It is the only code in the kernel built with vector instructions (`-march=x86-64-v3`: AVX2, FMA, F16C). Everything else stays `-mgeneral-regs-only`, so interrupt handlers never touch vector state and need not save it, and the API in `include/llm.h` takes no floats, so integer-only code can call it. `hal_fpu_init` turns on SSE and, through `XCR0`, AVX when the model is present; without AVX2 and FMA the model is not loaded and the shell says why (on Proxmox: CPU type `host`).
 
-- **Weights in place.** The image is a boot module; nothing is copied. Each matrix-vector product quantizes the activation to Q8 per 32-block (scale rounded to fp16, as GGML does) and runs AVX2 `maddubs`/`madd` integer dot products, two rows at a time.
+- **Weights in place.** The image is a boot module; nothing is copied. Each matrix product quantizes the activations to Q8 per 32-block (scale rounded to fp16, as GGML does) and runs AVX2 integer dot products: `|x|` is computed once per activation, so a weight block costs one `sign`, one `maddubs`, one `madd`, a convert, and an FMA. Decode goes one weight row at a time with two accumulators, which keeps the hardware prefetcher on one sequential stream (16.4 GB/s of weights from one core; four rows per pass managed 11.8, and software prefetch made every variant slower).
+- **Batched prefill.** A prompt goes through in batches of 32 tokens, so each weight row is fetched from memory once per batch and reused from L1; four tokens share each weight-block load. Every token keeps decode's accumulation order, so a batch produces bit-identical logits to one token at a time (`llm_host prefillcheck`, also in `make test-llm`). SiLU and the softmax use an eight-lane `exp` that matches the scalar one bit for bit.
 - **The block.** RMSNorm, Q/K/V, per-head RMSNorm on Q and K (Qwen3's `q_norm`/`k_norm`), NeoX RoPE from the table, grouped-query attention (16 query heads over 8 KV heads) with an f32 KV cache, output projection, SwiGLU. Tied embeddings are the output head.
 - **Tokenizer.** Qwen2's byte-level BPE: the pre-tokenizer regex done as hand-written rules (UTF-8 bytes count as letters), then merges by rank through a binary search of the merge table.
 - **Context.** Chosen at boot from free memory, up to the RoPE table (4096): a 4 GiB VM gets 2048 positions and a 448 MiB KV cache. The allocator only hands out memory below 4 GiB for now, so RAM above that is unused.
@@ -145,7 +146,14 @@ Checked three ways:
 | Greedy generation against `llama-completion --temp 0`, 6 prompts, 60 to 80 tokens | 5 identical; the 6th splits at a near-tie (top-2 logit margin 0.075) |
 | The kernel's `llmtest` against `build/host/llm_host` (same engine, hosted), `make test-llm` on a tiny random model, in CI under TCG `-cpu max` | identical tokens and logits |
 
-Speed, one core of a Ryzen 7 3800X under KVM: 13 tokens/s prefill, 12.7 tokens/s decode (llama.cpp on one thread of the same CPU: 21.5). The boot test VM reaches the prompt 13 s after power-on with the 645 MiB module on q35.
+Speed, one core of a Ryzen 7 3800X, measured the way `llama-bench` measures (`llm_host bench`: a 128-token prompt, then 64 decode steps from an empty context), against llama.cpp b13002 on one thread of the same core:
+
+| | this engine | llama.cpp |
+| --- | --- | --- |
+| decode (tg64) | 24.4 tokens/s | 22.0 tokens/s |
+| prefill (pp128) | 73.8 tokens/s | 78.9 tokens/s |
+
+Inside the kernel under KVM, `ask` reports 23.4 tokens/s decode and 69 to 72 tokens/s prefill. Where the prefill gap is: register pressure. Keeping decode's two accumulators per token (for bit-identical logits) leaves room for a 4-token tile; a 2-row by 4-token tile without that constraint, and an eight-block vector scale, were both slower here. The VM reaches the prompt about 5 s after power-on with the 645 MiB module on q35.
 
 The shell: `ask TEXT` answers one question; `chat` keeps a conversation in the KV cache until `/reset` (Esc on an empty line leaves); `temp N` sets the temperature in thousandths (0 is greedy; the default is Qwen3's recommendation for non-thinking mode, 0.7 with top-k 20 and top-p 0.8). Answers stream as they decode; Esc stops one. The chat template puts an empty `<think></think>` block before the answer, which is Qwen3's switch for answering without a reasoning trace.
 

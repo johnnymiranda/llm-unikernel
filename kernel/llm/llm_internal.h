@@ -8,6 +8,9 @@
 
 #define LLM_MAX_ALLOCS 16
 #define LLM_TOP_K_MAX 64
+#ifndef LLM_BATCH
+#define LLM_BATCH 32 /* prompt tokens per weight pass */
+#endif
 
 struct llm {
     const uint8_t *base;
@@ -17,6 +20,7 @@ struct llm {
     float *x, *xb, *xb2, *q, *hb, *hb2, *att, *logits;
     int8_t *xq;
     float *xs;
+    void *xa; /* matmat scratch: |x| per 32-byte block */
     float *kcache, *vcache; /* [layer][pos][kv_dim] */
     struct llm_alloc a;
     struct {

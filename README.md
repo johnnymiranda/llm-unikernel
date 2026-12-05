@@ -45,7 +45,7 @@ Boot that ISO with at least 2 GiB of RAM (4 GiB gives a 2048-token context) on a
 ```
 llm-unikernel> ask What is the capital of France?
 The capital of France is Paris.
-[prefill 24 tok, 13.11 tok/s, decode 7 tok, 11.29 tok/s, ctx 32/2048]
+[prefill 24 tok, 71.87 tok/s, decode 7 tok, 23.35 tok/s, ctx 32/2048]
 llm-unikernel> chat
 you> ...
 ```

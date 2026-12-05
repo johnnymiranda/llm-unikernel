@@ -190,12 +190,11 @@ static int ready(void) {
 }
 
 static int feed(const uint32_t *ids, int n) {
-    for (int i = 0; i < n; i++) {
-        if (pos >= llm_ctx_len(M)) {
-            return -1;
-        }
-        llm_forward(M, ids[i], pos++);
+    if (pos + (uint32_t)n > llm_ctx_len(M)) {
+        return -1;
     }
+    llm_prefill(M, ids, (uint32_t)n, pos);
+    pos += (uint32_t)n;
     return 0;
 }
 

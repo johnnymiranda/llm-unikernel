@@ -16,6 +16,21 @@
 
 #define ALIGN64(x) (((x) + 63ull) & ~63ull)
 
+/* -DLLM_PROFILE: cycle counts per stage, for tools/llm_host.c bench. */
+#ifdef LLM_PROFILE
+uint64_t llm_prof[8];
+static inline uint64_t tsc(void) {
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+#define PROF_START uint64_t prof_t = tsc()
+#define PROF(i) do { uint64_t prof_n = tsc(); llm_prof[i] += prof_n - prof_t; prof_t = prof_n; } while (0)
+#else
+#define PROF_START
+#define PROF(i)
+#endif
+
 /* ------------------------------------------------------------ math */
 
 float llm_expf(float x) {
@@ -37,6 +52,25 @@ float llm_expf(float x) {
     } u;
     u.i = ((int32_t)n + 127) << 23;
     return p * u.f;
+}
+
+/* llm_expf on eight lanes: the same operations in the same order (no fused
+   multiply-adds), so each lane equals the scalar result bit for bit. */
+static inline __m256 exp8(__m256 x) {
+    x = _mm256_min_ps(x, _mm256_set1_ps(88.0f));
+    __m256 zero_mask = _mm256_cmp_ps(x, _mm256_set1_ps(-87.0f), _CMP_LT_OQ);
+    __m256 n = _mm256_floor_ps(_mm256_add_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.44269504f)),
+                                             _mm256_set1_ps(0.5f)));
+    __m256 r = _mm256_sub_ps(_mm256_sub_ps(x, _mm256_mul_ps(n, _mm256_set1_ps(0.693145752f))),
+                             _mm256_mul_ps(n, _mm256_set1_ps(1.42860677e-6f)));
+    __m256 p = _mm256_add_ps(_mm256_set1_ps(0.00833333333f), _mm256_mul_ps(r, _mm256_set1_ps(0.00138888889f)));
+    p = _mm256_add_ps(_mm256_set1_ps(0.0416666667f), _mm256_mul_ps(r, p));
+    p = _mm256_add_ps(_mm256_set1_ps(0.166666667f), _mm256_mul_ps(r, p));
+    p = _mm256_add_ps(_mm256_set1_ps(0.5f), _mm256_mul_ps(r, p));
+    p = _mm256_add_ps(_mm256_set1_ps(1.0f), _mm256_mul_ps(r, p));
+    p = _mm256_add_ps(_mm256_set1_ps(1.0f), _mm256_mul_ps(r, p));
+    __m256i e = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvttps_epi32(n), _mm256_set1_epi32(127)), 23);
+    return _mm256_andnot_ps(zero_mask, _mm256_mul_ps(p, _mm256_castsi256_ps(e)));
 }
 
 static float hsum8(__m256 v) {
@@ -116,41 +150,105 @@ static void quantize_q8(const float *x, uint32_t n, int8_t *q, float *s) {
     }
 }
 
-static inline __m256 dot_block(const int8_t *w, const int8_t *x) {
+/* maddubs multiplies unsigned by signed bytes, so the dot product of two
+   signed blocks is |x| * (w with x's sign). |x| depends only on the
+   activation, so it is computed once per matvec (xa); each weight block then
+   costs one sign, one maddubs, one madd, one convert, and one FMA. */
+static inline __m256 dot_block(const int8_t *w, __m256i xa, __m256i xv) {
     __m256i wv = _mm256_loadu_si256((const __m256i *)w);
-    __m256i xv = _mm256_loadu_si256((const __m256i *)x);
-    /* maddubs wants unsigned * signed: |w| * (x with w's sign). */
-    __m256i prod = _mm256_maddubs_epi16(_mm256_sign_epi8(wv, wv), _mm256_sign_epi8(xv, wv));
+    __m256i prod = _mm256_maddubs_epi16(xa, _mm256_sign_epi8(wv, xv));
     return _mm256_cvtepi32_ps(_mm256_madd_epi16(prod, _mm256_set1_epi16(1)));
 }
 
-/* out[r] = sum_c W[r,c] * x[c] for a packed Q8 matrix at `off`. */
-static void matvec(const struct llm *m, float *out, uint64_t off, uint32_t rows, uint32_t cols,
-                   const int8_t *xq, const float *xs) {
+#define MAX_BLOCKS 256 /* cols up to 8192 */
+
+/* out[t*ldo + r] = sum_c W[r,c] * x_t[c] for n activation vectors x_t
+   (quantized: xq + t*cols, xs + t*cols/32), against a packed Q8 matrix at
+   `off`. xa is scratch for n*cols/32 blocks.
+
+   Per row, two independent accumulators, which is what llama.cpp's
+   ggml_vec_dot_q8_0_q8_0 does. Measured on a Ryzen 7 3800X, one core: this
+   shape streams 16.4 GB/s of weights in decode (n = 1); four rows per pass
+   sharing the activation loads managed only 11.8, and software prefetch made
+   either slower. The hardware prefetcher wants one sequential stream.
+
+   For a prompt (n up to LLM_BATCH), each 1 KiB row is read from memory once
+   and reused from L1 for every token: prefill is bound by arithmetic, not by
+   streaming the weights n times. */
+static void matmat(float *out, uint32_t ldo, const struct llm *m, uint64_t off, uint32_t rows,
+                   uint32_t cols, const int8_t *xq, const float *xs, uint32_t n, __m256i *xa) {
     uint32_t nb = cols / 32;
     const float *ws = (const float *)(m->base + off);
     const int8_t *wq = (const int8_t *)(m->base + off + ALIGN64((uint64_t)rows * nb * 4));
-    uint32_t r = 0;
-    for (; r + 2 <= rows; r += 2) {
-        const int8_t *w0 = wq + (uint64_t)r * cols, *w1 = w0 + cols;
-        const float *s0 = ws + (uint64_t)r * nb, *s1 = s0 + nb;
-        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
-        for (uint32_t b = 0; b < nb; b++) {
-            __m256 x = _mm256_set1_ps(xs[b]);
-            a0 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_set1_ps(s0[b]), x), dot_block(w0 + b * 32, xq + b * 32), a0);
-            a1 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_set1_ps(s1[b]), x), dot_block(w1 + b * 32, xq + b * 32), a1);
-        }
-        out[r] = hsum8(a0);
-        out[r + 1] = hsum8(a1);
+    for (uint32_t i = 0; i < n * nb; i++) {
+        __m256i xv = _mm256_loadu_si256((const __m256i *)(xq + (uint64_t)i * 32));
+        xa[i] = _mm256_sign_epi8(xv, xv);
     }
-    for (; r < rows; r++) {
-        const int8_t *w0 = wq + (uint64_t)r * cols;
-        const float *s0 = ws + (uint64_t)r * nb;
-        __m256 a0 = _mm256_setzero_ps();
-        for (uint32_t b = 0; b < nb; b++) {
-            a0 = _mm256_fmadd_ps(_mm256_set1_ps(s0[b] * xs[b]), dot_block(w0 + b * 32, xq + b * 32), a0);
+    for (uint32_t r = 0; r < rows; r++) {
+        const int8_t *w = wq + (uint64_t)r * cols;
+        const float *s = ws + (uint64_t)r * nb;
+        uint32_t t = 0;
+        /* Prompt: four tokens per pass share each weight block load. Each
+           token keeps the even/odd block accumulators of the one-token loop
+           below, in the same order, so a batch gives bit-identical logits. */
+        for (; t + 4 <= n; t += 4) {
+            const int8_t *x = xq + (uint64_t)t * cols;
+            const float *d = xs + (uint64_t)t * nb;
+            const __m256i *ax = xa + (uint64_t)t * nb;
+            __m256 e0 = _mm256_setzero_ps(), e1 = e0, e2 = e0, e3 = e0;
+            __m256 o0 = e0, o1 = e0, o2 = e0, o3 = e0;
+#define TOK(k, b, acc)                                                                         \
+    {                                                                                          \
+        __m256i xv = _mm256_loadu_si256((const __m256i *)(x + (uint64_t)(k) * cols + (b) * 32)); \
+        __m256i pr = _mm256_maddubs_epi16(ax[(k) * nb + (b)], _mm256_sign_epi8(wv, xv));          \
+        __m256 f = _mm256_cvtepi32_ps(_mm256_madd_epi16(pr, _mm256_set1_epi16(1)));            \
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(s[b] * d[(k) * nb + (b)]), f, acc);                 \
+    }
+            uint32_t b = 0;
+            for (; b + 2 <= nb; b += 2) {
+                __m256i wv = _mm256_loadu_si256((const __m256i *)(w + b * 32));
+                TOK(0, b, e0)
+                TOK(1, b, e1)
+                TOK(2, b, e2)
+                TOK(3, b, e3)
+                wv = _mm256_loadu_si256((const __m256i *)(w + b * 32 + 32));
+                TOK(0, b + 1, o0)
+                TOK(1, b + 1, o1)
+                TOK(2, b + 1, o2)
+                TOK(3, b + 1, o3)
+            }
+            for (; b < nb; b++) {
+                __m256i wv = _mm256_loadu_si256((const __m256i *)(w + b * 32));
+                TOK(0, b, e0)
+                TOK(1, b, e1)
+                TOK(2, b, e2)
+                TOK(3, b, e3)
+            }
+#undef TOK
+            out[(uint64_t)t * ldo + r] = hsum8(_mm256_add_ps(e0, o0));
+            out[(uint64_t)(t + 1) * ldo + r] = hsum8(_mm256_add_ps(e1, o1));
+            out[(uint64_t)(t + 2) * ldo + r] = hsum8(_mm256_add_ps(e2, o2));
+            out[(uint64_t)(t + 3) * ldo + r] = hsum8(_mm256_add_ps(e3, o3));
         }
-        out[r] = hsum8(a0);
+        for (; t < n; t++) {
+            const int8_t *x = xq + (uint64_t)t * cols;
+            const float *d = xs + (uint64_t)t * nb;
+            const __m256i *ax = xa + (uint64_t)t * nb;
+            __m256 a0 = _mm256_setzero_ps(), a1 = a0;
+            uint32_t b = 0;
+            for (; b + 2 <= nb; b += 2) {
+                __m256i x0 = _mm256_loadu_si256((const __m256i *)(x + b * 32));
+                __m256i x1 = _mm256_loadu_si256((const __m256i *)(x + b * 32 + 32));
+                a0 = _mm256_fmadd_ps(_mm256_set1_ps(s[b] * d[b]), dot_block(w + b * 32, ax[b], x0), a0);
+                a1 = _mm256_fmadd_ps(_mm256_set1_ps(s[b + 1] * d[b + 1]),
+                                     dot_block(w + b * 32 + 32, ax[b + 1], x1), a1);
+            }
+            for (; b < nb; b++) {
+                __m256i x0 = _mm256_loadu_si256((const __m256i *)(x + b * 32));
+                a0 = _mm256_fmadd_ps(_mm256_set1_ps(s[b] * d[b]), dot_block(w + b * 32, ax[b], x0), a0);
+            }
+            out[(uint64_t)t * ldo + r] = hsum8(_mm256_add_ps(a0, a1));
+        }
     }
 }
 
@@ -240,20 +338,28 @@ int llm_open(struct llm **out, const void *image, uint64_t size, uint32_t ctx_le
     if (h->dim > big) {
         big = h->dim;
     }
-    m->x = grab(m, h->dim * 4);
-    m->xb = grab(m, big * 4);
-    m->xb2 = grab(m, h->dim * 4);
-    m->q = grab(m, q_dim * 4);
-    m->hb = grab(m, h->hidden_dim * 4);
-    m->hb2 = grab(m, h->hidden_dim * 4);
+    if (big / 32 > MAX_BLOCKS) {
+        a->free(m, sizeof *m);
+        *why = "model rows are too long for this engine";
+        return -1;
+    }
+    /* Activations for a batch of LLM_BATCH prompt tokens. */
+    uint64_t B = LLM_BATCH;
+    m->x = grab(m, B * h->dim * 4);
+    m->xb = grab(m, B * big * 4);
+    m->xb2 = grab(m, B * h->dim * 4);
+    m->q = grab(m, B * q_dim * 4);
+    m->hb = grab(m, B * h->hidden_dim * 4);
+    m->hb2 = grab(m, B * h->hidden_dim * 4);
     m->att = grab(m, (uint64_t)ctx_len * 4);
     m->logits = grab(m, (uint64_t)h->vocab * 4);
-    m->xq = grab(m, big);
-    m->xs = grab(m, big / 32 * 4);
+    m->xq = grab(m, B * big);
+    m->xs = grab(m, B * big / 32 * 4);
+    m->xa = grab(m, B * big / 32 * 32);
     m->kcache = grab(m, per_pos / 2 * ctx_len);
     m->vcache = grab(m, per_pos / 2 * ctx_len);
     if (!m->x || !m->xb || !m->xb2 || !m->q || !m->hb || !m->hb2 || !m->att || !m->logits ||
-        !m->xq || !m->xs || !m->kcache || !m->vcache) {
+        !m->xq || !m->xs || !m->xa || !m->kcache || !m->vcache) {
         llm_close(m);
         *why = "out of memory for the KV cache and activations";
         return -1;
@@ -280,89 +386,154 @@ static void rope(float *v, const float *cs, const float *sn, uint32_t half) {
     }
 }
 
-void llm_forward(struct llm *m, uint32_t token, uint32_t pos) {
+/* Run n <= LLM_BATCH tokens at positions pos..pos+n-1 through the model,
+   writing their K and V into the cache; logits for the last one. Decode is
+   n = 1; a prompt goes through in batches, so each weight row is read once
+   per batch instead of once per token. The arithmetic per token is the same
+   either way, so batching does not change a single logit. */
+static void forward_batch(struct llm *m, const uint32_t *ids, uint32_t n, uint32_t pos) {
     const struct llm_header *h = m->h;
-    uint32_t dim = h->dim, hd = h->head_dim, half = hd / 2;
+    uint32_t dim = h->dim, hd = h->head_dim, half = hd / 2, hid = h->hidden_dim;
     uint32_t kv_dim = h->n_kv_heads * hd, q_dim = h->n_heads * hd;
     uint32_t group = h->n_heads / h->n_kv_heads;
     float eps = h->rms_eps;
     float scale = 1.0f / __builtin_sqrtf((float)hd);
-    const float *cs = (const float *)(m->base + h->rope_cos) + (uint64_t)pos * half;
-    const float *sn = (const float *)(m->base + h->rope_sin) + (uint64_t)pos * half;
+    const float *rcos = (const float *)(m->base + h->rope_cos);
+    const float *rsin = (const float *)(m->base + h->rope_sin);
 
-    embed_row(m, m->x, token);
+    PROF_START;
+    for (uint32_t t = 0; t < n; t++) {
+        embed_row(m, m->x + (uint64_t)t * dim, ids[t]);
+    }
     for (uint32_t l = 0; l < h->n_layers; l++) {
         const struct llm_layer *L = &m->L[l];
         float *kc = m->kcache + ((uint64_t)l * m->ctx + pos) * kv_dim;
         float *vc = m->vcache + ((uint64_t)l * m->ctx + pos) * kv_dim;
 
-        rmsnorm(m->xb, m->x, (const float *)(m->base + L->attn_norm), dim, eps);
-        quantize_q8(m->xb, dim, m->xq, m->xs);
-        matvec(m, m->q, L->wq, q_dim, dim, m->xq, m->xs);
-        matvec(m, kc, L->wk, kv_dim, dim, m->xq, m->xs);
-        matvec(m, vc, L->wv, kv_dim, dim, m->xq, m->xs);
+        for (uint32_t t = 0; t < n; t++) {
+            rmsnorm(m->xb + (uint64_t)t * dim, m->x + (uint64_t)t * dim,
+                    (const float *)(m->base + L->attn_norm), dim, eps);
+            quantize_q8(m->xb + (uint64_t)t * dim, dim, m->xq + (uint64_t)t * dim,
+                        m->xs + (uint64_t)t * (dim / 32));
+        }
+        PROF(0);
+        matmat(m->q, q_dim, m, L->wq, q_dim, dim, m->xq, m->xs, n, m->xa);
+        matmat(kc, kv_dim, m, L->wk, kv_dim, dim, m->xq, m->xs, n, m->xa);
+        matmat(vc, kv_dim, m, L->wv, kv_dim, dim, m->xq, m->xs, n, m->xa);
+        PROF(1);
 
         const float *qn = (const float *)(m->base + L->q_norm);
         const float *kn = (const float *)(m->base + L->k_norm);
-        for (uint32_t hh = 0; hh < h->n_heads; hh++) {
-            rmsnorm(m->q + hh * hd, m->q + hh * hd, qn, hd, eps);
-            rope(m->q + hh * hd, cs, sn, half);
-        }
-        for (uint32_t hh = 0; hh < h->n_kv_heads; hh++) {
-            rmsnorm(kc + hh * hd, kc + hh * hd, kn, hd, eps);
-            rope(kc + hh * hd, cs, sn, half);
+        for (uint32_t t = 0; t < n; t++) {
+            const float *cs = rcos + (uint64_t)(pos + t) * half;
+            const float *sn = rsin + (uint64_t)(pos + t) * half;
+            float *qt = m->q + (uint64_t)t * q_dim;
+            float *kt = kc + (uint64_t)t * kv_dim;
+            for (uint32_t hh = 0; hh < h->n_heads; hh++) {
+                rmsnorm(qt + hh * hd, qt + hh * hd, qn, hd, eps);
+                rope(qt + hh * hd, cs, sn, half);
+            }
+            for (uint32_t hh = 0; hh < h->n_kv_heads; hh++) {
+                rmsnorm(kt + hh * hd, kt + hh * hd, kn, hd, eps);
+                rope(kt + hh * hd, cs, sn, half);
+            }
         }
 
-        /* Attention, one query head at a time over positions 0..pos. */
-        memset(m->xb, 0, q_dim * sizeof(float));
-        for (uint32_t hh = 0; hh < h->n_heads; hh++) {
-            const float *qh = m->q + hh * hd;
-            uint32_t kvh = hh / group;
-            float mx = -3.0e38f;
-            for (uint32_t t = 0; t <= pos; t++) {
-                const float *k = m->kcache + ((uint64_t)l * m->ctx + t) * kv_dim + kvh * hd;
-                float s = dot_f32(qh, k, hd) * scale;
-                m->att[t] = s;
-                if (s > mx) {
-                    mx = s;
+        /* Causal attention: token t sees positions 0..pos+t. */
+        for (uint32_t t = 0; t < n; t++) {
+            uint32_t p = pos + t;
+            float *o = m->xb + (uint64_t)t * q_dim;
+            memset(o, 0, q_dim * sizeof(float));
+            for (uint32_t hh = 0; hh < h->n_heads; hh++) {
+                const float *qh = m->q + (uint64_t)t * q_dim + hh * hd;
+                uint32_t kvh = hh / group;
+                float mx = -3.0e38f;
+                for (uint32_t s = 0; s <= p; s++) {
+                    const float *k = m->kcache + ((uint64_t)l * m->ctx + s) * kv_dim + kvh * hd;
+                    float a = dot_f32(qh, k, hd) * scale;
+                    m->att[s] = a;
+                    if (a > mx) {
+                        mx = a;
+                    }
+                }
+                float sum = 0.0f;
+                uint32_t s = 0;
+                for (; s + 8 <= p + 1; s += 8) {
+                    __m256 e = exp8(_mm256_sub_ps(_mm256_loadu_ps(m->att + s), _mm256_set1_ps(mx)));
+                    _mm256_storeu_ps(m->att + s, e);
+                }
+                for (; s <= p; s++) {
+                    m->att[s] = llm_expf(m->att[s] - mx);
+                }
+                for (s = 0; s <= p; s++) {
+                    sum += m->att[s];
+                }
+                float inv = 1.0f / sum;
+                for (uint32_t s = 0; s <= p; s++) {
+                    const float *v = m->vcache + ((uint64_t)l * m->ctx + s) * kv_dim + kvh * hd;
+                    axpy(o + hh * hd, m->att[s] * inv, v, hd);
                 }
             }
-            float sum = 0.0f;
-            for (uint32_t t = 0; t <= pos; t++) {
-                m->att[t] = llm_expf(m->att[t] - mx);
-                sum += m->att[t];
-            }
-            float inv = 1.0f / sum;
-            float *o = m->xb + hh * hd;
-            for (uint32_t t = 0; t <= pos; t++) {
-                const float *v = m->vcache + ((uint64_t)l * m->ctx + t) * kv_dim + kvh * hd;
-                axpy(o, m->att[t] * inv, v, hd);
-            }
+            quantize_q8(o, q_dim, m->xq + (uint64_t)t * q_dim, m->xs + (uint64_t)t * (q_dim / 32));
         }
-        quantize_q8(m->xb, q_dim, m->xq, m->xs);
-        matvec(m, m->xb2, L->wo, dim, q_dim, m->xq, m->xs);
-        for (uint32_t i = 0; i < dim; i++) {
+        PROF(2);
+        matmat(m->xb2, dim, m, L->wo, dim, q_dim, m->xq, m->xs, n, m->xa);
+        PROF(3);
+        for (uint64_t i = 0; i < (uint64_t)n * dim; i++) {
             m->x[i] += m->xb2[i];
         }
 
         /* SwiGLU feed-forward. */
-        rmsnorm(m->xb, m->x, (const float *)(m->base + L->ffn_norm), dim, eps);
-        quantize_q8(m->xb, dim, m->xq, m->xs);
-        matvec(m, m->hb, L->w_gate, h->hidden_dim, dim, m->xq, m->xs);
-        matvec(m, m->hb2, L->w_up, h->hidden_dim, dim, m->xq, m->xs);
-        for (uint32_t i = 0; i < h->hidden_dim; i++) {
-            float g = m->hb[i];
-            m->hb[i] = g / (1.0f + llm_expf(-g)) * m->hb2[i];
+        for (uint32_t t = 0; t < n; t++) {
+            rmsnorm(m->xb + (uint64_t)t * dim, m->x + (uint64_t)t * dim,
+                    (const float *)(m->base + L->ffn_norm), dim, eps);
+            quantize_q8(m->xb + (uint64_t)t * dim, dim, m->xq + (uint64_t)t * dim,
+                        m->xs + (uint64_t)t * (dim / 32));
         }
-        quantize_q8(m->hb, h->hidden_dim, m->xq, m->xs);
-        matvec(m, m->xb2, L->w_down, dim, h->hidden_dim, m->xq, m->xs);
-        for (uint32_t i = 0; i < dim; i++) {
+        PROF(0);
+        matmat(m->hb, hid, m, L->w_gate, hid, dim, m->xq, m->xs, n, m->xa);
+        matmat(m->hb2, hid, m, L->w_up, hid, dim, m->xq, m->xs, n, m->xa);
+        PROF(4);
+        {
+            /* SiLU(gate) * up, eight at a time (hid is a multiple of 32). */
+            const __m256 one = _mm256_set1_ps(1.0f), neg = _mm256_set1_ps(-0.0f);
+            for (uint64_t i = 0; i < (uint64_t)n * hid; i += 8) {
+                __m256 g = _mm256_loadu_ps(m->hb + i);
+                __m256 sg = _mm256_div_ps(g, _mm256_add_ps(one, exp8(_mm256_xor_ps(g, neg))));
+                _mm256_storeu_ps(m->hb + i, _mm256_mul_ps(sg, _mm256_loadu_ps(m->hb2 + i)));
+            }
+        }
+        for (uint32_t t = 0; t < n; t++) {
+            quantize_q8(m->hb + (uint64_t)t * hid, hid, m->xq + (uint64_t)t * hid,
+                        m->xs + (uint64_t)t * (hid / 32));
+        }
+        PROF(0);
+        matmat(m->xb2, dim, m, L->w_down, dim, hid, m->xq, m->xs, n, m->xa);
+        PROF(4);
+        for (uint64_t i = 0; i < (uint64_t)n * dim; i++) {
             m->x[i] += m->xb2[i];
         }
     }
-    rmsnorm(m->x, m->x, (const float *)(m->base + h->out_norm), dim, eps);
-    quantize_q8(m->x, dim, m->xq, m->xs);
-    matvec(m, m->logits, h->embed, h->vocab, dim, m->xq, m->xs);
+    float *last = m->x + (uint64_t)(n - 1) * dim;
+    rmsnorm(last, last, (const float *)(m->base + h->out_norm), dim, eps);
+    quantize_q8(last, dim, m->xq, m->xs);
+    PROF(0);
+    matmat(m->logits, h->vocab, m, h->embed, h->vocab, dim, m->xq, m->xs, 1, m->xa);
+    PROF(5);
+}
+
+void llm_forward(struct llm *m, uint32_t token, uint32_t pos) {
+    forward_batch(m, &token, 1, pos);
+}
+
+void llm_prefill(struct llm *m, const uint32_t *ids, uint32_t n, uint32_t pos) {
+    while (n > 0) {
+        uint32_t k = n > LLM_BATCH ? LLM_BATCH : n;
+        forward_batch(m, ids, k, pos);
+        ids += k;
+        pos += k;
+        n -= k;
+    }
 }
 
 /* ------------------------------------------------------------ sampling */
