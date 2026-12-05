@@ -22,6 +22,7 @@ enum guest_exit {
     GUEST_TIMEOUT = 2,
     GUEST_NO_MEMORY = 3,
     GUEST_STOPPED = 4, /* the user pressed Esc */
+    GUEST_FRAMES = 5,  /* reached the frame limit without a fault: run_ok */
 };
 
 struct guest_result {
@@ -38,7 +39,9 @@ struct guest_result {
    guest with `stop_reason` (a guest_exit). */
 typedef uint64_t (*guest_service_fn)(uint64_t id, const uint64_t args[5], int *stop);
 
-int sandbox_run(const struct guest_image *img, guest_service_fn service, struct guest_result *res);
+/* frame_limit: end the guest with GUEST_FRAMES at that many vsyncs; 0 = none. */
+int sandbox_run(const struct guest_image *img, guest_service_fn service, uint64_t frame_limit,
+                struct guest_result *res);
 
 /* Inside a service: wait for the next timer tick with interrupts on, and
    reset the no-vsync watchdog. */

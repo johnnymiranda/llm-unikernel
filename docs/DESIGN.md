@@ -2,7 +2,7 @@
 
 A diskless x86-64 kernel that boots to a framebuffer prompt. The end state is a small model, running on the CPU inside that kernel, writing x86-64 assembly against a fixed app ABI. An in-kernel assembler turns the text into bytes, a ring-3 W^X sandbox runs it, and a fault is handed back to the model as a short patch. Playable Doom is the last milestone, and it is a staged Doom-like with original maps, not one generated listing and not id's game.
 
-Phases 1 to 4 are in the image: the boot scaffold, a native UEFI entry beside the GRUB one, a page allocator, the local APIC timer, the assembler, and the ring-3 sandbox running a hand-written Pong. `make iso` builds the GRUB image, `make efi-img` the native one. Inference is specified here and is not in the binary yet.
+Phases 1 to 5 are in the image: the boot scaffold, a native UEFI entry beside the GRUB one, a page allocator, the local APIC timer, the assembler, the ring-3 sandbox running a hand-written Pong, and the repair loop with scripted patches. `make iso` builds the GRUB image, `make efi-img` the native one. Inference is specified here and is not in the binary yet.
 
 ## Language
 
@@ -236,7 +236,15 @@ emit a replacement for line 12, nothing else.
 
 Cap the loop at 6 rounds. If the sixth fault still fires, print the last fault and return to the shell. A patch is a line replacement, then a full reassembly, then the same W^X transition. The line table stays aligned with the bytes because nothing edits the bytes in place.
 
-The pairs this loop produces are the repair half of the training set. The shape is in `docs/TRAINING.md`. Until phase 5 exists, the host assembler can manufacture "this line did not assemble" pairs, and that is all. Real `#PF` and `#UD` pairs come from the sandbox, not from a Python guess.
+The pairs this loop produces are the repair half of the training set. The shape is in `docs/TRAINING.md`. Real `#PF` and `#DE` pairs come from the sandbox, not from a Python guess.
+
+As built (`kernel/repair.c`): `repair NAME` runs a listing at most 6 times. A run that halts, or reaches 300 `vsync`s without a fault (`run_ok`), ends the loop. Otherwise the kernel prints the prompt above, built from the fault (or the assembler's message, which counts as a failed round), and asks a `patch_fn` for a line. The patch replaces that line, keeping its indentation, and the whole listing is reassembled and run again; nothing edits bytes in place. Until there is a model, patches are scripted: `;patch N: text` lines at the end of a listing, used one per failed round (`;patch : text` means the line the failure names). The model replaces the script behind the same function.
+
+Every applied patch is written to serial as `repair-pair {json}`, the record in `docs/TRAINING.md` plus `repair_prompt`, `repair_line`, `round`, and `fixed`. `fixed` is strict: the patched listing then ran clean. A patch that trades one fault for another is recorded but is not a training target.
+
+`load` reads a listing from the console until a line `.end` and makes it program `user`, which is how a host feeds the loop. `make repair-pairs` (`scripts/repair_pairs.py`) breaks one `mov reg, imm` line of each seed at a time (a null dereference through `r15`, a divide by `r15`, a write into the code window, an unknown label, an excluded register), loads it with the original line as its patch, and collects the pairs into `training/out/`. On the current seeds: 55 pairs, every one producing the failure it was built for, all fixed.
+
+The boot test checks the loop itself: `bad_wx` takes two patches (the first one does not assemble, which is the second round's prompt), `bad_stubborn` stops at round 6 with five unfixed pairs, and a broken listing sent with `load` comes back as one fixed pair with the right fault.
 
 ## Roadmap
 
@@ -248,7 +256,7 @@ The corpus is original programs written against the ABI. It is not id's source a
 2. **Boot protocol and memory.** Done. A native UEFI entry that fills `boot_info` from GOP and the EFI memory map and calls `kernel_main`. Page allocator. Load a Multiboot module and print its size. APIC timer behind `hal_ticks`. The 8259 path stays for GRUB-on-BIOS until nothing uses it. The AP trampoline page at `0x8000` stays reserved.
 3. **Host assembler.** Done. The dialect above, golden bytes for the seed programs, the forbidden-encoding scan. No kernel changes required to land this.
 4. **Ring-3 sandbox.** Done. The windows, the TSS, the trampoline, `iretq`. A hand-written Pong runs for 60 seconds, paddles answer the keyboard, the ball is not a fault. This is the `run_ok` oracle. The model is not involved.
-5. **Repair loop.** Scripted patches, not a model. Faults print the line and `CR2`, the listing is reassembled, the cap is enforced. This is what emits real repair pairs.
+5. **Repair loop.** Done. Scripted patches, not a model. Faults print the line and `CR2`, the listing is reassembled, the cap is enforced. This is what emits real repair pairs.
 6. **CPU inference.** Qwen3-0.6B Q8_0, one core, AVX2, the flat image from the packer, loaded as a module if GRUB can hold it. Token stream on the console. No games yet.
 7. **Fine-tune.** `docs/TRAINING.md`. The oracle is phase 3 plus phase 4, and the repair pairs are phase 5. Do this before asking the base model to write Pong.
 8. **Model-written Pong.** Held-out prompt, `smoke_ok` as defined in the training doc.

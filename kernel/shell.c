@@ -67,6 +67,8 @@ static void help(void) {
     console_write("progs    list the built-in guest programs\n");
     console_write("run X    assemble program X and run it in ring 3\n");
     console_write("pong     run pong (w/s move, q quits, esc stops any guest)\n");
+    console_write("repair X run X through the repair loop with its scripted patches\n");
+    console_write("load     read a listing until a line .end; it becomes program user\n");
     console_write("clear    clear the screen\n");
     console_write("echo     print the rest of the line\n");
     console_write("reboot   pulse the 8042\n");
@@ -101,6 +103,11 @@ static void run_command(char *line) {
         guest_list();
     } else if (strcmp(cmd, "run") == 0) {
         guest_command(arg);
+    } else if (strcmp(cmd, "repair") == 0) {
+        guest_repair_command(arg);
+    } else if (strcmp(cmd, "load") == 0) {
+        int n = guest_load_user();
+        kprintf("loaded     %d lines as program user\n", n);
     } else if (strcmp(cmd, "pong") == 0) {
         guest_command("pong");
     } else if (strcmp(cmd, "clear") == 0) {

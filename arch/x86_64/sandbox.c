@@ -59,6 +59,7 @@ static volatile uint64_t last_progress;
 static guest_service_fn service_fn;
 static struct guest_result *result;
 static uint64_t start_ticks;
+static uint64_t frame_limit;
 static uint32_t rng = 0x9E3779B9u;
 
 void gdt_init(void) {
@@ -228,8 +229,10 @@ static void unmap_guest(void) {
 
 /* ------------------------------------------------------------ run */
 
-int sandbox_run(const struct guest_image *img, guest_service_fn service, struct guest_result *res) {
+int sandbox_run(const struct guest_image *img, guest_service_fn service, uint64_t limit,
+                struct guest_result *res) {
     memset(res, 0, sizeof *res);
+    frame_limit = limit;
     if (build_guest(img) != 0) {
         res->exit = GUEST_NO_MEMORY;
         return -1;
@@ -261,6 +264,9 @@ void sandbox_vsync(void) {
     __asm__ volatile("cli");
     last_progress = timer_ticks;
     result->vsyncs++;
+    if (frame_limit && result->vsyncs >= frame_limit) {
+        sandbox_leave(GUEST_FRAMES);
+    }
 }
 
 /* ------------------------------------------------------------ traps */

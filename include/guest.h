@@ -32,10 +32,16 @@ extern const struct guest_prog guest_progs[];
 extern const int guest_prog_count;
 
 int guest_run(const char *src, struct guest_report *rep);
+/* Same, ending a guest that reaches `frames` vsyncs (0 = no limit). */
+int guest_run_limited(const char *src, uint64_t frames, struct guest_report *rep);
+/* Read a listing from the console input until a line ".end"; it becomes
+   program "user". Returns its line count, or -1. */
+int guest_load_user(void);
 void guest_print_report(const char *name, const char *src, const struct guest_report *rep);
 void guest_source_line(const char *src, uint32_t n, char *buf, int cap);
 const struct guest_prog *guest_find(const char *name);
 void guest_command(const char *name);
 void guest_list(void);
+void guest_repair_command(const char *name);
 
 #endif

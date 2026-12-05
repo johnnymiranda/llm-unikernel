@@ -4,3 +4,6 @@ start:
 recurse:
     push rax
     call recurse
+
+; Scripted repairs for the repair command, one per failed round.
+;patch 6: call halt_guest

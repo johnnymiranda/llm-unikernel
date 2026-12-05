@@ -8,6 +8,7 @@
 #include "console.h"
 #include "hal.h"
 #include "mem.h"
+#include "repair.h"
 #include "sandbox.h"
 #include "string.h"
 
@@ -68,6 +69,10 @@ void guest_source_line(const char *src, uint32_t n, char *buf, int cap) {
 }
 
 int guest_run(const char *src, struct guest_report *rep) {
+    return guest_run_limited(src, 0, rep);
+}
+
+int guest_run_limited(const char *src, uint64_t frames, struct guest_report *rep) {
     memset(rep, 0, sizeof *rep);
     uint8_t *code = page_alloc(CODE_PAGES);
     uint8_t *data = page_alloc(DATA_PAGES);
@@ -99,7 +104,7 @@ int guest_run(const char *src, struct guest_report *rep) {
         rep->code_len = out.code_len;
         rep->data_len = out.data_len;
         struct guest_image img = {code, out.code_len, data, out.data_len, out.entry};
-        sandbox_run(&img, service, &rep->result);
+        sandbox_run(&img, service, frames, &rep->result);
         if (rep->result.exit == GUEST_FAULT || rep->result.exit == GUEST_TIMEOUT ||
             rep->result.exit == GUEST_STOPPED) {
             rep->line = asm_line_for(&out, rep->result.rip);
@@ -121,6 +126,8 @@ static const char *exit_name(int e) {
         return "timeout";
     case GUEST_STOPPED:
         return "stopped";
+    case GUEST_FRAMES:
+        return "ran its frames";
     default:
         return "no memory";
     }
@@ -166,7 +173,86 @@ void guest_print_report(const char *name, const char *src, const struct guest_re
     console_set_color(COL_FG);
 }
 
+/* Program "user": a listing loaded over the console (the host harness's
+   way in). */
+#define USER_PAGES 16
+static char *user_src;
+static char user_about[96];
+static struct guest_prog user_prog = {"user", user_about, 0};
+
+static void str_copy_about(char *dst, const char *src, int cap) {
+    const char *line = src;
+    dst[0] = 0;
+    while (*line) {
+        if (*line == ';') {
+            line++;
+            while (*line == ' ') {
+                line++;
+            }
+            int i = 0;
+            while (line[i] && line[i] != '\n' && i + 1 < cap) {
+                dst[i] = line[i];
+                i++;
+            }
+            dst[i] = 0;
+            return;
+        }
+        while (*line && *line != '\n') {
+            line++;
+        }
+        if (*line) {
+            line++;
+        }
+    }
+}
+
+int guest_load_user(void) {
+    if (!user_src) {
+        user_src = page_alloc(USER_PAGES);
+        if (!user_src) {
+            return -1;
+        }
+    }
+    uint32_t cap = (uint32_t)(USER_PAGES * PAGE_SIZE), len = 0, line_start = 0;
+    int lines = 0, skip_lf = 1; /* the shell ate the command's \r; skip its \n */
+    for (;;) {
+        int c = hal_poll_char();
+        if (c < 0) {
+            __asm__ volatile("pause");
+            continue;
+        }
+        if (c == '\n' && skip_lf) {
+            skip_lf = 0;
+            continue;
+        }
+        skip_lf = (c == '\r');
+        if (c == '\r' || c == '\n') {
+            user_src[len] = 0;
+            if (strcmp(user_src + line_start, ".end") == 0) {
+                user_src[line_start] = 0;
+                break;
+            }
+            if (len + 1 < cap) {
+                user_src[len++] = '\n';
+            }
+            line_start = len;
+            lines++;
+            continue;
+        }
+        if (len + 1 < cap) {
+            user_src[len++] = (char)c;
+        }
+    }
+    user_prog.src = user_src;
+    /* Its description, like an embedded listing's: the first comment line. */
+    str_copy_about(user_about, user_src, sizeof user_about);
+    return lines;
+}
+
 const struct guest_prog *guest_find(const char *name) {
+    if (user_prog.src && strcmp(name, "user") == 0) {
+        return &user_prog;
+    }
     for (int i = 0; i < guest_prog_count; i++) {
         if (strcmp(guest_progs[i].name, name) == 0) {
             return &guest_progs[i];
@@ -199,8 +285,23 @@ void guest_command(const char *name) {
         }
         console_refresh();
     }
-    console_status("  phase 4   no model");
+    console_status("  phase 5   no model");
     guest_print_report(p->name, p->src, &rep);
+}
+
+void guest_repair_command(const char *name) {
+    const struct guest_prog *p = guest_find(name);
+    if (!p) {
+        console_set_color(COL_RED);
+        kprintf("no program \"%s\"; try progs\n", name);
+        console_set_color(COL_FG);
+        return;
+    }
+    struct repair_summary sum;
+    console_status("  repair loop   esc stops a guest");
+    repair_run(p->name, p->about, p->src, 0, 0, &sum);
+    console_refresh();
+    console_status("  phase 5   no model");
 }
 
 void guest_list(void) {

@@ -35,7 +35,7 @@ Four sources, in the order they become available:
 1. **Seeds**, written by hand, once the host assembler exists. A filled rectangle. A rectangle that moves. Pong. Flappy. One DDA column. Tens of programs, not thousands.
 2. **Mutations** of those seeds. Change a color, a speed, a position, add a second rectangle. The mutation has to pass the oracle or it does not enter the set.
 3. **Samples** from the model at temperature. Keep a sample only when the oracle accepts it. A sample that fails becomes a repair pair if the failure names a line, otherwise it is dropped. Do not train on unfiltered model output. That is how a 2B model learns to unroll a loop until it hits the token cap. The inspiration measured pure supervised fine-tuning at 0 of 32 holdout prompts compiling, and reinforcement learning against a live oracle is what moved it.
-4. **Repair pairs.** Take a known-good program and break one line: a register that was never set, a dereference of zero, a `ud2`, a divide by zero. Record the vector, `CR2`, and the line. The target is the corrected line, not a rewritten program. Real `#PF` and `#UD` come from the sandbox (roadmap phase 5). Before that, the host assembler can only supply "this line did not assemble" pairs. Don't pretend those are page faults.
+4. **Repair pairs.** Take a known-good program and break one line: a register that was never set, a dereference of zero, a `ud2`, a divide by zero. Record the vector, `CR2`, and the line. The target is the corrected line, not a rewritten program. Real faults come from the sandbox: `make repair-pairs` breaks seeds one line at a time, runs them in the kernel's repair loop, and writes the kernel's own records to `training/out/repair_pairs.jsonl`. `#UD` is not in the current mutation set, because the assembler rejects every encoding that would raise it.
 
 SFT on oracle-filtered programs first, with the repair pairs mixed in as a second objective (given the fault, emit the replacement line). GRPO against the QEMU oracle is the lever to pull if SFT plateaus the way it did for the inspiration. It is not the first trainer we write. The first code in this pipeline is the host assembler, not a training loop.
 
@@ -90,4 +90,4 @@ uv sync
 
 Export, when there is a checkpoint worth exporting: the Hugging Face BF16 weights, then `llama.cpp`'s convert and quantize to Q8_0 GGUF, then the packer the inference phase adds. Point `LLM_UNIKERNEL_MODEL_PATH` at that GGUF. The kernel still does not load it until phase 6.
 
-There is no trainer, no dataset writer, and no packer in this commit. Adding one is the work of roadmap phases 3, 5, and 7, in that order.
+There is no trainer and no packer yet. The repair-pair writer exists (`scripts/repair_pairs.py`, phase 5); the packer comes with inference (phase 6) and the trainer with phase 7.

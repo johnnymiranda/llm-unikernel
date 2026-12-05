@@ -2,6 +2,7 @@
 """Boot llm-unikernel in QEMU and check the serial console, the keyboard, and the framebuffer."""
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -357,6 +358,65 @@ BAD_GUESTS = [
 ]
 
 
+def repair_pairs(text):
+    return [json.loads(l.split("repair-pair ", 1)[1]) for l in text.splitlines()
+            if l.startswith("repair-pair ")]
+
+
+# A seed broken in one line; its ;patch restores the line. Sent with load.
+LOADED = """; rect with a null dereference where an argument should be
+start:
+    mov rdi, 40
+    mov rsi, [r15]
+    mov rdx, 80
+    mov rcx, 24
+    mov r8, 0xF0A202
+    call fillrect
+    call halt_guest
+;patch : mov rsi, 40
+"""
+
+
+def repair_checks(ser, mon, tag):
+    """Phase 5: the repair loop with scripted patches. Each applied patch is
+    a repair pair on serial, marked fixed only when the next run is clean."""
+    ser.sendall(b"repair bad_wx\r")
+    out = wait_for(ser, "llm-unikernel> ", 30).decode(errors="replace")
+    pairs = repair_pairs(out)
+    if "bad_wx: halts clean after 2 patches" not in out or len(pairs) != 2:
+        raise SystemExit(f"{tag}: repair bad_wx:\n{out}")
+    p1, p2 = pairs
+    if not (p1["fault"]["vector"] == "PF" and p1["fault"]["line"] == 4 and not p1["fixed"]
+            and p2["fault"]["vector"] == "ASM" and p2["fixed"]
+            and p2["repair"] == "mov byte [rsp-8], 0x90"
+            and "only the data window at 0x40100000" in p1["repair_prompt"]
+            and "unknown label 'scratch'" in p2["repair_prompt"]):
+        raise SystemExit(f"{tag}: repair bad_wx pairs wrong: {pairs}")
+
+    ser.sendall(b"repair bad_stubborn\r")
+    out = wait_for(ser, "llm-unikernel> ", 60).decode(errors="replace")
+    pairs = repair_pairs(out)
+    if ("bad_stubborn: still failing after 6 rounds" not in out or "round 6" not in out
+            or "round 7" in out or len(pairs) != 5 or any(p["fixed"] for p in pairs)):
+        raise SystemExit(f"{tag}: repair bad_stubborn did not stop at the cap:\n{out}")
+
+    ser.sendall(b"load\r")
+    for line in LOADED.splitlines():
+        ser.sendall(line.encode() + b"\r")
+    ser.sendall(b".end\r")
+    loaded = wait_for(ser, "llm-unikernel> ", 10).decode(errors="replace")
+    if "loaded     10 lines as program user" not in loaded:
+        raise SystemExit(f"{tag}: load:\n{loaded}")
+    ser.sendall(b"repair user\r")
+    out = wait_for(ser, "llm-unikernel> ", 30).decode(errors="replace")
+    pairs = repair_pairs(out)
+    if (len(pairs) != 1 or not pairs[0]["fixed"] or pairs[0]["fault"]["cr2"] != "0x0"
+            or pairs[0]["fault"]["line"] != 4 or pairs[0]["repair"] != "mov rsi, 40"
+            or "that address is null" not in pairs[0]["repair_prompt"]):
+        raise SystemExit(f"{tag}: repair of a loaded listing:\n{out}")
+    return "  repair: 2 rounds, cap at 6, loaded listing fixed"
+
+
 def guest_checks(ser, mon, tag):
     """Phase 4: run guests in ring 3 from the shell. rect must leave its
     rectangle on screen; pong must answer the keyboard, run without a fault,
@@ -590,7 +650,7 @@ def boot(firmware, profile="qemu"):
         write_png(png_path, w, h, rgb)
         guest_note = ""
         if profile == "qemu" and not MODULE_MIB:
-            guest_note = guest_checks(ser, mon, tag)
+            guest_note = guest_checks(ser, mon, tag) + repair_checks(ser, mon, tag)
         mon.sendall(b"quit\n")
         proc.wait(timeout=10)
         timing = (f"  long mode at {times['llm-unikernel: long mode']:.2f}s,"

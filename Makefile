@@ -42,6 +42,7 @@ C_SRCS := \
 	kernel/mem.c \
 	kernel/asm.c \
 	kernel/guest.c \
+	kernel/repair.c \
 	arch/$(ARCH)/multiboot.c \
 	arch/$(ARCH)/paging.c \
 	arch/$(ARCH)/hal.c \
@@ -74,7 +75,7 @@ EFI_CFLAGS := -std=c11 -ffreestanding -fno-stack-protector -fno-builtin \
 	-I include -I arch/$(ARCH)/efi
 EFI_LDFLAGS := -nostdlib -Wl,--subsystem,10 -e efi_main -s
 
-.PHONY: all image iso efi efi-img run test test-uefi test-native asm-test clean
+.PHONY: all image iso efi efi-img run test test-uefi test-native asm-test repair-pairs clean
 
 all: iso
 
@@ -150,6 +151,10 @@ $(BUILD)/host/asmc: kernel/asm.c tools/asmc.c include/asm.h include/abi.h
 
 asm-test: $(BUILD)/host/asmc
 	python3 scripts/asm_test.py
+
+# Real repair pairs from the sandbox into training/out/ (gitignored).
+repair-pairs: iso
+	python3 scripts/repair_pairs.py
 
 test-native: efi-img
 	python3 scripts/boot_test.py --firmware uefi-native
