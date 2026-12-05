@@ -137,7 +137,11 @@ def gates():
     for name, cmd in GATES:
         code, out = run(cmd)
         if code != 0:
-            tail = "\n".join(l for l in out.splitlines() if l.strip())[-600:]
+            lines = [l for l in out.splitlines() if l.strip()]
+            # The model needs the error, not the end of a long command line.
+            errs = [l for l in lines if any(k in l for k in ("error", "undefined reference",
+                                                             "FAIL", "missing", "timed out"))]
+            tail = "\n".join(errs[-4:] if errs else lines[-4:])[-600:]
             return name, tail
     return None, ""
 
