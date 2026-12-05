@@ -215,14 +215,58 @@ def practice(a):
     evaluate(a, fams[:a.families], a.log)
 
 
+def family_of(name):
+    """The task family a practice tool name belongs to (practice names tools
+    `<family><k>`, build adds my_/calc_/get_ prefixes), or None."""
+    base = re.sub(r"\d+$", "", name)
+    for p in ("my_", "calc_", "get_"):
+        if base.startswith(p) and base[len(p):] in T.TASKS:
+            base = base[len(p):]
+    return base if base in T.TASKS else None
+
+
+def verify_sample(vm, row, rng):
+    """Re-check a logged success against the reference. The kernel logs a turn
+    when the tool passed the model's own examples, and those can be too weak
+    (a squaring tool passes [-1 -> 1, 0 -> 0] for "a cubed"), so the last
+    listing the model defined must also pass hidden cases from the reference
+    before the turn is trained on. Returns why it was rejected, or None."""
+    defines = [t["tool_call"] for t in row.get("turns", [])
+               if t.get("role") == "assistant" and isinstance(t.get("tool_call"), dict)
+               and t["tool_call"].get("name") == "define_tool"]
+    if not defines:
+        return "no define_tool"
+    args = defines[-1].get("arguments", {})
+    fam = family_of(str(args.get("name", "")))
+    if not fam:
+        return "unknown family"
+    if fam in T.HOLDOUT:
+        return "held-out family"
+    ref = T.TASKS[fam][1]
+    name = "verify_tool"
+    r = vm.toolcall({"name": "define_tool", "arguments": dict(args, name=name)})
+    if not r.startswith("defined"):
+        return "does not define: " + r[:80]
+    bad = None
+    for _ in range(8):
+        p, q, z = T.args_for(fam, rng)
+        got = vm.toolcall({"name": "call_tool", "arguments": {"name": name, "a": p, "b": q, "c": z}})
+        if got != f"result: {ref(p, q, z)}":
+            bad = f"{fam}({p}, {q}, {z}) gave {got!r}, want {ref(p, q, z)}"
+            break
+    vm.toolcall({"name": "delete_tool", "arguments": {"name": name}})
+    return bad
+
+
 def harvest(a):
     """agent-sample lines from logs -> training rows, with the kernel's own
-    system prompt. A sample whose tools touch a held-out family is dropped,
-    so the eval stays held out."""
+    system prompt. Each sample is re-verified against the reference with
+    hidden cases (verify_sample); one that touches a held-out family is
+    dropped, so the eval stays held out."""
     vm = VM(a.iso)
     sysp = system_prompt(vm)
-    vm.close()
-    kept = dropped = 0
+    rng = random.Random(a.seed)
+    kept = dropped = wrong = 0
     with open(a.out, "w") as out:
         for path in a.logs:
             for line in open(path, errors="replace"):
@@ -237,11 +281,17 @@ def harvest(a):
                 if any(h in text for h in T.HOLDOUT):
                     dropped += 1
                     continue
+                why = verify_sample(vm, row, rng)
+                if why:
+                    wrong += 1
+                    print(f"rejected: {why}", file=sys.stderr)
+                    continue
                 row["system"] = sysp
                 out.write(json.dumps(row) + "\n")
                 kept += 1
-    print(f"harvest: {kept} of the model's own verified successes kept, {dropped} dropped, "
-          f"written to {os.path.relpath(a.out, ROOT)}")
+    vm.close()
+    print(f"harvest: {kept} of the model's own successes kept, {wrong} failed the hidden "
+          f"cases, {dropped} dropped, written to {os.path.relpath(a.out, ROOT)}")
 
 
 def main():
@@ -267,6 +317,7 @@ def main():
     h = sub.add_parser("harvest")
     h.add_argument("--iso", default=os.path.join(ROOT, "build", "llm-unikernel.iso"))
     h.add_argument("--out", default=os.path.join(OUT, "agent_harvest.jsonl"))
+    h.add_argument("--seed", type=int, default=3)
     h.add_argument("logs", nargs="+")
     a = ap.parse_args()
     {"build": build, "eval": evaluate, "practice": practice, "harvest": harvest}[a.mode](a)

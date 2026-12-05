@@ -21,7 +21,7 @@ struct llm {
     int8_t *xq;
     float *xs;
     void *xa; /* matmat scratch: |x| per 32-byte block */
-    float *kcache, *vcache; /* [layer][pos][kv_dim] */
+    uint16_t *kcache, *vcache; /* [layer][pos][kv_dim], IEEE half, as llama.cpp keeps them */
     struct llm_alloc a;
     struct {
         void *p;

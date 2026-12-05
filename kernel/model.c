@@ -107,7 +107,7 @@ void model_line(void) {
     if (M) {
         const struct llm_header *h = llm_info(M);
         uint32_t ctx = llm_ctx_len(M);
-        uint64_t kv = (uint64_t)h->n_layers * h->n_kv_heads * h->head_dim * 2 * 4 * ctx;
+        uint64_t kv = (uint64_t)h->n_layers * h->n_kv_heads * h->head_dim * 2 * 2 * ctx; /* K and V, halves */
         console_set_color(COL_GOOD);
         kprintf("model      qwen3 %u layers, dim %u, vocab %u, ctx %u, kv %llu MiB, %llu MiB "
                 "of weights\n", h->n_layers, h->dim, h->vocab, ctx, (unsigned long long)(kv >> 20),
@@ -641,10 +641,11 @@ static void show_call(const char *name, const char *json, const char *result) {
 
 /* ------------------------------------------------------------ self-training log
    A turn in which the model wrote a tool that passed its own examples,
-   called it, and reported the tool's result is a verified success. It is
-   printed as `agent-sample {json}`, in the format of scripts/agent_data.py,
-   so its own successes can go back into its training set
-   (scripts/selftrain.sh). */
+   called it, and reported the tool's result is a candidate success. It is
+   printed as `agent-sample {json}`, in the format of scripts/agent_data.py.
+   The model's examples can be too weak to pin the task down, so the host
+   (agent_data.py harvest) re-checks each one against hidden cases before it
+   goes back into the training set (scripts/selftrain.sh). */
 
 static char tlog[32768];
 static uint32_t tlog_len;

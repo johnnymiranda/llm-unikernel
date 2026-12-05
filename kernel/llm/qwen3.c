@@ -96,15 +96,36 @@ static float dot_f32(const float *a, const float *b, uint32_t n) {
     return s;
 }
 
-/* out += w * v, n floats */
-static void axpy(float *out, float w, const float *v, uint32_t n) {
-    __m256 ww = _mm256_set1_ps(w);
+/* The KV cache holds halves: a 4096 context costs what 2048 did in floats.
+   n is a multiple of 8 (head_dim % 16 == 0). */
+static float dot_f16(const float *a, const uint16_t *b, uint32_t n) {
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
     uint32_t i = 0;
-    for (; i + 8 <= n; i += 8) {
-        _mm256_storeu_ps(out + i, _mm256_fmadd_ps(ww, _mm256_loadu_ps(v + i), _mm256_loadu_ps(out + i)));
+    for (; i + 16 <= n; i += 16) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i),
+                               _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(b + i))), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8),
+                               _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(b + i + 8))), acc1);
     }
-    for (; i < n; i++) {
-        out[i] += w * v[i];
+    for (; i < n; i += 8) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i),
+                               _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(b + i))), acc0);
+    }
+    return hsum8(_mm256_add_ps(acc0, acc1));
+}
+
+static void axpy_f16(float *out, float w, const uint16_t *v, uint32_t n) {
+    __m256 ww = _mm256_set1_ps(w);
+    for (uint32_t i = 0; i < n; i += 8) {
+        __m256 vv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(v + i)));
+        _mm256_storeu_ps(out + i, _mm256_fmadd_ps(ww, vv, _mm256_loadu_ps(out + i)));
+    }
+}
+
+static void to_f16(uint16_t *dst, const float *src, uint64_t n) {
+    for (uint64_t i = 0; i < n; i += 8) {
+        _mm_storeu_si128((__m128i *)(dst + i),
+                         _mm256_cvtps_ph(_mm256_loadu_ps(src + i), _MM_FROUND_TO_NEAREST_INT));
     }
 }
 
@@ -312,7 +333,11 @@ int llm_open(struct llm **out, const void *image, uint64_t size, uint32_t ctx_le
         return -1;
     }
     uint64_t kv_dim = (uint64_t)h->n_kv_heads * h->head_dim;
-    uint64_t per_pos = (uint64_t)h->n_layers * kv_dim * 2 * sizeof(float);
+    uint64_t per_pos = (uint64_t)h->n_layers * kv_dim * 2 * sizeof(uint16_t);
+    if (kv_dim > h->hidden_dim) {
+        *why = "model shape is not supported"; /* K, V scratch lives in hb, hb2 */
+        return -1;
+    }
     if (ctx_len == 0) {
         ctx_len = h->rope_len;
         while (ctx_len > 64 && per_pos * ctx_len > budget) {
@@ -407,8 +432,9 @@ static void forward_batch(struct llm *m, const uint32_t *ids, uint32_t n, uint32
     }
     for (uint32_t l = 0; l < h->n_layers; l++) {
         const struct llm_layer *L = &m->L[l];
-        float *kc = m->kcache + ((uint64_t)l * m->ctx + pos) * kv_dim;
-        float *vc = m->vcache + ((uint64_t)l * m->ctx + pos) * kv_dim;
+        /* K and V come out in floats (hb, hb2 are free until the
+           feed-forward), are normed and roped there, then stored as halves. */
+        float *kc = m->hb, *vc = m->hb2;
 
         for (uint32_t t = 0; t < n; t++) {
             rmsnorm(m->xb + (uint64_t)t * dim, m->x + (uint64_t)t * dim,
@@ -438,6 +464,8 @@ static void forward_batch(struct llm *m, const uint32_t *ids, uint32_t n, uint32
                 rope(kt + hh * hd, cs, sn, half);
             }
         }
+        to_f16(m->kcache + ((uint64_t)l * m->ctx + pos) * kv_dim, kc, (uint64_t)n * kv_dim);
+        to_f16(m->vcache + ((uint64_t)l * m->ctx + pos) * kv_dim, vc, (uint64_t)n * kv_dim);
 
         /* Causal attention: token t sees positions 0..pos+t. */
         for (uint32_t t = 0; t < n; t++) {
@@ -449,8 +477,8 @@ static void forward_batch(struct llm *m, const uint32_t *ids, uint32_t n, uint32
                 uint32_t kvh = hh / group;
                 float mx = -3.0e38f;
                 for (uint32_t s = 0; s <= p; s++) {
-                    const float *k = m->kcache + ((uint64_t)l * m->ctx + s) * kv_dim + kvh * hd;
-                    float a = dot_f32(qh, k, hd) * scale;
+                    const uint16_t *k = m->kcache + ((uint64_t)l * m->ctx + s) * kv_dim + kvh * hd;
+                    float a = dot_f16(qh, k, hd) * scale;
                     m->att[s] = a;
                     if (a > mx) {
                         mx = a;
@@ -470,8 +498,8 @@ static void forward_batch(struct llm *m, const uint32_t *ids, uint32_t n, uint32
                 }
                 float inv = 1.0f / sum;
                 for (uint32_t s = 0; s <= p; s++) {
-                    const float *v = m->vcache + ((uint64_t)l * m->ctx + s) * kv_dim + kvh * hd;
-                    axpy(o + hh * hd, m->att[s] * inv, v, hd);
+                    const uint16_t *v = m->vcache + ((uint64_t)l * m->ctx + s) * kv_dim + kvh * hd;
+                    axpy_f16(o + hh * hd, m->att[s] * inv, v, hd);
                 }
             }
             quantize_q8(o, q_dim, m->xq + (uint64_t)t * q_dim, m->xs + (uint64_t)t * (q_dim / 32));

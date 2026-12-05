@@ -166,10 +166,15 @@ static const char *vector_name(const struct guest_report *r) {
     return sandbox_vector_name(r->result.vector);
 }
 
+/* Set while describing a failure for the tool registry: a tool ends by
+   calling halt_guest and is fixed by redefining it, not by a line patch. */
+static int for_tool;
+
 static const char *hint(const struct guest_report *r) {
     const struct guest_result *g = &r->result;
     if (g->exit == GUEST_TIMEOUT) {
-        return "the program ran 2 seconds without calling vsync.";
+        return for_tool ? "the program never reached halt_guest; a loop does not end."
+                        : "the program ran 2 seconds without calling vsync.";
     }
     switch (g->vector) {
     case 14:
@@ -251,7 +256,9 @@ static void build_prompt(struct buf *b, const char *src, const struct guest_repo
         put(b, hint(r));
         put(b, "\n");
     }
-    if (r->line) {
+    if (for_tool) {
+        put(b, "fix the listing and call define_tool again.");
+    } else if (r->line) {
         put(b, "emit a replacement for line ");
         put_u(b, r->line, 0);
         put(b, ", nothing else.");
@@ -263,7 +270,9 @@ static void build_prompt(struct buf *b, const char *src, const struct guest_repo
 void repair_describe(const char *src, const struct guest_report *r, char *out, uint32_t cap) {
     struct buf b = {out, 0, cap};
     out[0] = 0;
+    for_tool = 1;
     build_prompt(&b, src, r);
+    for_tool = 0;
 }
 
 /* ------------------------------------------------------------ JSON out */

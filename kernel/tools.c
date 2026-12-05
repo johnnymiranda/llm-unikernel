@@ -245,7 +245,6 @@ static void define_tool(const struct json_val *args, struct out *o) {
         repair_describe(listing, &rep, why, sizeof why);
         put(o, "error: the tool was not defined.\n");
         put(o, why);
-        put(o, "\nfix the listing and call define_tool again.");
         return;
     }
     /* The model's own examples: every one must hold before the tool is kept,
@@ -346,7 +345,6 @@ static void run_user_tool(struct tool *t, const struct json_val *args, struct ou
     repair_describe(t->src, &rep, why, sizeof why);
     put(o, "error: the tool failed.\n");
     put(o, why);
-    put(o, "\nshow_tool and define_tool again to fix it.");
 }
 
 /* ------------------------------------------------------------ own source */

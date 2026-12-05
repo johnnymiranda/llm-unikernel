@@ -437,7 +437,7 @@ TOOL_CALLS = [
      r"(?s)error: the tool was not defined.*line 2: jmp nowhere.*unknown label 'nowhere'"),
     ('{"name": "define_tool", "arguments": {"name": "spin", "description": "x", '
      '"listing": "' + listing("start:", "    jmp start") + '"}}',
-     r"(?s)error: the tool was not defined.*2 seconds without calling vsync"),
+     r"(?s)error: the tool was not defined.*never reached halt_guest.*call define_tool again"),
     ('{"name": "define_tool", "arguments": {"name": "null", "description": "x", '
      '"listing": "' + listing("start:", "    mov rax, [rdi]", "    call halt_guest") + '"}}',
      r"(?s)error: the tool was not defined.*vector PF  cr2 0x0.*that address is null"),
