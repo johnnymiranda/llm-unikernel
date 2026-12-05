@@ -3,6 +3,7 @@
 
 import argparse
 import os
+import re
 import shutil
 import socket
 import struct
@@ -305,6 +306,119 @@ def machine_args(profile, tag):
     ]
 
 
+PADDLE = bytes((0x7D, 0xCE, 0xA0))
+# BOOT_TEST_PONG_SECONDS=60 is the roadmap's full run; CI uses less.
+PONG_SECONDS = float(os.environ.get("BOOT_TEST_PONG_SECONDS", "6"))
+
+
+def screendump(mon, path):
+    if os.path.exists(path):
+        os.remove(path)
+    mon_cmd(mon, f"screendump {path}")
+    for _ in range(50):
+        if os.path.exists(path) and os.path.getsize(path) > 0:
+            break
+        time.sleep(0.02)
+    time.sleep(0.1)
+    return read_ppm(path)
+
+
+def paddle_top(w, h, rgb, x=36):
+    for y in range(h):
+        i = (y * w + x) * 3
+        if rgb[i:i + 3] == PADDLE:
+            return y
+    return None
+
+
+def paddle_shot(mon, ppm):
+    """A screendump can land between pong erasing and redrawing a paddle;
+    take another until the paddle is in it."""
+    for _ in range(10):
+        w, h, rgb = screendump(mon, ppm)
+        y = paddle_top(w, h, rgb)
+        if y is not None:
+            return w, h, rgb, y
+        time.sleep(0.013)
+    return w, h, rgb, None
+
+
+# Each guest breaks one sandbox rule and must die with exactly this report:
+# the exit, then regexes over the report lines (vector, error code, CR2,
+# and the source line the fault maps back to).
+BAD_GUESTS = [
+    ("bad_wx", "fault", [r"vector PF  err 0x7 .*cr2 0x40000000", r"line 4: mov byte \[start\], 0x90"]),
+    ("bad_nx", "fault", [r"vector PF  err 0x15 .*cr2 0x40100000"]),
+    ("bad_kernel", "fault", [r"vector PF  err 0x5 .*cr2 0x100000\b", r"line 4: mov rax, \[rbx\]"]),
+    ("bad_fb", "fault", [r"vector PF  err 0x7 .*cr2 0x80000000", r"line 5: mov dword \[rbx\]"]),
+    ("bad_div", "fault", [r"vector DE  err 0x0", r"line 6: div rcx"]),
+    ("bad_loop", "timeout", [r"line [56]: (inc rcx|jmp spin)"]),
+    ("bad_stack", "fault", [r"vector PF  err 0x6 .*cr2 0x401ffff8", r"line [56]: (push rax|call recurse)"]),
+]
+
+
+def guest_checks(ser, mon, tag):
+    """Phase 4: run guests in ring 3 from the shell. rect must leave its
+    rectangle on screen; pong must answer the keyboard, run without a fault,
+    and quit cleanly."""
+    ppm = os.path.join(BUILD, f"guest-{tag}.ppm")
+    ser.sendall(b"run rect\r")
+    wait_for(ser, "guest-exit: press a key", 20)
+    w, h, rgb = screendump(mon, ppm)
+    amber = sum(1 for y in range(40, 64) for x in range(40, 120)
+                if rgb[(y * w + x) * 3:(y * w + x) * 3 + 3] == AMBER)
+    if amber != 80 * 24:
+        raise SystemExit(f"{tag}: rect drew {amber} amber pixels in its 80x24 box, want 1920")
+    write_png(os.path.join(BUILD, f"guest-rect-{tag}.png"), w, h, rgb)
+    mon_cmd(mon, "sendkey spc")
+    out = wait_for(ser, "llm-unikernel> ", 10).decode(errors="replace")
+    if "rect: halted after" not in out:
+        raise SystemExit(f"{tag}: rect did not halt cleanly:\n{out}")
+
+    ser.sendall(b"pong\r")
+    started = time.time()
+    time.sleep(1.5)
+    w, h, rgb, y0 = paddle_shot(mon, ppm)
+    for _ in range(6):
+        mon_cmd(mon, "sendkey w")
+        time.sleep(0.08)
+    time.sleep(0.6)
+    w, h, rgb, y1 = paddle_shot(mon, ppm)
+    write_png(os.path.join(BUILD, f"guest-pong-{tag}.png"), w, h, rgb)
+    if y0 is None or y1 is None or y1 > y0 - 48:
+        raise SystemExit(f"{tag}: pong's left paddle did not move up on w: top {y0} -> {y1}")
+    remaining = PONG_SECONDS - (time.time() - started)
+    if remaining > 0:
+        try:
+            early = wait_for(ser, "guest-exit", remaining)
+            raise SystemExit(f"{tag}: pong ended early:\n{early.decode(errors='replace')}")
+        except TimeoutError:
+            pass
+    mon_cmd(mon, "sendkey q")
+    wait_for(ser, "guest-exit: press a key", 10)
+    mon_cmd(mon, "sendkey spc")
+    out = wait_for(ser, "llm-unikernel> ", 10).decode(errors="replace")
+    m = re.search(r"pong: halted after (\d+) vsyncs, (\d+)\.(\d+) s", out)
+    if not m:
+        raise SystemExit(f"{tag}: pong did not halt cleanly:\n{out}")
+    vsyncs, secs = int(m.group(1)), int(m.group(2)) + int(m.group(3)) / 100
+    if secs < PONG_SECONDS * 0.8 or vsyncs < secs * 20:
+        raise SystemExit(f"{tag}: pong ran {secs:.2f} s with {vsyncs} vsyncs")
+
+    for name, exit_kind, patterns in BAD_GUESTS:
+        ser.sendall(f"run {name}\r".encode())
+        wait_for(ser, "guest-exit: press a key", 15)
+        mon_cmd(mon, "sendkey spc")
+        out = wait_for(ser, "llm-unikernel> ", 10).decode(errors="replace")
+        if f"{name}: {exit_kind} after" not in out:
+            raise SystemExit(f"{tag}: {name} should end in {exit_kind}:\n{out}")
+        for pat in patterns:
+            if not re.search(pat, out):
+                raise SystemExit(f"{tag}: {name} report does not match {pat!r}:\n{out}")
+    return (f"  rect ok, pong {secs:.1f} s {vsyncs} frames, paddle {y0}->{y1},"
+            f" {len(BAD_GUESTS)} sandbox violations caught")
+
+
 def boot(firmware, profile="qemu"):
     os.makedirs(BUILD, exist_ok=True)
     tag = firmware if profile == "qemu" else f"{firmware}-{profile}"
@@ -436,8 +550,6 @@ def boot(firmware, profile="qemu"):
 
         mon_cmd(mon, f"screendump {ppm_path}")
         time.sleep(0.2)
-        mon.sendall(b"quit\n")
-        proc.wait(timeout=10)
 
         with open(log_path, "w") as f:
             f.write(text)
@@ -476,12 +588,17 @@ def boot(firmware, profile="qemu"):
             write_png(png_path, w, h, rgb)
             raise SystemExit(f"{tag}: cursor bar left behind; bars at (row, col) {bars}; see {png_path}")
         write_png(png_path, w, h, rgb)
+        guest_note = ""
+        if profile == "qemu" and not MODULE_MIB:
+            guest_note = guest_checks(ser, mon, tag)
+        mon.sendall(b"quit\n")
+        proc.wait(timeout=10)
         timing = (f"  long mode at {times['llm-unikernel: long mode']:.2f}s,"
                   f" prompt at {prompt_at:.2f}s")
         if MODULE_MIB:
             load = times[LOAD_NEEDLES[1]] - times[LOAD_NEEDLES[0]]
             timing = f"  module {MODULE_MIB} MiB loaded by {LOADER} in {load:.1f}s," + timing[1:]
-        print(f"{tag} [{pick_accel()}]: ok  fb {w}x{h}{timing}  log {log_path}  png {png_path}")
+        print(f"{tag} [{pick_accel()}]: ok  fb {w}x{h}{timing}{guest_note}  log {log_path}  png {png_path}")
     finally:
         if proc.poll() is None:
             proc.kill()

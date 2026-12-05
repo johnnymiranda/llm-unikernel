@@ -1,7 +1,7 @@
 #include "hal.h"
 #include "x86.h"
 
-_Static_assert(sizeof(struct isr_frame) == 20 * 8, "isr frame size");
+_Static_assert(sizeof(struct isr_frame) == 22 * 8, "isr frame size");
 
 struct idt_entry {
     uint16_t off0;
@@ -17,12 +17,12 @@ static struct idt_entry idt[256];
 
 extern void *isr_stub_table[256];
 
-static void set_gate(int vec, void *handler) {
+static void set_gate(int vec, void *handler, int dpl) {
     uint64_t off = (uint64_t)handler;
     idt[vec].off0 = (uint16_t)off;
     idt[vec].sel = 0x08;
     idt[vec].ist = 0;
-    idt[vec].type = 0x8E;
+    idt[vec].type = (uint8_t)(0x8E | (dpl << 5));
     idt[vec].off1 = (uint16_t)(off >> 16);
     idt[vec].off2 = (uint32_t)(off >> 32);
     idt[vec].zero = 0;
@@ -30,7 +30,8 @@ static void set_gate(int vec, void *handler) {
 
 void idt_init(void) {
     for (int i = 0; i < 256; i++) {
-        set_gate(i, isr_stub_table[i]);
+        /* Only int 0x80 is callable from ring 3. */
+        set_gate(i, isr_stub_table[i], i == 0x80 ? 3 : 0);
     }
     struct {
         uint16_t limit;
@@ -66,7 +67,15 @@ void isr_dispatch(struct isr_frame *frame) {
     if (frame->vec == VEC_APIC_TIMER) {
         timer_ticks++;
         apic_eoi();
+        sandbox_tick(frame);
         return;
+    }
+    if (frame->vec == 0x80) {
+        sandbox_trap(frame);
+        return;
+    }
+    if (frame->vec < 32 && (frame->cs & 3) == 3) {
+        sandbox_trap(frame); /* does not return while a guest runs */
     }
     if (frame->vec == VEC_APIC_SPURIOUS) {
         return; /* no EOI for a spurious vector */
@@ -81,8 +90,18 @@ void isr_dispatch(struct isr_frame *frame) {
         }
         if (irq == 0) {
             timer_ticks++;
-        } else if (irq == 1) {
-            ps2_push_scancode(inb(0x60));
+            pic_eoi(irq);
+            sandbox_tick(frame);
+            return;
+        }
+        if (irq == 1) {
+            uint8_t sc = inb(0x60);
+            ps2_push_scancode(sc);
+            pic_eoi(irq);
+            if (sc == 0x01) { /* Esc */
+                sandbox_stop_request(frame);
+            }
+            return;
         }
         pic_eoi(irq);
         return;

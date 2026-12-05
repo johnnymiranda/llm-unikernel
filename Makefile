@@ -41,17 +41,24 @@ C_SRCS := \
 	kernel/font.c \
 	kernel/mem.c \
 	kernel/asm.c \
+	kernel/guest.c \
 	arch/$(ARCH)/multiboot.c \
 	arch/$(ARCH)/paging.c \
 	arch/$(ARCH)/hal.c \
 	arch/$(ARCH)/serial.c \
 	arch/$(ARCH)/irq.c \
 	arch/$(ARCH)/apic.c \
+	arch/$(ARCH)/sandbox.c \
 	arch/$(ARCH)/idt.c \
 	arch/$(ARCH)/ps2.c
 
-C_OBJS := $(patsubst %.c,$(BUILD)/%.o,$(C_SRCS))
-ASM_OBJS := $(BUILD)/arch/$(ARCH)/boot.o $(BUILD)/arch/$(ARCH)/idt_asm.o
+# Guest listings, embedded as C strings (the shell's progs and run).
+GUEST_SRCS := $(sort $(wildcard guest/*.s))
+GUEST_C := $(BUILD)/gen/guest_progs.c
+
+C_OBJS := $(patsubst %.c,$(BUILD)/%.o,$(C_SRCS)) $(BUILD)/gen/guest_progs.o
+ASM_OBJS := $(BUILD)/arch/$(ARCH)/boot.o $(BUILD)/arch/$(ARCH)/idt_asm.o \
+	$(BUILD)/arch/$(ARCH)/sandbox_asm.o
 OBJS := $(ASM_OBJS) $(C_OBJS)
 DEPS := $(C_OBJS:.o=.d)
 
@@ -101,6 +108,16 @@ $(ELF): $(OBJS) arch/$(ARCH)/linker.ld
 	grub-file --is-x86-multiboot2 $@
 
 $(BUILD)/arch/$(ARCH)/boot.o: arch/$(ARCH)/boot.asm
+	@mkdir -p $(dir $@)
+	$(NASM) -f elf64 -o $@ $<
+
+$(GUEST_C): $(GUEST_SRCS) scripts/embed_guest.py
+	python3 scripts/embed_guest.py $@ $(GUEST_SRCS)
+
+$(BUILD)/gen/guest_progs.o: $(GUEST_C)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/arch/$(ARCH)/sandbox_asm.o: arch/$(ARCH)/sandbox_asm.asm
 	@mkdir -p $(dir $@)
 	$(NASM) -f elf64 -o $@ $<
 

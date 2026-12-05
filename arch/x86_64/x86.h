@@ -39,11 +39,18 @@ static inline void wrmsr(uint32_t msr, uint64_t v) {
     __asm__ volatile("wrmsr" : : "c"(msr), "a"((uint32_t)v), "d"((uint32_t)(v >> 32)));
 }
 
+/* The stub's pushes, then the CPU's. In long mode the CPU always pushes
+   SS:RSP, so rsp and ss are valid for every trap. */
 struct isr_frame {
     uint64_t r15, r14, r13, r12, r11, r10, r9, r8;
     uint64_t rdi, rsi, rbp, rbx, rdx, rcx, rax;
-    uint64_t vec, err, rip, cs, rflags;
+    uint64_t vec, err, rip, cs, rflags, rsp, ss;
 };
+
+void gdt_init(void);
+void sandbox_trap(struct isr_frame *f);
+void sandbox_tick(struct isr_frame *f);
+void sandbox_stop_request(struct isr_frame *f);
 
 void isr_dispatch(struct isr_frame *frame);
 

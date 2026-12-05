@@ -10,6 +10,7 @@ void hal_serial_putc(char c) {
 }
 
 void hal_interrupts_init(void) {
+    gdt_init();
     idt_init();
     ps2_init();
     irq_init();

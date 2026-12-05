@@ -23,6 +23,7 @@ static int ready;
 static char cells[CON_ROWS][CON_COLS];
 static uint32_t cell_fg[CON_ROWS][CON_COLS];
 static int cursor_phase = -1;
+static const char *status_text = "  phase 4   no model";
 /* Cell the blinking cursor bar is painted on, or -1. Output moves col/row
    without repainting that cell, so every write erases the bar first;
    otherwise a newline or backspace leaves a stray bar behind. */
@@ -114,7 +115,7 @@ static void paint_status(void) {
     for (int i = 0; left[i]; i++, x += CELL_W) {
         draw_glyph(x, 10, (unsigned char)left[i], pack(COL_AMBER), packed_bar);
     }
-    const char *mid = "  phase 1   no model";
+    const char *mid = status_text;
     for (int i = 0; mid[i]; i++, x += CELL_W) {
         draw_glyph(x, 10, (unsigned char)mid[i], pack(COL_DIM), packed_bar);
     }
@@ -142,6 +143,55 @@ static void scroll(void) {
     }
     row = rows - 1;
     redraw_all();
+}
+
+void console_fill_px(int64_t x, int64_t y, int64_t w, int64_t h, uint32_t rgb) {
+    if (!ready || w <= 0 || h <= 0) {
+        return;
+    }
+    int64_t x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+    int64_t x1 = x + w, y1 = y + h;
+    if (x1 > (int64_t)fb->width) {
+        x1 = fb->width;
+    }
+    if (y1 > (int64_t)fb->height) {
+        y1 = fb->height;
+    }
+    if (x0 >= x1 || y0 >= y1) {
+        return;
+    }
+    uint32_t packed = pack(rgb & 0xFFFFFFu);
+    for (int64_t yy = y0; yy < y1; yy++) {
+        uint32_t *row = (uint32_t *)(fbmem + (uint64_t)yy * fb->pitch);
+        for (int64_t xx = x0; xx < x1; xx++) {
+            row[xx] = packed;
+        }
+    }
+}
+
+uint32_t console_fb_width(void) {
+    return ready ? fb->width : 0;
+}
+
+uint32_t console_fb_height(void) {
+    return ready ? fb->height : 0;
+}
+
+void console_refresh(void) {
+    if (!ready) {
+        return;
+    }
+    fill_rect(0, 0, (int)fb->width, (int)fb->height, packed_bg);
+    paint_status();
+    redraw_all();
+    cursor_phase = -1;
+    cursor_r = -1;
+    cursor_c = -1;
+}
+
+void console_status(const char *text) {
+    status_text = text;
+    paint_status();
 }
 
 void console_init(const struct boot_info *info) {

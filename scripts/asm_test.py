@@ -256,9 +256,11 @@ def to_nasm_program(text):
 
 def test_programs(tmp, update):
     bad = 0
-    names = sorted(f[:-2] for f in os.listdir(TESTS) if f.endswith(".s"))
-    for name in names:
-        path = os.path.join(TESTS, name + ".s")
+    # tests/asm/*.s, plus the kernel's built-in guest listings as guest-*.
+    progs = [(f[:-2], os.path.join(TESTS, f)) for f in os.listdir(TESTS) if f.endswith(".s")]
+    gdir = os.path.join(ROOT, "guest")
+    progs += [("guest-" + f[:-2], os.path.join(gdir, f)) for f in os.listdir(gdir) if f.endswith(".s")]
+    for name, path in sorted(progs):
         ours = asmc(path, "--scan")
         if ours["err"]:
             print(f"{name}: our assembler failed: {ours['err']}")
@@ -278,7 +280,11 @@ def test_programs(tmp, update):
             continue
         golden = os.path.join(TESTS, name + ".hex")
         record = f"code {ours['code']}\ndata {ours['data']}\nentry {ours['entry']:#x}\n"
-        if update or not os.path.exists(golden):
+        if not update and not os.path.exists(golden):
+            print(f"{name}: no {os.path.relpath(golden, ROOT)}; run scripts/asm_test.py --update")
+            bad += 1
+            continue
+        if update:
             with open(golden, "w") as f:
                 f.write(record)
             print(f"{name}: wrote {os.path.relpath(golden, ROOT)}")

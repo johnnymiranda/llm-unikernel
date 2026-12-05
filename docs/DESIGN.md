@@ -2,7 +2,7 @@
 
 A diskless x86-64 kernel that boots to a framebuffer prompt. The end state is a small model, running on the CPU inside that kernel, writing x86-64 assembly against a fixed app ABI. An in-kernel assembler turns the text into bytes, a ring-3 W^X sandbox runs it, and a fault is handed back to the model as a short patch. Playable Doom is the last milestone, and it is a staged Doom-like with original maps, not one generated listing and not id's game.
 
-Phases 1 and 2 are in the image: the boot scaffold, a native UEFI entry beside the GRUB one, a page allocator, and the local APIC timer. `make iso` builds the GRUB image, `make efi-img` the native one. Inference, the assembler, and the sandbox are specified here and are not in the binary yet.
+Phases 1 to 4 are in the image: the boot scaffold, a native UEFI entry beside the GRUB one, a page allocator, the local APIC timer, the assembler, and the ring-3 sandbox running a hand-written Pong. `make iso` builds the GRUB image, `make efi-img` the native one. Inference is specified here and is not in the binary yet.
 
 ## Language
 
@@ -169,6 +169,27 @@ Transition: assemble into the data pages (they are not executable), run the forb
 
 `EFER.NXE` is set before any of those PTEs exist. Phase 1 leaves it clear on purpose.
 
+As built (`arch/x86_64/sandbox.c`, `sandbox_asm.asm`, `kernel/guest.c`):
+
+- A GDT in C replaces the boot one: kernel code and data at `0x08`/`0x10`, user data and code at `0x18`/`0x20` (DPL 3), and a 64-bit TSS whose `RSP0` is a dedicated 16 KiB trap stack. The TSS has no I/O bitmap, so every port faults in ring 3. Only vector `0x80` has a DPL-3 gate. `EFER.NXE` is set at boot, and SMEP and SMAP when the CPU has them.
+- The window is mapped only while a guest runs. The first two 2 MiB PDEs of the gigabyte at `0x40000000` switch to two 4 KiB page tables (code and data; stack and trampolines), and `U/S` is set on the PML4 and PDPT entries that lead there. On exit the identity PDEs come back. The kernel's own 2 MiB PDEs never carry `U/S`, so the identity map stays supervisor-only and the guest has no alias to kernel memory. Frames come from the page allocator and are filled through the kernel's supervisor alias; the guest's view of a frame is never writable and executable at once. Unused code bytes are `0xCC`.
+- `sandbox_enter` saves the kernel's callee-saved registers and `RSP`, zeroes every general register, and `iretq`s to `start` with `IF` set. A trap that ends the guest calls `sandbox_leave`, which drops the trap frame and returns from `sandbox_enter` with the exit reason, like `longjmp`. Exits: `halt_guest`, a fault (vector, error code, `CR2`, `RIP`, and the source line from the line table), the 2-second no-`vsync` watchdog (checked on timer ticks that land in ring 3), or Esc.
+- `vsync` waits for the next 100 Hz tick with interrupts on, so a game runs at up to 100 frames per second.
+
+`run NAME` in the shell assembles one of `guest/*.s` (embedded at build time) and runs it; `pong` runs `guest/pong.s`. The guest's picture stays up until a key is pressed. The boot test proves the policy rather than trusting it. Each `guest/bad_*.s` breaks one rule, and must die with exactly the expected report:
+
+| Program | Breaks | Report |
+| --- | --- | --- |
+| `bad_wx` | writes its own code | `#PF` err `0x7`, `cr2 0x40000000`, line 4 |
+| `bad_nx` | jumps into its data | `#PF` err `0x15` (instruction fetch), `cr2 0x40100000` |
+| `bad_kernel` | reads `0x100000` through the identity map | `#PF` err `0x5`, `cr2 0x100000`, line 4 |
+| `bad_fb` | writes the framebuffer directly | `#PF` err `0x7`, line 5 |
+| `bad_div` | divides by zero | `#DE`, line 6 |
+| `bad_loop` | spins without `vsync` | timeout after 2 s, on the loop's line |
+| `bad_stack` | recurses past 64 KiB | `#PF` err `0x6`, `cr2 0x401ffff8` |
+
+Pong is the `run_ok` oracle: the test checks that `w` moves the left paddle up (by screendump, not by trusting the guest), that it runs without a fault, and that `q` halts it. With `BOOT_TEST_PONG_SECONDS=60` under KVM: 60.1 s, 6,007 frames, no fault.
+
 ## App ABI
 
 System V. Integer arguments in `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`. Return in `rax`. These numbers are the `int 0x80` service ids. They are stable, because the training set will hard-code the names.
@@ -226,7 +247,7 @@ The corpus is original programs written against the ABI. It is not id's source a
 1. **Boot scaffold.** Done. Hybrid BIOS/UEFI ISO, long mode, framebuffer console, PS/2 and serial, prompt. `arch/x86_64` behind `hal.h`. Identity map plus `arch_map_physical`.
 2. **Boot protocol and memory.** Done. A native UEFI entry that fills `boot_info` from GOP and the EFI memory map and calls `kernel_main`. Page allocator. Load a Multiboot module and print its size. APIC timer behind `hal_ticks`. The 8259 path stays for GRUB-on-BIOS until nothing uses it. The AP trampoline page at `0x8000` stays reserved.
 3. **Host assembler.** Done. The dialect above, golden bytes for the seed programs, the forbidden-encoding scan. No kernel changes required to land this.
-4. **Ring-3 sandbox.** The windows, the TSS, the trampoline, `iretq`. A hand-written Pong runs for 60 seconds, paddles answer the keyboard, the ball is not a fault. This is the `run_ok` oracle. The model is not involved.
+4. **Ring-3 sandbox.** Done. The windows, the TSS, the trampoline, `iretq`. A hand-written Pong runs for 60 seconds, paddles answer the keyboard, the ball is not a fault. This is the `run_ok` oracle. The model is not involved.
 5. **Repair loop.** Scripted patches, not a model. Faults print the line and `CR2`, the listing is reassembled, the cap is enforced. This is what emits real repair pairs.
 6. **CPU inference.** Qwen3-0.6B Q8_0, one core, AVX2, the flat image from the packer, loaded as a module if GRUB can hold it. Token stream on the console. No games yet.
 7. **Fine-tune.** `docs/TRAINING.md`. The oracle is phase 3 plus phase 4, and the repair pairs are phase 5. Do this before asking the base model to write Pong.

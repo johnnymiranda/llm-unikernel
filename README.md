@@ -29,7 +29,7 @@ make test-native  # boots it on OVMF
 
 `make run` uses a window when `DISPLAY` is set, and `-display none` otherwise. The serial console still works headless: the prompt is `llm-unikernel>`. Copy `local.mk.example` to `local.mk` for a local QEMU override (`-enable-kvm`, memory, a gtk display). `local.mk` is gitignored.
 
-The shell understands `help`, `status`, `mem`, `clear`, `echo`, `reboot`, and `halt`. Input is PS/2 scancode set 1 and COM1 at 115200 8n1.
+The shell understands `help`, `status`, `mem`, `progs`, `run NAME`, `pong`, `clear`, `echo`, `reboot`, and `halt`. `pong` is a hand-written guest in `guest/pong.s`, assembled by the kernel and run in ring 3: `w`/`s` move the left paddle, `q` quits, Esc stops any guest. Input is PS/2 scancode set 1 and COM1 at 115200 8n1.
 
 Phase 1 does not load a model. The ISO is a few megabytes of GRUB plus a kernel of a few tens of kilobytes.
 
