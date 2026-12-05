@@ -57,11 +57,27 @@ def encode(tok, row, max_len):
     post = assistant + "<|im_end|>"
     a = tok(pre)
     b = tok(post)
+    # The tail is where a game calls vsync. Clipping it trains a prefix that
+    # never reaches a frame. The log prints how many rows were cut.
+    clipped = len(a) + len(b) > max_len
     ids = (a + b)[:max_len]
     labels = ([-100] * len(a) + b)[:max_len]
     if not any(x != -100 for x in labels):
         return None
-    return ids, labels
+    return ids, labels, clipped
+
+
+def window(rows, tok, max_len):
+    data = []
+    clipped = 0
+    for row in rows:
+        encoded = encode(tok, row, max_len)
+        if not encoded:
+            continue
+        ids, labels, was = encoded
+        data.append((ids, labels))
+        clipped += int(was)
+    return data, clipped
 
 
 def build_tiny(torch):
@@ -126,7 +142,7 @@ def main():
 
         # The shared prefix is a few hundred bytes. A 256 cap would drop every
         # program row and train only on the short repair lines.
-        data = [e for e in (encode(tok, r, min(a.max_len, 1024)) for r in rows) if e]
+        data, clipped = window(rows, tok, min(a.max_len, 1024))
         steps = 1
         lr = 1e-4
         accum = 1
@@ -148,7 +164,7 @@ def main():
         model.to(dev)
         model.gradient_checkpointing_enable()
         model.config.use_cache = False
-        data = [e for e in (encode(tok, r, a.max_len) for r in rows) if e]
+        data, clipped = window(rows, tok, a.max_len)
         steps = max(1, math.ceil(len(data) * a.epochs))
         lr = a.lr
         accum = a.accum
@@ -156,7 +172,7 @@ def main():
     if not data:
         raise SystemExit("every row was empty after tokenization")
     trained = sum(sum(1 for x in lab if x != -100) for _, lab in data)
-    print(f"{len(rows)} records, {len(data)} fit in the window, "
+    print(f"{len(rows)} records, {len(data)} fit in the window, {clipped} clipped, "
           f"{sum(len(i) for i, _ in data)} tokens, {trained} trained, {dev}",
           flush=True)
 

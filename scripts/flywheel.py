@@ -49,6 +49,8 @@ def load_seed(spec):
         "prompts": list(spec["prompts"]),
         "spec": dict(spec.get("spec") or {}),
         "origin": "seed",
+        "copies": int(spec.get("copies") or 1),
+        "curriculum": bool(spec.get("curriculum")),
     }
 
 
@@ -74,15 +76,49 @@ def _colors(src):
     return found
 
 
+def _variant(prog, ident, src, prompts, spec=None):
+    row = {**prog, "id": ident, "source": src, "prompts": prompts,
+           "origin": "mutation", "copies": 1}
+    if spec is not None:
+        row["spec"] = spec
+    return row
+
+
 def mutate(prog, rng, n):
-    """Color, speed, and key variants. Held-out colors and i/k/x are never written."""
-    out = []
+    """Color, speed, and key variants. Held-out colors and i/k/x are never written.
+
+    Key retargets come first. A paddle listing has several color equs, and a
+    small budget used to be spent on those before any key triple was emitted,
+    so the model only ever saw w/s/q.
+    """
+    del rng  # the variants are deterministic; the caller owns the shuffle
     banned = {0x2244AA, 0x10C040, 0xE23B2F, 0x3DDC97, 0xF4E409}
     colors = _colors(prog["source"])
     palette = [c for c in catalog.PALETTE if c not in banned]
+    keys, speeds, recolors, shifts = [], [], [], []
+    if "'w'" in prog["source"] and "'s'" in prog["source"] and "'q'" in prog["source"]:
+        for up, down, quit in catalog.KEYSETS:
+            src = (prog["source"].replace("'w'", f"'{up}'", 1)
+                   .replace("'s'", f"'{down}'", 1)
+                   .replace("'q'", f"'{quit}'", 1))
+            spec = dict(prog["spec"])
+            spec.update(up=up, down=down, quit=quit)
+            prompts = [
+                f"Left paddle answers {up} and {down}, the right paddle follows the ball, {quit} quits."
+            ]
+            keys.append(_variant(prog, f"{prog['id']}.keys{up}{down}", src, prompts, spec))
+    for name, delta in (("PAD_STEP", 4), ("AI_STEP", 2)):
+        pat = re.compile(rf"^(\s*{name}\s+equ\s+)(\d+)\s*$", re.M)
+        m = pat.search(prog["source"])
+        if not m:
+            continue
+        cur = int(m.group(2))
+        src = pat.sub(rf"\g<1>{cur + delta}", prog["source"], count=1)
+        prompts = [p + f" Step {name} is {cur + delta}." for p in prog["prompts"][:1]]
+        speeds.append(_variant(prog, f"{prog['id']}.{name.lower()}", src, prompts))
     # Immediates written as 0xRRGGBB rather than equ. One replacement.
     imm = re.search(r"\b(0x[0-9A-Fa-f]{6})\b", prog["source"])
-    if imm and not colors and len(out) < n:
+    if imm and not colors:
         val = int(imm.group(1), 16)
         nxt = palette[(palette.index(val) + 3) % len(palette)] if val in palette else palette[0]
         if nxt != val and nxt not in banned:
@@ -96,11 +132,8 @@ def mutate(prog, rng, n):
                            f"at x={spec['x']}, y={spec['y']} and stop."]
             else:
                 prompts = [re.sub(imm.group(1), mhex(nxt), p, flags=re.I) for p in prog["prompts"]]
-            out.append({**prog, "id": f"{prog['id']}.imm", "source": src, "spec": spec,
-                        "prompts": prompts, "origin": "mutation"})
+            recolors.append(_variant(prog, f"{prog['id']}.imm", src, prompts, spec))
     for i, (name, val, raw) in enumerate(colors):
-        if len(out) >= n:
-            break
         nxt = palette[(palette.index(val) + 1 + i) % len(palette)] if val in palette else palette[i % len(palette)]
         if nxt == val:
             continue
@@ -110,33 +143,9 @@ def mutate(prog, rng, n):
             if v == val:
                 spec[k] = nxt
         prompts = [re.sub(mhex(val), mhex(nxt), p, flags=re.I) for p in prog["prompts"]]
-        out.append({**prog, "id": f"{prog['id']}.c{i}", "source": src, "spec": spec,
-                    "prompts": prompts, "origin": "mutation"})
-    # Speeds: equ names that look like a step, and a ball_dx immediate.
-    for name, delta in (("PAD_STEP", 4), ("AI_STEP", 2)):
-        pat = re.compile(rf"^(\s*{name}\s+equ\s+)(\d+)\s*$", re.M)
-        m = pat.search(prog["source"])
-        if not m or len(out) >= n:
-            continue
-        cur = int(m.group(2))
-        src = pat.sub(rf"\g<1>{cur + delta}", prog["source"], count=1)
-        out.append({**prog, "id": f"{prog['id']}.{name.lower()}", "source": src,
-                    "prompts": [p + f" Step {name} is {cur + delta}." for p in prog["prompts"][:1]],
-                    "origin": "mutation"})
-    if "'w'" in prog["source"] and "'s'" in prog["source"] and "'q'" in prog["source"]:
-        for up, down, quit in catalog.KEYSETS:
-            if len(out) >= n:
-                break
-            src = prog["source"].replace("'w'", f"'{up}'", 1).replace("'s'", f"'{down}'", 1).replace("'q'", f"'{quit}'", 1)
-            spec = dict(prog["spec"])
-            spec.update(up=up, down=down, quit=quit)
-            prompts = [
-                f"Left paddle answers {up} and {down}, the right paddle follows the ball, {quit} quits."
-            ]
-            out.append({**prog, "id": f"{prog['id']}.keys{up}{down}", "source": src, "spec": spec,
-                        "prompts": prompts, "origin": "mutation"})
+        recolors.append(_variant(prog, f"{prog['id']}.c{i}", src, prompts, spec))
     # A still rectangle shifted 100 pixels right, prompt updated.
-    if prog["kind"] == "rect" and "spec" in prog and prog["spec"].get("w"):
+    if prog["kind"] == "rect" and prog["spec"].get("w"):
         spec = dict(prog["spec"])
         if spec["x"] + 100 + spec["w"] < 900:
             src = shift_imm(prog["source"], "rdi", spec["x"], spec["x"] + 100)
@@ -147,9 +156,8 @@ def mutate(prog, rng, n):
                     f"Draw a {spec['w']} by {spec['h']} block of color {col} at "
                     f"x={spec['x']}, y={spec['y']} and stop."
                 ]
-                out.append({**prog, "id": f"{prog['id']}.shift", "source": src, "spec": spec,
-                            "prompts": prompts, "origin": "mutation"})
-    return out[:n]
+                shifts.append(_variant(prog, f"{prog['id']}.shift", src, prompts, spec))
+    return (keys + speeds + recolors + shifts)[:n]
 
 
 def mhex(v):
@@ -173,6 +181,16 @@ def oracle_qemu(vm, prog):
         if rep["run_ok"] or rep["exit"] != "asm" or attempt == 1:
             return rep["run_ok"], rep
     return False, rep
+
+
+def sample_prompts(programs, rng, n):
+    """Curriculum prompts first, then the rest, each group shuffled."""
+    first, rest = [], []
+    for prog in programs:
+        (first if prog.get("curriculum") else rest).extend(prog["prompts"])
+    rng.shuffle(first)
+    rng.shuffle(rest)
+    return (first + rest)[:n]
 
 
 def sample_model(bin_path, prompts, n_tok, temp_milli):
@@ -234,7 +252,8 @@ def corpus_parts(records):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--no-qemu", action="store_true", help="assemble filter only, no sandbox")
-    p.add_argument("--max-mutations", type=int, default=4, help="mutations kept per seed before the oracle")
+    p.add_argument("--max-mutations", type=int, default=6,
+                   help="mutations kept per seed before the oracle; key retargets are first")
     p.add_argument("--model-bin", help="packed model image for temperature samples")
     p.add_argument("--sample-prompts", type=int, default=4)
     p.add_argument("--sample-tokens", type=int, default=80)
@@ -283,25 +302,24 @@ def main():
 
     records = []
     for prog in kept:
-        for prompt in prog["prompts"]:
-            records.append({
-                "kind": "program",
-                "prompt": prompt,
-                "program": prog["source"],
-                "source": prog["origin"],
-                "id": prog["id"],
-                "task_kind": prog["kind"],
-            })
+        # Copies apply to the hand-written seed only. Mutations stay once.
+        copies = int(prog.get("copies") or 1) if prog.get("origin") == "seed" else 1
+        for _ in range(copies):
+            for prompt in prog["prompts"]:
+                records.append({
+                    "kind": "program",
+                    "prompt": prompt,
+                    "program": prog["source"],
+                    "source": prog["origin"],
+                    "id": prog["id"],
+                    "task_kind": prog["kind"],
+                })
 
     sample_kept = sample_drop = 0
     sample_note = "no model bin; sample stage skipped"
     if a.model_bin:
         sample_note = "ran"
-        prompts = []
-        for prog in programs:
-            prompts.extend(prog["prompts"])
-        rng.shuffle(prompts)
-        prompts = prompts[:a.sample_prompts]
+        prompts = sample_prompts(programs, rng, a.sample_prompts)
         rows = sample_model(a.model_bin, prompts, a.sample_tokens, a.temp_milli)
         from guest_vm import GuestVM
         vm = GuestVM(ISO) if not a.no_qemu else None

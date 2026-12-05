@@ -10,6 +10,6 @@ uv run python train_sft.py --smoke --data out/sft.jsonl --out out/smoke-hf
 uv run python train_sft.py --base Qwen/Qwen3-0.6B --data out/sft.jsonl --out out/qwen3-0.6b
 ```
 
-The second command is the full fine-tune and it will not start without CUDA. `../scripts/gpu_train.sh` is the whole path from the corpus through the holdout eval. `train_agent.py` is the LoRA ablation on tool transcripts.
+The second command is the full fine-tune and it will not start without CUDA. `../scripts/gpu_train.sh` is the whole path from the corpus through the holdout eval. If `out/qwen3-0.6b.bin` is already there, that script is round 2 and continues from it. `train_agent.py` is the LoRA ablation on tool transcripts.
 
 Held-out prompts live in `holdout.py`. They are not training text. The flywheel and `scripts/eval_holdout.py` both print the overlap check.

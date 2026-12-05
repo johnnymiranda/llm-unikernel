@@ -6,9 +6,12 @@
     python3 training/export_q8.py --hf /path/to/Qwen3-0.6B --out tuned.gguf --vocab hf
 
 --vocab synthetic is the 271-token stand-in pack_model's random model uses.
-Real Qwen weights need --vocab hf (vocab.json and merges.txt next to the
-weights). If that tokenizer is missing, the script says so and names the
-llama.cpp converter, which is the other supported path.
+Real Qwen weights need --vocab hf. transformers 5 writes tokenizer.json
+only: the BPE vocab, the merges, and the added chat tokens (<|im_start|>
+and the rest). Those added ids are rows of the embedding. Leave them out
+and the packed header's special-token id is all-ones, which faults in
+embed_row. vocab.json plus merges.txt still work when tokenizer.json is
+absent. If neither pair is there, the script names the llama.cpp converter.
 
 Matrices are GGML Q8_0 (fp16 scale, 32 int8s), the same rounding as
 tools/pack_model.py. Norms stay f32. No untied output head.
@@ -126,23 +129,77 @@ def load_hf_weights(path):
     return shape, mapped
 
 
+def _read_json(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _merge_line(item):
+    if isinstance(item, str):
+        return item
+    if isinstance(item, (list, tuple)) and len(item) == 2:
+        return f"{item[0]} {item[1]}"
+    return None
+
+
 def load_hf_vocab(path, n):
+    """Token strings, GGML types, and BPE merges for an HF checkpoint.
+
+    Chat tokens often exist only in tokenizer.json's added_tokens, not in
+    vocab.json. They have to land on those ids. special:true (and the chat
+    tokens this kernel splices in) are control tokens, type 3. Other added
+    tokens stay normal, type 1, so a user token is not treated as control.
+    """
     vpath = os.path.join(path, "vocab.json")
     mpath = os.path.join(path, "merges.txt")
-    if not (os.path.exists(vpath) and os.path.exists(mpath)):
+    tjson = os.path.join(path, "tokenizer.json")
+    vocab, merges = None, None
+    added, added_special = {}, set()
+    if os.path.exists(tjson):
+        tj = _read_json(tjson)
+        for t in tj.get("added_tokens") or []:
+            content, tid = t.get("content"), t.get("id")
+            if not isinstance(content, str) or tid is None:
+                continue
+            added[content] = int(tid)
+            if t.get("special"):
+                added_special.add(content)
+        model = tj.get("model") or {}
+        if model.get("type") == "BPE" and isinstance(model.get("vocab"), dict):
+            vocab = model["vocab"]
+            merges = []
+            for item in model.get("merges") or []:
+                line = _merge_line(item)
+                if line:
+                    merges.append(line)
+    if vocab is None and os.path.exists(vpath) and os.path.exists(mpath):
+        vocab = _read_json(vpath)
+        merges = []
+        with open(mpath, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    merges.append(line)
+    if vocab is None:
         raise SystemExit(
-            "this checkpoint has no vocab.json and merges.txt. "
+            "this checkpoint has no tokenizer.json and no vocab.json plus merges.txt. "
             "Export with llama.cpp instead:\n"
             "  python convert_hf_to_gguf.py " + path + " --outtype q8_0 --outfile tuned.gguf")
-    vocab = json.load(open(vpath))
-    size = max(vocab.values()) + 1
+    # added_tokens win on a shared id. A base string must not paint over them.
+    base = {str(k): int(v) for k, v in vocab.items() if str(k) not in added}
+    ids = list(base.values()) + list(added.values())
+    if not ids:
+        raise SystemExit(f"no tokens in {path}")
+    size = max(ids) + 1
     tokens = [f"<extra_{i}>" for i in range(size)]
-    for tok, i in vocab.items():
+    for tok, i in base.items():
+        tokens[i] = tok
+    for tok, i in added.items():
         tokens[i] = tok
     specials = {"<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>"}
     tcfg = os.path.join(path, "tokenizer_config.json")
     if os.path.exists(tcfg):
-        tc = json.load(open(tcfg))
+        tc = _read_json(tcfg)
         for key in ("bos_token", "eos_token", "unk_token", "pad_token"):
             v = tc.get(key)
             if isinstance(v, dict):
@@ -151,12 +208,8 @@ def load_hf_vocab(path, n):
                 specials.add(v)
         for s in tc.get("additional_special_tokens") or []:
             specials.add(s if isinstance(s, str) else s.get("content", ""))
+    specials.update(added_special)
     types = [3 if t in specials else 1 for t in tokens]
-    merges = []
-    for line in open(mpath):
-        line = line.strip()
-        if line and not line.startswith("#"):
-            merges.append(line)
     return fit_vocab(tokens, types, n), merges
 
 

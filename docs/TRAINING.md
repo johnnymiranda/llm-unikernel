@@ -92,8 +92,44 @@ The pipeline:
 
 1. `python3 scripts/flywheel.py` writes `training/out/sft.jsonl`. Seeds, mutations, temperature samples (when `--model-bin` is a packed image), and fixed repair pairs. A row is kept only when the host assembler accepts it and the sandbox halts cleanly or reaches the frame cap. The script prints a 5-word gram and verbatim-phrase check against `training/holdout.py` and exits non-zero on a hit.
 2. `uv run --project training python training/train_sft.py --base Qwen/Qwen3-0.6B --data training/out/sft.jsonl --out training/out/qwen3-0.6b` is the full fine-tune. It refuses to start on CPU. `--smoke` is a one-step tiny Qwen3 used to prove the pipeline, not a checkpoint to boot.
-3. `python3 training/export_q8.py --hf training/out/qwen3-0.6b --out training/out/qwen3-0.6b-q8.gguf --vocab hf` writes Q8_0. `llama.cpp`'s `convert_hf_to_gguf.py --outtype q8_0` is the other exporter if the checkpoint has no `vocab.json`.
+3. `python3 training/export_q8.py --hf training/out/qwen3-0.6b --out training/out/qwen3-0.6b-q8.gguf --vocab hf` writes Q8_0. It reads `tokenizer.json` (transformers 5 writes that file and not `vocab.json` / `merges.txt`) and overlays `added_tokens`, so `<|im_start|>` and the other chat ids are real rows. `vocab.json` plus `merges.txt` still work when `tokenizer.json` is absent. `llama.cpp`'s `convert_hf_to_gguf.py --outtype q8_0` is the other exporter if neither is there.
 4. `python3 tools/pack_model.py` turns that GGUF into the flat image. `make iso-model MODEL_GGUF=path` packs it into the ISO.
 5. `python3 scripts/eval_holdout.py --model-bin training/out/qwen3-0.6b.bin` boots the ISO and prints `assemble_ok`, `run_ok`, `smoke_ok`, and `patch_at_1`, plus the leak check. `--self-test` scores the hand-written guests instead of a model.
 
-`scripts/gpu_train.sh` is that sequence. `training/train_agent.py` is still the LoRA ablation for tool transcripts. It is not the run we keep.
+`scripts/gpu_train.sh` is that sequence. With no checkpoint in `training/out/` it is round 1. When `training/out/qwen3-0.6b.bin` and `training/out/qwen3-0.6b/` are already there, the same command is round 2: sample from that packed model (`--sample-tokens 1024`, game prompts first), continue SFT from that Hugging Face directory for 2 epochs at `--max-len 4096`, and write `training/out/qwen3-0.6b-r2.bin` plus `training/out/holdout-r2.json`. It does not overwrite the round-1 bin. `TAG=r1` forces a fresh round 1. `BASE` overrides the starting weights. `training/train_agent.py` is still the LoRA ablation for tool transcripts. It is not the run we keep.
+
+## Round 1
+
+Measured 5 Dec 2026 on one 32 GB GPU. Full fine-tune of `Qwen/Qwen3-0.6B`, 1 epoch, 87 steps, lr `2e-5`, batch 1, grad accum 8. `uv sync` pulled torch `2.15.0+cu132` (sm_120). Peak GPU memory about 12.7 GB. Wall time 61 s. Loss 5.7884 at step 8, 0.6845 at step 87. The flywheel wrote 8 seeds, 18 mutations, 26 programs (32 prompt rows), 55 fixed repair pairs, 87 records. The sample stage was skipped (no `--model-bin`). Leak check clean: 11 holdouts, max 5-word overlap 0.
+
+The packed image `training/out/qwen3-0.6b.bin` is not committed. sha256 `95a7d310795540d0de5fc53493c98fd7e667524e8b50ae7fe86b85f291aa87e8`.
+
+Holdout, base Qwen3-0.6B Q8_0 against this checkpoint. Greedy. The 1024-token column is the same checkpoint with `--tokens 1024`.
+
+| Metric | Base | Round 1, 160 tok | Round 1, 1024 tok |
+| --- | --- | --- | --- |
+| `assemble_ok` | 0/5 | 5/5 | 5/5 |
+| `run_ok` | 0/5 | 2/5 | 2/5 |
+| `smoke_ok` | 0/5 | 2/5 | 2/5 |
+| `patch_at_1` | 0/2 | 1/2 | 1/2 |
+
+`smoke_ok` is rect-a and rect-b. repair-null passed `patch_at_1` (the model emitted `mov rax, 40`). repair-div failed (the model emitted `mov r8, BG`).
+
+Pong-a, pong-b, and flappy-a assemble and fault before the first vsync. At 160 tokens the listings are 18 lines. At 1024 tokens they are 114 lines and the pass/fail numbers do not move. guest/pong.s is 311 lines. The failure is not the 160-token cap.
+
+Phase 7's bar is met: assemble_ok and run_ok both beat the base. Pong smoke_ok is still 0. Stay on 0.6B for round 2.
+
+## Round 2
+
+What round 1 did not teach:
+
+- The mutation budget was spent on color equs, so no paddle listing was retargeted off w/s/q. Key triples are emitted first now. Held-out i/k/x stay out of the corpus.
+- One 311-line Pong and one hopper were drowned by short rectangles and 55 repair lines. `training/seeds/bounce.s` is a block that reverses at the edges. `training/seeds/rally.s` is a shorter two-paddle game with a score mark. `training/seeds/lifter.s` is a second fall-and-stop program. Those three, plus Pong and the hopper, are marked curriculum and written twice. Samples from `--model-bin` draw those prompts first, at 1024 tokens, and still have to pass the oracle.
+- `train_sft.py` clips a row at `--max-len` from the tail, which is where a game calls vsync. It prints how many rows were clipped. Round 2 trains at 4096 so `guest/pong.s` is not cut. The kernel context stays 2048. Eval for round 2 uses 1024 tokens, because 160 stopped the games at 18 lines.
+
+```sh
+scripts/gpu_train.sh
+```
+
+Run that from a checkout that already has `training/out/qwen3-0.6b.bin` and `training/out/qwen3-0.6b/`. Do not start it on CPU. If Pong `smoke_ok` is still near zero after this round, the next model is a full fine-tune of Qwen3-1.7B. Not a 7B.
+

@@ -106,6 +106,136 @@ def test_extract():
     print("extract ok")
 
 
+def test_added_tokens_round_trip():
+    """transformers 5 omits vocab.json. Chat ids live in added_tokens.
+
+    Missing ones pack as 0xffffffff and llm_host faults in embed_row.
+    A non-special added token must not be marked control.
+    """
+    import struct
+
+    import export_q8
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import pack_model
+
+    b2u = pack_model.bytes_to_unicode()
+    vocab = {b2u[b]: b for b in range(256)}
+    specials = [
+        (256, "<|endoftext|>", True),
+        (257, "<|im_start|>", True),
+        (258, "<|im_end|>", True),
+        (259, "<think>", True),
+        (260, "</think>", True),
+        (261, "<|extra|>", False),
+    ]
+    n = 262
+    tj = {
+        "model": {"type": "BPE", "vocab": vocab, "merges": [["a", "a"]]},
+        "added_tokens": [{"id": i, "content": s, "special": flag} for i, s, flag in specials],
+    }
+
+    def write_checkpoint(d, vocab_json):
+        with open(os.path.join(d, "tokenizer.json"), "w", encoding="utf-8") as f:
+            json.dump(tj, f)
+        if vocab_json:
+            with open(os.path.join(d, "vocab.json"), "w", encoding="utf-8") as f:
+                json.dump(vocab, f)
+            with open(os.path.join(d, "merges.txt"), "w", encoding="utf-8") as f:
+                f.write("#version: 0.2\n")
+        dim, layers, heads, kv, hd, hid = 32, 1, 4, 2, 16, 32
+        q_dim, kv_dim = heads * hd, kv * hd
+        cfg = {
+            "hidden_size": dim, "num_hidden_layers": layers,
+            "num_attention_heads": heads, "num_key_value_heads": kv,
+            "head_dim": hd, "intermediate_size": hid,
+            "rope_theta": 1000000.0, "rms_norm_eps": 1e-6,
+        }
+        with open(os.path.join(d, "config.json"), "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+        rng = __import__("numpy").random.default_rng(0)
+        arrays = {
+            "model.embed_tokens.weight": rng.normal(0, 0.02, (n, dim)).astype("float32"),
+            "model.norm.weight": __import__("numpy").ones(dim, "float32"),
+            "model.layers.0.input_layernorm.weight": __import__("numpy").ones(dim, "float32"),
+            "model.layers.0.self_attn.q_proj.weight": rng.normal(0, 0.02, (q_dim, dim)).astype("float32"),
+            "model.layers.0.self_attn.k_proj.weight": rng.normal(0, 0.02, (kv_dim, dim)).astype("float32"),
+            "model.layers.0.self_attn.v_proj.weight": rng.normal(0, 0.02, (kv_dim, dim)).astype("float32"),
+            "model.layers.0.self_attn.q_norm.weight": __import__("numpy").ones(hd, "float32"),
+            "model.layers.0.self_attn.k_norm.weight": __import__("numpy").ones(hd, "float32"),
+            "model.layers.0.self_attn.o_proj.weight": rng.normal(0, 0.02, (dim, q_dim)).astype("float32"),
+            "model.layers.0.post_attention_layernorm.weight": __import__("numpy").ones(dim, "float32"),
+            "model.layers.0.mlp.gate_proj.weight": rng.normal(0, 0.02, (hid, dim)).astype("float32"),
+            "model.layers.0.mlp.up_proj.weight": rng.normal(0, 0.02, (hid, dim)).astype("float32"),
+            "model.layers.0.mlp.down_proj.weight": rng.normal(0, 0.02, (dim, hid)).astype("float32"),
+        }
+        header = {}
+        blobs = []
+        off = 0
+        for name, arr in arrays.items():
+            raw = arr.tobytes()
+            header[name] = {"dtype": "F32", "shape": list(arr.shape), "data_offsets": [off, off + len(raw)]}
+            blobs.append(raw)
+            off += len(raw)
+        meta = json.dumps(header).encode()
+        with open(os.path.join(d, "model.safetensors"), "wb") as f:
+            f.write(struct.pack("<Q", len(meta)))
+            f.write(meta)
+            for raw in blobs:
+                f.write(raw)
+
+    def assert_chat_ids(d, label):
+        (tokens, types), merges = export_q8.load_hf_vocab(d, n)
+        if tokens[257] != "<|im_start|>" or types[257] != 3:
+            fail(f"{label}: <|im_start|> missing or not control: {tokens[257]!r} type {types[257]}")
+        if tokens[261] != "<|extra|>" or types[261] == 3:
+            fail(f"{label}: non-special added token was dropped or marked control")
+        if merges != ["a a"]:
+            fail(f"{label}: merges {merges}")
+        shape, weights = export_q8.load_hf_weights(d)
+        gguf = os.path.join(d, "m.gguf")
+        packed = os.path.join(d, "m.bin")
+        export_q8.emit(gguf, shape, tokens, types, merges, weights)
+        subprocess.check_call([sys.executable, os.path.join(ROOT, "tools", "pack_model.py"), gguf, packed],
+                              stdout=subprocess.DEVNULL)
+        blob = open(packed, "rb").read(128)
+        # magic, version, header_size, total, 8xu32 shape, 2xf32, then specials
+        fields = struct.unpack_from("<QIIQ8Iff6I", blob)
+        im_start = fields[15]
+        if im_start != 257:
+            fail(f"{label}: packed tok_im_start is {im_start}, want 257")
+
+    with tempfile.TemporaryDirectory() as d:
+        write_checkpoint(d, vocab_json=False)
+        assert_chat_ids(d, "tokenizer.json only")
+    with tempfile.TemporaryDirectory() as d:
+        # vocab.json copied without the chat tokens, which is the second failure.
+        write_checkpoint(d, vocab_json=True)
+        assert_chat_ids(d, "vocab.json missing added tokens")
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            export_q8.load_hf_vocab(d, 8)
+        except SystemExit:
+            pass
+        else:
+            fail("empty checkpoint should refuse --vocab hf")
+    print("added tokens survive export")
+
+
+def test_key_mutations_not_starved():
+    prog = flywheel.load_seed(next(s for s in catalog.SEEDS if s["id"] == "pong"))
+    mutants = flywheel.mutate(prog, __import__("random").Random(0), 4)
+    ids = [m["id"] for m in mutants]
+    if not any(".keys" in i for i in ids):
+        fail(f"pong key variant was starved: {ids}")
+    got = flywheel.sample_prompts(
+        [{"curriculum": False, "prompts": ["draw a block"]},
+         {"curriculum": True, "prompts": ["write the rally"]}],
+        __import__("random").Random(0), 1)
+    if got != ["write the rally"]:
+        fail(f"sample budget skipped the game prompt: {got}")
+    print("key variants and game samples come first")
+
+
 def test_flywheel_no_qemu_leak():
     with tempfile.TemporaryDirectory() as tmp:
         out = os.path.join(tmp, "sft.jsonl")
@@ -124,6 +254,8 @@ def test_flywheel_no_qemu_leak():
 
 
 def main():
+    test_added_tokens_round_trip()
+    test_key_mutations_not_starved()
     test_leak_clean()
     test_leak_detects()
     test_phrase_boundary()
