@@ -42,6 +42,7 @@ C_SRCS := \
 	kernel/mem.c \
 	kernel/asm.c \
 	kernel/guest.c \
+	kernel/world.c \
 	kernel/repair.c \
 	kernel/model.c \
 	kernel/tools.c \

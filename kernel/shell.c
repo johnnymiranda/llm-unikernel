@@ -70,6 +70,7 @@ static void help(void) {
     console_write("run X    assemble program X and run it in ring 3\n");
     console_write("runframes N X   run X, stopping after N vsyncs\n");
     console_write("pong     run pong (w/s move, q quits, esc stops any guest)\n");
+    console_write("ray      linked raycaster (w/s move, a/d turn, q quits)\n");
     console_write("repair X run X through the repair loop with its scripted patches\n");
     console_write("load     read a listing until a line .end; it becomes program user\n");
     console_write("ask X    one question to the model, answer streamed (esc stops)\n");
@@ -170,6 +171,8 @@ static void run_command(char *line) {
         kprintf("loaded     %d lines as program user\n", n);
     } else if (strcmp(cmd, "pong") == 0) {
         guest_command("pong");
+    } else if (strcmp(cmd, "ray") == 0) {
+        guest_command("ray");
     } else if (strcmp(cmd, "clear") == 0) {
         console_clear();
     } else if (strcmp(cmd, "echo") == 0) {

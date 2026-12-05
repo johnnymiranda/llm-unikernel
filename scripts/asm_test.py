@@ -24,7 +24,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASMC = os.path.join(ROOT, "build", "host", "asmc")
 TESTS = os.path.join(ROOT, "tests", "asm")
 ABI = ["putpixel", "fillrect", "getkey", "vsync", "ticks", "rand", "fb_width", "fb_height",
-       "halt_guest"]
+       "halt_guest", "map_w", "map_h", "map_cell", "spawn_x", "spawn_y", "spawn_ang"]
 TRAMP_BASE = 0x40300000
 
 R64 = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",

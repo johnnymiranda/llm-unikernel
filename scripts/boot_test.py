@@ -223,6 +223,10 @@ PROFILES = ("qemu", "pve-i440fx", "pve-q35")
 # cursor is an amber bar over the bottom 3 pixel rows of one cell.
 CON_ORIGIN_X, CON_ORIGIN_Y, CELL_W, CELL_H = 20, 44, 8, 16
 AMBER = bytes((0xF0, 0xA2, 0x02))
+# kernel/world.h WORLD_WALL, guest/ray_column.s CEIL and FLOOR.
+RAY_WALL = bytes((0x6B, 0x4F, 0x3A))
+RAY_CEIL = bytes((0x1C, 0x24, 0x30))
+RAY_FLOOR = bytes((0x3A, 0x31, 0x28))
 
 
 def cursor_bars(w, h, rgb):
@@ -482,6 +486,24 @@ def tool_checks(ser, tag):
     return f"  tools: {len(TOOL_CALLS)} calls ok"
 
 
+def color_frac(rgb, color):
+    n = 0
+    for i in range(0, len(rgb), 3):
+        if rgb[i:i + 3] == color:
+            n += 1
+    return n / (len(rgb) // 3)
+
+
+def row_frac(rgb, w, y, color):
+    base = y * w * 3
+    n = 0
+    for x in range(w):
+        i = base + x * 3
+        if rgb[i:i + 3] == color:
+            n += 1
+    return n / w
+
+
 def guest_checks(ser, mon, tag):
     """Phase 4: run guests in ring 3 from the shell. rect must leave its
     rectangle on screen; pong must answer the keyboard, run without a fault,
@@ -545,6 +567,47 @@ def guest_checks(ser, mon, tag):
     if secs < PONG_SECONDS * 0.8 or vsyncs < secs * 20:
         raise SystemExit(f"{tag}: pong ran {secs:.2f} s with {vsyncs} vsyncs")
 
+    # Phase 10: the linked column, facing +x into a wall 1.5 cells away, then
+    # turned 90 degrees with sixteen `d` keys (4 angle units each). The east
+    # view is a wall band; the south view's band starts lower, so row h/5 is
+    # ceiling there and wall here.
+    ser.sendall(b"ray\r")
+    time.sleep(1.5)
+    w, h, rgb = screendump(mon, ppm)
+    if h < 200 or w < 320:
+        raise SystemExit(f"{tag}: ray framebuffer is {w}x{h}")
+    yb = h // 5
+    east_band = row_frac(rgb, w, yb, RAY_WALL)
+    east_top = row_frac(rgb, w, 0, RAY_CEIL)
+    east_bot = row_frac(rgb, w, h - 1, RAY_FLOOR)
+    east_wall = color_frac(rgb, RAY_WALL)
+    write_png(os.path.join(BUILD, f"guest-ray-east-{tag}.png"), w, h, rgb)
+    if east_band < 0.98 or east_top < 0.98 or east_bot < 0.98 or not 0.60 < east_wall < 0.75:
+        raise SystemExit(
+            f"{tag}: ray east band {east_band:.3f} top {east_top:.3f} "
+            f"bot {east_bot:.3f} wall {east_wall:.3f}")
+    for _ in range(16):
+        mon_cmd(mon, "sendkey d")
+        time.sleep(0.04)
+    time.sleep(0.8)
+    w, h, rgb = screendump(mon, ppm)
+    yb = h // 5
+    south_band = row_frac(rgb, w, yb, RAY_CEIL)
+    south_top = row_frac(rgb, w, 0, RAY_CEIL)
+    south_bot = row_frac(rgb, w, h - 1, RAY_FLOOR)
+    south_wall = color_frac(rgb, RAY_WALL)
+    write_png(os.path.join(BUILD, f"guest-ray-south-{tag}.png"), w, h, rgb)
+    if south_band < 0.98 or south_top < 0.98 or south_bot < 0.98 or not 0.12 < south_wall < 0.32:
+        raise SystemExit(
+            f"{tag}: ray south band {south_band:.3f} top {south_top:.3f} "
+            f"bot {south_bot:.3f} wall {south_wall:.3f}")
+    mon_cmd(mon, "sendkey q")
+    wait_for(ser, "guest-exit: press a key", 10)
+    mon_cmd(mon, "sendkey spc")
+    out = wait_for(ser, "llm-unikernel> ", 10).decode(errors="replace")
+    if "ray: halted after" not in out:
+        raise SystemExit(f"{tag}: ray did not halt cleanly:\n{out}")
+
     for name, exit_kind, patterns in BAD_GUESTS:
         ser.sendall(f"run {name}\r".encode())
         wait_for(ser, "guest-exit: press a key", 15)
@@ -556,6 +619,7 @@ def guest_checks(ser, mon, tag):
             if not re.search(pat, out):
                 raise SystemExit(f"{tag}: {name} report does not match {pat!r}:\n{out}")
     return (f"  rect ok, pong {secs:.1f} s {vsyncs} frames, paddle {y0}->{y1},"
+            f" ray east {east_wall:.2f} south {south_wall:.2f},"
             f" {len(BAD_GUESTS)} sandbox violations caught")
 
 
