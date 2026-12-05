@@ -456,6 +456,12 @@ TOOL_CALLS = [
     ('{"name": "delete_tool", "arguments": {"name": "add3"}}', r"deleted add3"),
     ('{"name": "add3", "arguments": {}}', r"error: no tool named add3"),
     ('{"name": define_tool}', r"error: a tool call is"),
+    ('{"name": "remember", "arguments": {"note": "John likes assembly"}}', r"saved as note 1"),
+    ('{"name": "remember", "arguments": {"note": "add3 multiplies now"}}', r"saved as note 2"),
+    ('{"name": "forget", "arguments": {"n": 1}}', r"forgot note 1"),
+    ('{"name": "forget", "arguments": {"n": 5}}', r"error: n must be a note number"),
+    ('{"name": "set_instructions", "arguments": {"text": "Always answer in one sentence."}}',
+     r"instructions replaced"),
 ]
 
 

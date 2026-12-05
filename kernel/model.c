@@ -509,7 +509,8 @@ static const char *const AGENT_TEXT =
     "Give define_tool examples, a list of [a, b, c, expected], so a wrong tool is caught. "
     "If define_tool returns an error, fix the listing and call define_tool again. "
     "Report the result the tool returned, not your own arithmetic. "
-    "Keep answers short.";
+    "You can also keep notes with remember and rewrite your own standing instructions "
+    "with set_instructions; both carry into later conversations. Keep answers short.";
 
 static char schema[16384];
 
@@ -522,6 +523,11 @@ static int agent_system(void) {
     pos = 0;
     tmpl(&s, "<|im_start|>system\n");
     tmpl(&s, AGENT_TEXT);
+    {
+        static char self[4096];
+        tools_self(self, sizeof self);
+        plain(&s, self); /* its own words: plain text, no special tokens */
+    }
     tmpl(&s, "\n\n# Tools\n\nYou may call one or more functions to assist with the user query."
              "\n\nYou are provided with function signatures within <tools></tools> XML tags:"
              "\n<tools>\n");
@@ -556,7 +562,7 @@ static void show_call(const char *name, const char *json, const char *result) {
     console_set_color(strncmp(result, "error", 5) == 0 ? COL_RED : COL_GOOD);
     int lines = 0;
     console_write("       ");
-    for (const char *p = result; *p && lines < 8; p++) {
+    for (const char *p = result; *p && lines < 16; p++) {
         console_putc(*p);
         if (*p == '\n') {
             console_write("       ");

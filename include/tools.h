@@ -13,6 +13,8 @@ int tools_call(const char *json, uint32_t len, char *result, uint32_t cap, char 
 /* Qwen3 <tools> lines: one JSON function schema per line. */
 void tools_schema(char *buf, uint32_t cap);
 int tools_count(void);
+/* The model's own instructions and notes, as system-prompt text ("" if none). */
+void tools_self(char *buf, uint32_t cap);
 void tools_print(void);
 
 #endif

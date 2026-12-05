@@ -35,6 +35,15 @@ struct tool {
 static struct tool tools[MAX_TOOLS];
 static int ntools;
 
+/* The model's own instructions and notes: they go into its system prompt
+   at the next /reset. They live in RAM; there is no disk. */
+#define MAX_NOTES 16
+#define NOTE_CAP 200
+#define INSTR_CAP 1024
+static char notes[MAX_NOTES][NOTE_CAP];
+static int nnotes;
+static char instructions[INSTR_CAP];
+
 static const struct {
     const char *name, *desc, *params;
 } builtins[] = {
@@ -53,6 +62,14 @@ static const struct {
      "\"a\": {\"type\": \"integer\"}, \"b\": {\"type\": \"integer\"}, "
      "\"c\": {\"type\": \"integer\"}}, \"required\": [\"name\"]"},
     {"list_tools", "List every tool and what it does.", "{}"},
+    {"remember", "Save a short note to yourself. Notes are shown to you in every later "
+     "conversation.",
+     "{\"note\": {\"type\": \"string\"}}, \"required\": [\"note\"]"},
+    {"forget", "Delete note number n (from 1).",
+     "{\"n\": {\"type\": \"integer\"}}, \"required\": [\"n\"]"},
+    {"set_instructions", "Replace your own standing instructions, which are added to your "
+     "system prompt from the next conversation on.",
+     "{\"text\": {\"type\": \"string\"}}, \"required\": [\"text\"]"},
     {"show_tool", "Show the assembly listing of a tool you defined.",
      "{\"name\": {\"type\": \"string\"}}, \"required\": [\"name\"]"},
     {"delete_tool", "Delete a tool you defined.",
@@ -329,10 +346,12 @@ int tools_call(const char *json, uint32_t len, char *result, uint32_t cap, char 
     if (strcmp(name, "define_tool") == 0) {
         define_tool(&args, &o);
     } else if (strcmp(name, "list_tools") == 0) {
+        put(&o, "built in:");
         for (int i = 0; i < NBUILTIN; i++) {
+            put(&o, i ? ", " : " ");
             put(&o, builtins[i].name);
-            put(&o, ": built in\n");
         }
+        put(&o, ntools ? "\nyours:\n" : "\nyours: none yet; define_tool makes one\n");
         for (int i = 0; i < ntools; i++) {
             put(&o, tools[i].name);
             put(&o, "(a, b, c): ");
@@ -354,6 +373,36 @@ int tools_call(const char *json, uint32_t len, char *result, uint32_t cap, char 
             *t = tools[--ntools];
             put(&o, "deleted ");
             put(&o, target);
+        }
+    } else if (strcmp(name, "remember") == 0) {
+        if (nnotes >= MAX_NOTES) {
+            put(&o, "error: 16 notes already; forget one first");
+        } else if (arg_string(&args, "note", notes[nnotes], NOTE_CAP) <= 0) {
+            put(&o, "error: note must be a non-empty string under 200 characters");
+        } else {
+            nnotes++;
+            put(&o, "saved as note ");
+            put_i(&o, nnotes);
+            put(&o, "; you will see it from the next conversation on");
+        }
+    } else if (strcmp(name, "forget") == 0) {
+        struct json_val v;
+        int64_t k = 0;
+        if (json_get(&args, "n", &v) != 0 || json_int(&v, &k) != 0 || k < 1 || k > nnotes) {
+            put(&o, "error: n must be a note number from 1");
+        } else {
+            for (int i = (int)k - 1; i + 1 < nnotes; i++) {
+                copy(notes[i], notes[i + 1], NOTE_CAP);
+            }
+            nnotes--;
+            put(&o, "forgot note ");
+            put_i(&o, k);
+        }
+    } else if (strcmp(name, "set_instructions") == 0) {
+        if (arg_string(&args, "text", instructions, INSTR_CAP) < 0) {
+            put(&o, "error: text must be a string under 1024 characters");
+        } else {
+            put(&o, "instructions replaced; they apply from the next conversation (/reset)");
         }
     } else if (strcmp(name, "call_tool") == 0) {
         char target[32];
@@ -395,5 +444,23 @@ void tools_print(void) {
     for (int i = 0; i < ntools; i++) {
         kprintf("%s(a, b, c)  %s  [%llu calls]\n", tools[i].name, tools[i].desc,
                 (unsigned long long)tools[i].calls);
+    }
+}
+
+void tools_self(char *buf, uint32_t cap) {
+    struct out o = {buf, 0, cap};
+    buf[0] = 0;
+    if (instructions[0]) {
+        put(&o, "\n\nYour own standing instructions (you wrote these with set_instructions):\n");
+        put(&o, instructions);
+    }
+    if (nnotes) {
+        put(&o, "\n\nYour notes (from remember):");
+        for (int i = 0; i < nnotes; i++) {
+            put(&o, "\n");
+            put_i(&o, i + 1);
+            put(&o, ". ");
+            put(&o, notes[i]);
+        }
     }
 }
