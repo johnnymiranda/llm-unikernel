@@ -3,7 +3,8 @@
 
 A program enters training/out/sft.jsonl only when the host assembler accepts
 it and, unless --no-qemu, the sandbox halts cleanly or reaches the frame cap
-with at least one vsync. Samples come from the packed model at temperature
+with at least one vsync. A rectangle, a rally, or a hopper whose spec the
+smoke judge understands must also pass that judge. Samples come from the packed model at temperature
 when --model-bin is set; everything else is dropped. Held-out text from
 training/holdout.py is rejected if a 5-word gram, a verbatim phrase, or a
 held-out color or key lands in the corpus.
@@ -179,8 +180,32 @@ def oracle_qemu(vm, prog):
         # The host assembler already accepted this source. An assemble error
         # from the kernel is a dropped serial byte, not a bad program.
         if rep["run_ok"] or rep["exit"] != "asm" or attempt == 1:
-            return rep["run_ok"], rep
+            break
+    if not rep["run_ok"]:
+        return False, rep
+    passed, detail = smoke_oracle(vm, prog)
+    if passed:
+        return True, rep
+    rep = dict(rep)
+    rep["exit"] = "smoke"
+    rep["asm"] = detail
     return False, rep
+
+
+def smoke_oracle(vm, prog):
+    """The milestone predicate, when the spec carries one. Other programs
+    have already satisfied run_ok."""
+    spec = prog.get("spec") or {}
+    if spec.get("ball") and spec.get("paddle") and spec.get("score") and spec.get("up"):
+        live = judge.judge_pong_live(vm, prog["source"], spec)
+        return bool(live.get("smoke_ok")), live.get("detail") or "pong smoke"
+    if spec.get("bird") and spec.get("key"):
+        live = judge.judge_flappy_live(vm, prog["source"], spec)
+        return bool(live.get("smoke_ok")), live.get("detail") or "hopper smoke"
+    if spec.get("color") and spec.get("w") and spec.get("h") and "x" in spec and "y" in spec:
+        live = judge.judge_rect_live(vm, prog["source"], spec)
+        return bool(live.get("smoke_ok")), f"pixels={live.get('pixels', 0)}"
+    return True, ""
 
 
 def sample_prompts(programs, rng, n):

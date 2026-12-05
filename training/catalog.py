@@ -63,7 +63,7 @@ SEEDS = [
         "path": "guest/pong.s",
         "kind": "loop",
         "curriculum": True,
-        "copies": 2,
+        "copies": 1,
         "prompts": [
             "Left paddle answers w and s, the right paddle follows the ball, q quits. Ball 0xF0A202, paddles 0x7DCEA0, score pips 0xE6E1D4, background 0x101218.",
             "Write the paddle game: w up, s down, q leaves, the right side tracks the ball.",
@@ -100,10 +100,25 @@ SEEDS = [
         "path": "training/seeds/rally.s",
         "kind": "loop",
         "curriculum": True,
-        "copies": 2,
+        "copies": 1,
         "prompts": [
             "Left paddle answers w and s, the far paddle follows the ball, q quits. Ball 0xF0A202, paddles 0x7DCEA0, score square 0xE6E1D4, field 0x101218.",
             "Paddle rally on keys w, s, and q. The far side tracks the ball. Colors 0xF0A202, 0x7DCEA0, 0xE6E1D4, and 0x101218.",
+        ],
+        "spec": {
+            "ball": 0xF0A202, "paddle": 0x7DCEA0, "score": 0xE6E1D4,
+            "up": "w", "down": "s", "quit": "q",
+        },
+    },
+    {
+        "id": "volley",
+        "path": "training/seeds/volley.s",
+        "kind": "loop",
+        "curriculum": True,
+        "copies": 2,
+        "prompts": [
+            "Short volley. The near bat answers w and s, the other bat follows the ball, q quits. Ball 0xF0A202, bats 0x7DCEA0, tally 0xE6E1D4, field 0x101218.",
+            "A short paddle game on w, s, and q. The other bat chases the ball. A tally appears after the ball leaves a side. Colors 0xF0A202, 0x7DCEA0, 0xE6E1D4, and 0x101218.",
         ],
         "spec": {
             "ball": 0xF0A202, "paddle": 0x7DCEA0, "score": 0xE6E1D4,

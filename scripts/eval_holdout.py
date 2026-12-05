@@ -152,6 +152,9 @@ def self_test(vm):
     hop = by_path["training/seeds/hopper.s"]
     rows.append(score_program(vm, {"id": "self-hopper", "kind": "flappy", **hop["spec"]},
                               open(os.path.join(ROOT, hop["path"])).read()))
+    volley = by_path["training/seeds/volley.s"]
+    rows.append(score_program(vm, {"id": "self-volley", "kind": "pong", **volley["spec"]},
+                              open(os.path.join(ROOT, volley["path"])).read()))
     for task in holdout.REPAIRS:
         good = score_repair(vm, task, task["reference"])
         good["id"] = task["id"] + ":good"
@@ -267,6 +270,7 @@ def main():
             "self-rect": {"smoke_ok": True, "run_ok": True},
             "self-pong": {"smoke_ok": True, "run_ok": True},
             "self-hopper": {"smoke_ok": True},
+            "self-volley": {"smoke_ok": True, "run_ok": True},
             "repair-null:good": {"patch_at_1": True},
             "repair-null:bad": {"patch_at_1": False},
             "repair-div:good": {"patch_at_1": True},

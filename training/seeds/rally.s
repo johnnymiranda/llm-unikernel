@@ -29,6 +29,13 @@ start:
     mov [py], rax
     mov qword [pdx], 6
     mov qword [pdy], 3
+    ; The shell's status line is the bat color and its text is the tally color.
+    mov rdi, 0
+    mov rsi, 0
+    mov rdx, [wide]
+    mov rcx, [tall]
+    mov r8, FIELD
+    call fillrect
 
 frame:
     mov rdi, [lx]
@@ -50,17 +57,21 @@ frame:
     mov r8, FIELD
     call fillrect
 
+keys:
     call getkey
+    test rax, rax
+    jz keys_done
     cmp rax, 'q'
     je quit
     cmp rax, 'w'
     jne not_w
-    sub qword [ly], 14
+    sub qword [ly], 16
 not_w:
     cmp rax, 's'
-    jne not_s
-    add qword [ly], 14
-not_s:
+    jne keys
+    add qword [ly], 16
+    jmp keys
+keys_done:
     cmp qword [ly], 0
     jge ly_top
     mov qword [ly], 0
@@ -207,6 +218,23 @@ score_loop:
     inc rbx
     jmp score_loop
 score_done:
+    xor ebx, ebx
+score_r_loop:
+    cmp rbx, [score_r]
+    jge score_r_done
+    mov rdi, rbx
+    imul rdi, rdi, 14
+    neg rdi
+    add rdi, [wide]
+    sub rdi, 48
+    mov rsi, 12
+    mov rdx, 8
+    mov rcx, 8
+    mov r8, MARK
+    call fillrect
+    inc rbx
+    jmp score_r_loop
+score_r_done:
     call vsync
     jmp frame
 
