@@ -245,7 +245,7 @@ def to_nasm_program(text):
             body = f"call {TRAMP_BASE + 8 * ABI.index(m.group(2)):#x}"
         m = re.match(r"(j[a-z]+)\s+([A-Za-z_.][\w.]*)\s*$", body, re.I)
         if m and m.group(2).lower() not in R64:
-            body = f"{m.group(1)} near {m.group(2)}"
+            body = f"{m.group(1)} strict near {m.group(2)}"
         out.append(to_nasm_line(body))
     if pending:
         if cur != ".text":
