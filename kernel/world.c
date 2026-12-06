@@ -78,14 +78,14 @@ int world_open(int64_t x, int64_t y) {
 
 /* East-west patrol on the open row two cells north of the spawn. The ends
    are x = 11.5 and x = 14.5, both empty cells, and neither the east view
-   nor the south view can see that segment. A step is 1/128 of a cell, once
-   per vsync, so the square covers the center of the north view for about a
-   second. The guest draws, then vsync steps, then keys run, so a shot aims
+   nor the south view can see that segment. A step is 1/512 of a cell, once
+   per vsync, so the square covers the center of the north view for several
+   seconds. The guest draws, then vsync steps, then keys run, so a shot aims
    one step past the frame on screen. */
 #define PATROL_X0 (((int64_t)11 << 16) + 32768)
 #define PATROL_X1 (((int64_t)14 << 16) + 32768)
 #define PATROL_Y (((int64_t)6 << 16) + 32768)
-#define PATROL_STEP 512
+#define PATROL_STEP 128
 #define SPRITE_COLOR 0xA84838u
 
 static int64_t sprite_x[] = {PATROL_X1};

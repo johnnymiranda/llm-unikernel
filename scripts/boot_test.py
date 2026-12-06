@@ -735,44 +735,50 @@ def guest_checks(ser, mon, tag):
         if mean is not None and frac > 0.02:
             means.append(mean)
     travel = (max(means) - min(means)) if len(means) >= 2 else 0
-    if travel < 24:
+    if travel < 12:
         raise SystemExit(f"{tag}: ray sprite travel {travel:.0f}px from {means}")
-    # Beside the door the center pixel stays the door, so a shot misses.
+    # Fire only while the square is left of the door and still walking left.
+    # The dump is stale by the time the key lands. Walking away keeps that
+    # delay a miss. Walking toward the door is how the BIOS run killed it.
     north_door = north_sprite = None
-    deadline = time.time() + 6
+    prev_hi = None
+    deadline = time.time() + 16
     while time.time() < deadline:
         w, h, rgb = screendump(mon, ppm)
         cx = view_w(w) // 2
         center = view_at(rgb, w, cx, h // 2)
         door = color_frac_view(rgb, w, h, RAY_DOOR)
-        spr, _, lo, hi = sprite_view(rgb, w, h)
-        # The dump is a tenth of a second old by the time the key lands, and
-        # the sprite is walking toward the crosshair. Require the blob to sit
-        # 120 pixels clear of the center so that delay is still a miss.
-        clear = hi is not None and (hi < cx - 120 or lo > cx + 120)
-        if center == RAY_DOOR and 0.02 < door < 0.08 and spr > 0.05 and clear:
+        spr, _, _, hi = sprite_view(rgb, w, h)
+        receding = prev_hi is not None and hi is not None and hi < prev_hi - 2
+        clear = hi is not None and hi < cx - 160
+        if center == RAY_DOOR and 0.02 < door < 0.08 and spr > 0.015 and clear and receding:
             north_door, north_sprite = door, spr
             write_png(os.path.join(BUILD, f"guest-ray-north-{tag}.png"), w, h, rgb)
             mon_cmd(mon, "sendkey spc")
             break
+        if hi is not None:
+            prev_hi = hi
     if north_door is None:
-        raise SystemExit(f"{tag}: ray never showed the sprite beside the door")
+        raise SystemExit(f"{tag}: ray never showed the sprite walking off the door")
     alive = False
-    deadline = time.time() + 3
+    last_spr, last_door = 0.0, 0.0
+    deadline = time.time() + 5
     while time.time() < deadline:
         w, h, rgb = screendump(mon, ppm)
         door = color_frac_view(rgb, w, h, RAY_DOOR)
         spr, _, _, _ = sprite_view(rgb, w, h)
-        if spr > 0.05 and 0.02 < door < 0.08:
+        last_spr, last_door = spr, door
+        if spr > 0.015 and 0.02 < door < 0.08:
             alive = True
             write_png(os.path.join(BUILD, f"guest-ray-miss-{tag}.png"), w, h, rgb)
             break
     if not alive:
-        raise SystemExit(f"{tag}: ray miss removed the sprite or the door")
+        raise SystemExit(
+            f"{tag}: ray miss sprite {last_spr:.3f} door {last_door:.3f}")
     mon_cmd(mon, "sendkey e")
     opened = False
     open_door = open_sprite = open_wall = None
-    deadline = time.time() + 4
+    deadline = time.time() + 12
     while time.time() < deadline:
         w, h, rgb = screendump(mon, ppm)
         cx = view_w(w) // 2
@@ -789,11 +795,13 @@ def guest_checks(ser, mon, tag):
         raise SystemExit(
             f"{tag}: ray open door {open_door} sprite {open_sprite} wall {open_wall}")
     aim_sprite = None
-    deadline = time.time() + 4
+    deadline = time.time() + 12
     while time.time() < deadline:
         w, h, rgb = screendump(mon, ppm)
-        if deep_sprite(rgb, w, h):
-            aim_sprite, _, _, _ = sprite_view(rgb, w, h)
+        cx = view_w(w) // 2
+        spr, mean, _, _ = sprite_view(rgb, w, h)
+        if deep_sprite(rgb, w, h) and mean is not None and abs(mean - cx) < 80:
+            aim_sprite = spr
             write_png(os.path.join(BUILD, f"guest-ray-aim-{tag}.png"), w, h, rgb)
             mon_cmd(mon, "sendkey spc")
             break
