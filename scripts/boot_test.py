@@ -350,6 +350,29 @@ def paddle_shot(mon, ppm):
     return w, h, rgb, None
 
 
+def color_count(rgb, color):
+    n = 0
+    for i in range(0, len(rgb), 3):
+        if rgb[i:i + 3] == color:
+            n += 1
+    return n
+
+
+def fullest_shot(mon, ppm, color, tries=6):
+    """A column frame paints the wall across the sprite and draws the sprite
+    last. One dump can land in that gap and count a short sprite. Keep the
+    dump with the most pixels of `color`."""
+    best = None
+    best_n = -1
+    for _ in range(tries):
+        w, h, rgb = screendump(mon, ppm)
+        n = color_count(rgb, color)
+        if n > best_n:
+            best = (w, h, rgb)
+            best_n = n
+    return best
+
+
 # Each guest breaks one sandbox rule and must die with exactly this report:
 # the exit, then regexes over the report lines (vector, error code, CR2,
 # and the source line the fault maps back to).
@@ -609,7 +632,7 @@ def guest_checks(ser, mon, tag):
         mon_cmd(mon, "sendkey d")
         time.sleep(0.04)
     time.sleep(0.8)
-    w, h, rgb = screendump(mon, ppm)
+    w, h, rgb = fullest_shot(mon, ppm, RAY_SPRITE)
     north_door = color_frac(rgb, RAY_DOOR)
     north_sprite = color_frac(rgb, RAY_SPRITE)
     center = rgb[((h // 2) * w + w // 2) * 3:((h // 2) * w + w // 2) * 3 + 3]
@@ -620,7 +643,7 @@ def guest_checks(ser, mon, tag):
             f"center {center.hex()}")
     mon_cmd(mon, "sendkey e")
     time.sleep(0.8)
-    w, h, rgb = screendump(mon, ppm)
+    w, h, rgb = fullest_shot(mon, ppm, RAY_SPRITE)
     open_door = color_frac(rgb, RAY_DOOR)
     open_sprite = color_frac(rgb, RAY_SPRITE)
     open_wall = color_frac(rgb, RAY_WALL)
