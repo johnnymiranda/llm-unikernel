@@ -16,8 +16,10 @@ sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
 import catalog  # noqa: E402
 import dialect  # noqa: E402
+import grpo  # noqa: E402
 import holdout  # noqa: E402
 import flywheel  # noqa: E402
+import repair_pairs  # noqa: E402
 
 
 def fail(msg):
@@ -270,28 +272,88 @@ def test_added_tokens_round_trip():
 
 
 def test_key_mutations_not_starved():
-    prog = flywheel.load_seed(next(s for s in catalog.SEEDS if s["id"] == "pong"))
-    mutants = flywheel.mutate(prog, __import__("random").Random(0), 4)
+    tap = flywheel.load_seed(next(s for s in catalog.SEEDS if s["id"] == "tap"))
+    mutants = flywheel.mutate(tap, __import__("random").Random(0), 4)
     ids = [m["id"] for m in mutants]
     if not any(".keys" in i for i in ids):
-        fail(f"pong key variant was starved: {ids}")
+        fail(f"tap key variant was starved: {ids}")
+    pong = flywheel.load_seed(next(s for s in catalog.SEEDS if s["id"] == "pong"))
+    if flywheel.mutate(pong, __import__("random").Random(0), 6):
+        fail("long pong was copied at full length")
+    for name in ("rally", "volley"):
+        prog = flywheel.load_seed(next(s for s in catalog.SEEDS if s["id"] == name))
+        if prog.get("copies") != 1 or flywheel.mutate(prog, __import__("random").Random(0), 6):
+            fail(f"{name} is not a single copy")
+    nlines = len(tap["source"].splitlines())
+    if not 60 <= nlines <= 95:
+        fail(f"tap is {nlines} lines")
+    swing = flywheel.load_seed(next(s for s in catalog.SEEDS if s["id"] == "swing"))
+    if not 60 <= len(swing["source"].splitlines()) <= 95:
+        fail(f"swing is {len(swing['source'].splitlines())} lines")
+    if not grpo.has_back_edge(tap["source"]) or not grpo.has_back_edge(swing["source"]):
+        fail("short game does not jump back to frame")
     got = flywheel.sample_prompts(
         [{"curriculum": False, "prompts": ["draw a block"]},
          {"curriculum": True, "prompts": ["write the rally"]}],
         __import__("random").Random(0), 1)
     if got != ["write the rally"]:
         fail(f"sample budget skipped the game prompt: {got}")
-    found = flywheel.program_for_prompt([prog], prog["prompts"][0])
+    found = flywheel.program_for_prompt([tap], tap["prompts"][0])
     if not found or found["spec"].get("up") != "w":
-        fail(f"prompt did not keep the pong spec: {found}")
+        fail(f"prompt did not keep the tap spec: {found}")
     repairs = flywheel.unique_repairs([
         {"repair": "mov rdx, 80"},
         {"repair": "mov rdx, 80"},
-        {"repair": "mov r13, 9"},
+        {"repair": "mov r13, 7"},
     ])
-    if [r["repair"] for r in repairs] != ["mov rdx, 80", "mov r13, 9"]:
+    if [r["repair"] for r in repairs] != ["mov rdx, 80", "mov r13, 7"]:
         fail(f"repair lines were not collapsed: {repairs}")
     print("key variants and game samples come first")
+
+
+def test_label_hygiene_and_reward():
+    if "jumps back to its frame label" not in dialect.PREFIX:
+        fail("dialect prefix does not name the frame label")
+    if "ends after the data section" not in dialect.PREFIX:
+        fail("dialect prefix does not end the reply after the data")
+    dup = flywheel.label_issues("start:\nframe:\n    jmp frame\nframe:\n")
+    if not any(item.startswith("duplicate:") for item in dup):
+        fail(f"duplicate frame was kept: {dup}")
+    reserved = flywheel.label_issues("start:\n    jmp frame\nframe:\nticks: dq 0\n")
+    if not any(item == "reserved:ticks" for item in reserved):
+        fail(f"ticks label was kept: {reserved}")
+    if flywheel.label_issues(open(os.path.join(ROOT, "training/seeds/tap.s")).read()):
+        fail("tap itself failed the label filter")
+    rows = repair_pairs.hygiene_rows("tap", open(os.path.join(ROOT, "training/seeds/tap.s")).read())
+    kinds = {row["mutation"] for row in rows}
+    if kinds != {"reserved", "duplabel", "divzero"}:
+        fail(f"hygiene repairs: {kinds}")
+    if any(row["repair"] == "mov r13, 9" or "ticks" in row["repair"] for row in rows):
+        fail(f"hygiene target collided with the holdout: {rows}")
+    if not any(row["repair"] == "mov r13, 7" for row in rows):
+        fail("divisor repair is not mov r13, 7")
+    if grpo.shaped_reward("cap", True, True, True) != 0:
+        fail("a capped completion scored")
+    if [grpo.shaped_reward("im_end", a, b, c) for a, b, c in (
+            (False, False, False), (True, False, False), (True, True, False), (True, True, True)
+    )] != [1, 2, 3, 4]:
+        fail("shaped reward is not a ladder")
+    if grpo.shaped_reward("im_end", True, True, None) != 3:
+        fail("a program with no smoke spec took the smoke point")
+    if not grpo.batch_is_zero([0, 0]) or grpo.batch_is_zero([0, 1]):
+        fail("zero-batch check is wrong")
+    if flywheel.run_timeout(300, 0) != 180 or flywheel.run_timeout(300, 240) != 240:
+        fail("frame timeout did not move off 90 seconds")
+    if flywheel.run_timeout(0, 240) != 20:
+        fail("a still picture inherited the frame timeout")
+    tap = flywheel.load_seed(next(s for s in catalog.SEEDS if s["id"] == "tap"))
+    picked = grpo.choose_prompts(
+        [{"kind": "program", "prompt": "draw a block", "source": "seed"},
+         {"kind": "program", "prompt": tap["prompts"][0], "source": "seed"}],
+        1, __import__("random").Random(0), [tap])
+    if picked != [tap["prompts"][0]]:
+        fail(f"GRPO skipped the game prompt: {picked}")
+    print("label hygiene and shaped reward ok")
 
 
 def test_flywheel_no_qemu_leak():
@@ -314,6 +376,7 @@ def test_flywheel_no_qemu_leak():
 def main():
     test_added_tokens_round_trip()
     test_key_mutations_not_starved()
+    test_label_hygiene_and_reward()
     test_leak_clean()
     test_leak_detects()
     test_semantic_color_plant()

@@ -106,7 +106,8 @@ def judge_rect_live(vm, listing, spec):
 
 def judge_loop(vm, listing, frames=300):
     vm.load(listing)
-    text = vm.run(frames, timeout=max(30, frames // 5 + 20))
+    # A 300-frame guest on a slow emulator can outlive a 90 second read.
+    text = vm.run(frames, timeout=max(180 if frames >= 300 else 30, frames // 5 + 20))
     return parse_report(text)
 
 
