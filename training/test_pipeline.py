@@ -339,16 +339,25 @@ def test_label_hygiene_and_reward():
         fail(f"hygiene target collided with the holdout: {rows}")
     if not any(row["repair"] == "mov r13, 7" for row in rows):
         fail("divisor repair is not mov r13, 7")
-    if grpo.shaped_reward("cap", True, True, True, "start:\n    call halt_guest\n") != 0.2:
-        fail("a capped completion with no draw did not score 0.2")
-    if grpo.shaped_reward("cap", True, True, True, "frame:\nframe:\n") != 0.1:
-        fail("a capped completion with a repeated label did not score 0.1")
+    if grpo.shaped_reward("cap", True, True, True, "start:\n    call halt_guest\n") != 0:
+        fail("a capped halt scored")
+    if grpo.shaped_reward("cap", True, True, True, "frame:\nframe:\n") != 0:
+        fail("a capped repeat scored")
+    closed = "start:\n    call fillrect\nframe:\n    jmp frame\n"
+    if grpo.shaped_reward("cap", True, True, True, closed) != 0:
+        fail("a capped closed loop scored")
+    if grpo.shaped_reward("im_end", True, True, None, closed) <= 0:
+        fail("an assembled closed loop did not beat a cap")
     if grpo.duplicate_label_fraction("start:\nframe:\nwide:\n") != 0:
         fail("unique labels counted as duplicates")
     halt = "start:\n    call vsync\n    call halt_guest\n"
     body = "start:\n    call fillrect\nframe:\n    jmp frame\n"
-    if grpo.shaped_reward("im_end", True, False, None, halt) != 0.25:
-        fail("a halted stub scored the assemble reward")
+    if grpo.shaped_reward("im_end", True, False, None, halt) != 0:
+        fail("a halted stub scored")
+    if grpo.assemble_rate([True, False, False, False]) != 0.25:
+        fail("assemble rate is wrong")
+    if grpo.assemble_rate([]) != 0:
+        fail("an empty gate is not a failure")
     if grpo.shaped_reward("im_end", False, False, False, body) != 0.75:
         fail("a drawing that failed to assemble scored the assemble reward")
     if grpo.shaped_reward("im_end", True, True, None, body) != 2.0:
@@ -447,6 +456,13 @@ def test_round6_gate_and_resume():
             fail(f"resume sidecar: {grpo.read_resume(tmp)}")
         if grpo.resume_step(os.path.join(tmp, "missing")) != 0:
             fail("a missing checkpoint did not resume at step 0")
+    tap = flywheel.load_seed(next(s for s in catalog.SEEDS if s["id"] == "tap"))
+    rect = flywheel.load_seed(next(s for s in catalog.SEEDS if s["id"] == "rect"))
+    if flywheel.record_copies(tap, 8) != 8 or flywheel.record_copies(rect, 8) != 1:
+        fail("loop copies did not stay on the closed loops")
+    mut = flywheel.mutate(tap, __import__("random").Random(0), 1)[0]
+    if flywheel.record_copies(mut, 8) != 1:
+        fail("a loop mutation was repeated")
     print("round 6 gate and resume ok")
 
 

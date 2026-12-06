@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """GRPO on the flywheel prompts, scored by the QEMU oracle.
 
-A stopped listing that does not draw and does not jump back to `frame`
-scores 0.25. Assemble pays only after a `call fillrect` or `call putpixel`.
-A drawing program then scores 1 plus smoke progress, 2 plus progress when
-it also jumps back to `frame`, and 4 when `smoke_ok` is true. A cap still
-scores the duplicate-label fraction, and a cap that draws scores higher
-than a cap that does not. `smoke_ok` is the bar for keeping a checkpoint.
+A cap scores 0, and so does a stopped halt. Assemble pays only after a
+`call fillrect` or `call putpixel`. A drawing program then scores 1 plus
+smoke progress, 2 plus progress when it also jumps back to `frame`, and 4
+when `smoke_ok` is true. `--min-assemble` samples the loop prompts before
+any update and stops when too few assemble.
 
 A batch whose every reward is 0 is written out and the run stops before
 any update. A flat step is redrawn up to `--resample` times and then
@@ -121,13 +120,12 @@ def shaped_reward(stop, assemble_ok, back_edge, smoke, listing="", progress=0.0)
     jumped = has_back_edge(listing) if listing else bool(back_edge)
     painted = draws(listing)
     gained = clip01(progress)
+    # A cap scores 0, including one that draws. Fewer duplicate labels is
+    # not a goal. A stopped halt scores 0 too, so the stub does not beat a cap.
     if stop not in ("im_end", "eot"):
-        frac = 1.0 - duplicate_label_fraction(listing)
-        if painted or jumped:
-            return 0.75 + 0.25 * frac
-        return 0.2 * frac
+        return 0.0
     if not painted and not jumped:
-        return 0.25
+        return 0.0
     if not assemble_ok:
         return 0.75
     if not painted:
@@ -137,6 +135,13 @@ def shaped_reward(stop, assemble_ok, back_edge, smoke, listing="", progress=0.0)
     if jumped:
         return 2.0 + gained
     return 1.0 + gained
+
+
+def assemble_rate(flags):
+    """Fraction of samples that assembled. An empty draw is 0."""
+    if not flags:
+        return 0.0
+    return sum(1 for flag in flags if flag) / len(flags)
 
 
 def batch_is_zero(rewards):
@@ -497,7 +502,47 @@ def run(a):
 
     if start:
         print(f"grpo resume at step {start + 1}/{a.steps} updates {updates}", flush=True)
+    gate_ran = False
     try:
+        if a.min_assemble > 0 and start == 0:
+            picked = prompts_for_phase(rows, "loop", a.prompts, rng)
+            jobs = [(row["prompt"], _parent_for(row, parents)) for row in picked]
+            if not jobs:
+                raise SystemExit(f"no loop prompts in {a.data}")
+            flags = []
+            flat = []
+            print(f"grpo assemble gate on {len(jobs)} prompts x {a.group} "
+                  f"at {a.game_tokens} tokens", flush=True)
+            for prompt, parent in jobs:
+                prompt_ids = _prompt_ids(tok, prompt)
+                for _ in range(a.group):
+                    _gen, stop, text = _generate(
+                        policy, tok, prompt_ids, a.game_tokens, a.temperature, dev)
+                    listing = dialect.extract_listing(text) or ""
+                    scored = score(listing, stop, parent)
+                    flags.append(scored["assemble_ok"])
+                    flat.append({
+                        "prompt": prompt,
+                        "stop": stop,
+                        "listing": listing,
+                        "reward": scored["reward"],
+                        "assemble_ok": scored["assemble_ok"],
+                        "back_edge": scored["back_edge"],
+                        "smoke_ok": scored["smoke_ok"],
+                        "progress": scored["progress"],
+                        "step": -1,
+                        "phase": "gate",
+                        "tokens": a.game_tokens,
+                    })
+                    print(f"gate assemble {scored['assemble_ok']} stop {stop} "
+                          f"reward {scored['reward']}", flush=True)
+            rate = assemble_rate(flags)
+            dump_samples(a.dump, flat, append=False)
+            gate_ran = True
+            print(f"grpo assemble gate {rate:.2f} want {a.min_assemble}", flush=True)
+            if rate + 1e-9 < a.min_assemble:
+                print("grpo assemble gate failed; no update", flush=True)
+                return 3
         for step in range(start, a.steps):
             if a.rect_steps > 0:
                 phase, budget = phase_budget(step, a.rect_steps, a.rect_tokens, a.game_tokens)
@@ -547,7 +592,7 @@ def run(a):
 
             samples, rewards, flat, attempts, zero = collect_step(draw, a.group, a.resample)
             print(f"grpo step {step + 1} attempts {attempts}", flush=True)
-            dump_samples(a.dump, flat, append=step > 0)
+            dump_samples(a.dump, flat, append=step > 0 or gate_ran)
             if zero:
                 print(f"grpo batch scored 0. samples: {a.dump}", flush=True)
                 if a.ckpt and a.ckpt_every:
@@ -591,6 +636,8 @@ def main():
     p.add_argument("--rect-tokens", type=int, default=128)
     p.add_argument("--resample", type=int, default=3,
                    help="extra draws of a flat step before it is counted")
+    p.add_argument("--min-assemble", type=float, default=0.0,
+                   help="before any update, loop samples must assemble at least this fraction; 0 skips the gate")
     p.add_argument("--temperature", type=float, default=0.7)
     p.add_argument("--lr", type=float, default=1e-6)
     p.add_argument("--kl", type=float, default=0.02)

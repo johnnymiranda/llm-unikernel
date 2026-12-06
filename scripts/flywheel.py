@@ -40,6 +40,20 @@ EQU = re.compile(r"^(\s*)([A-Za-z_][A-Za-z0-9_]*)\s+equ\s+(0x[0-9A-Fa-f]+|\d+)\s
 RUN_FRAMES = {"loop": 300}
 
 
+def record_copies(prog, loop_copies=0):
+    """Seeds with a back-edge can be repeated so the close dominates SFT.
+
+    Mutations stay once. Rectangles keep their own copy count.
+    """
+    copies = int(prog.get("copies") or 1) if prog.get("origin") == "seed" else 1
+    if not loop_copies or prog.get("origin") != "seed":
+        return copies
+    import grpo
+    if grpo.has_back_edge(prog.get("source") or ""):
+        return int(loop_copies)
+    return copies
+
+
 def trainable_seed(spec):
     """Long games stay on disk for the self-test and stay out of the loss."""
     return spec.get("loss", True) and not spec.get("long")
@@ -377,6 +391,8 @@ def main():
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--run-timeout", type=int, default=0,
                    help="seconds for runframes; 0 uses 180. Still pictures stay at 20.")
+    p.add_argument("--loop-copies", type=int, default=0,
+                   help="repeat each closed-loop seed this many times; 0 keeps catalog copies")
     a = p.parse_args()
     os.makedirs(OUT, exist_ok=True)
     rng = random.Random(a.seed)
@@ -426,7 +442,7 @@ def main():
     records = []
     for prog in kept:
         # Copies apply to the hand-written seed only. Mutations stay once.
-        copies = int(prog.get("copies") or 1) if prog.get("origin") == "seed" else 1
+        copies = record_copies(prog, a.loop_copies)
         for _ in range(copies):
             for prompt in prog["prompts"]:
                 records.append({

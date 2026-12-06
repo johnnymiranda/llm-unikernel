@@ -353,3 +353,70 @@ Resume passes the same flags plus `--resume training/out/qwen3-0.6b-r6-ckpt`. `s
 
 `make llm_test` builds `build/host/llm_host` and the tiny ISO before `scripts/llm_test.py`. A fresh tree does not contain that binary.
 
+Measured from that run. The checkpoint is not promoted. The holdout matches round 4 on every row. GRPO took 32 steps and 29 updates. Steps 3, 6, and 8 were flat. Rectangle steps reached mean reward 3.4 to 4.0. Loop steps, at 1024 tokens, assembled on about 0.00 of samples (best 0.06). The cap fraction rose from 0.76 to 0.92, and mean reward rose from 0.67 to 0.81. That reward was the capped tier `0.75 + 0.25 * (1 - duplicate-label fraction)`. The gradient was fewer duplicate labels. `sft-r6.jsonl` matches `sft-r5.jsonl` at 68 records, and neither round ran SFT on it. The policy is still the round-4 SFT checkpoint, whose loss included the long games.
+
+| Metric | Round 4 SFT | Round 5 | Round 6 |
+| --- | --- | --- | --- |
+| `assemble_ok` | 3/5 | 4/5 | 3/5 |
+| `run_ok` | 3/5 | 4/5 | 3/5 |
+| `smoke_ok` | 2/5 | 1/5 | 2/5 |
+| `patch_at_1` | 1/2 | 1/2 | 1/2 |
+| `cap_hits` | 2/7 | 0/7 | 2/7 |
+
+Round 6 passes `rect-a` and `rect-b`. `pong-a` and `flappy-a` hit the cap. `pong-b` is a still frame. `repair-div` produces no line.
+
+## Round 7
+
+Stay on the 0.6B checkpoint. SFT the round-4 weights on a set where closed loops are the loss, then run GRPO from that SFT directory. The round-6 policy is not the base. A cap scores 0, and a stopped halt scores 0, so the first positive reward is a draw. An assembled draw scores at least 1.
+
+The flywheel keeps every key and color variant of the short loops (`--max-mutations 16`) and writes each closed-loop seed eight times (`--loop-copies 8`). Long games stay out. SFT is 4 epochs, learning rate 2e-5, context 4096. GRPO then samples the loop prompts at temperature 1.0 and 1024 tokens. It updates only when at least half of those samples assemble. Below that it saves nothing, packs the SFT checkpoint, writes `training/out/holdout-r7-sft.json`, and exits 3. The KL reference is the new SFT checkpoint. The other GRPO settings match round 6: 32 steps, group 8, 2 prompts, learning rate 1e-6, KL 0.05, rectangles for steps 1-8 at 128 tokens, then loops at 1024. Holdout generation stays at 3072. A rolling checkpoint is `training/out/qwen3-0.6b-r7-ckpt` every 4 steps.
+
+Promote when a holdout game passes `smoke_ok`, both rectangles pass smoke, and `assemble_ok` and `run_ok` are at least 4/5.
+
+```sh
+make iso
+make build/host/asmc build/host/llm_host
+python3 scripts/flywheel.py --out training/out/sft-r7.jsonl \
+    --max-mutations 16 --loop-copies 8 --seed 1 --run-timeout 180
+( cd training && uv sync )
+uv run --project training python training/train_sft.py \
+    --base training/out/qwen3-0.6b-r4 \
+    --data training/out/sft-r7.jsonl \
+    --out training/out/qwen3-0.6b-r7-sft \
+    --epochs 4 --lr 2e-5 --max-len 4096 --min-opt-steps 0
+uv run --project training python training/grpo.py \
+    --base training/out/qwen3-0.6b-r7-sft \
+    --ref training/out/qwen3-0.6b-r7-sft \
+    --data training/out/sft-r7.jsonl \
+    --out training/out/qwen3-0.6b-r7 \
+    --dump training/out/grpo-samples-r7.jsonl \
+    --steps 32 \
+    --group 8 \
+    --prompts 2 \
+    --temperature 1.0 \
+    --lr 1e-6 \
+    --kl 0.05 \
+    --game-tokens 1024 \
+    --rect-steps 8 \
+    --rect-tokens 128 \
+    --resample 3 \
+    --seed 1 \
+    --min-assemble 0.5 \
+    --ckpt training/out/qwen3-0.6b-r7-ckpt \
+    --ckpt-every 4
+uv run --project training python training/export_q8.py \
+    --hf training/out/qwen3-0.6b-r7 \
+    --out training/out/qwen3-0.6b-r7-q8.gguf \
+    --vocab hf
+python3 tools/pack_model.py \
+    training/out/qwen3-0.6b-r7-q8.gguf training/out/qwen3-0.6b-r7.bin
+python3 scripts/eval_holdout.py \
+    --model-bin training/out/qwen3-0.6b-r7.bin \
+    --out training/out/holdout-r7.json \
+    --tokens 160 --game-tokens 3072 \
+    --task-timeout 300 --send-timeout 30 \
+    --corpus training/out/sft-r7.jsonl
+```
+
+If GRPO prints `grpo assemble gate failed`, pack `training/out/qwen3-0.6b-r7-sft` and score that bin into `training/out/holdout-r7-sft.json`. Resume passes `--resume training/out/qwen3-0.6b-r7-ckpt` and skips the gate. `scripts/gpu_train.sh` runs this once `training/out/qwen3-0.6b-r6/` exists, and it reruns SFT only when that checkpoint sidecar is absent. `TAG=r6` still runs round 6.
+
