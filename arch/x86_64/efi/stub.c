@@ -30,6 +30,12 @@ static const EFI_GUID simple_fs_guid = {
     0x964E5B22, 0x6459, 0x11d2, {0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B}};
 static const EFI_GUID gop_guid = {
     0x9042A9DE, 0x23DC, 0x4A38, {0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A}};
+/* ACPI 2.0 RSDP, then ACPI 1.0. The configuration table pointer is physical
+   until SetVirtualAddressMap, which this stub never calls. */
+static const EFI_GUID acpi20_guid = {
+    0x8868e871, 0xe4f1, 0x11d3, {0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81}};
+static const EFI_GUID acpi10_guid = {
+    0xeb9d2d30, 0x2d88, 0x11d3, {0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d}};
 
 /* gcc may emit calls to these even with -fno-builtin. */
 void *memset(void *dst, int c, unsigned long long n) {
@@ -78,6 +84,39 @@ static EFI_STATUS fail(const char *what, EFI_STATUS st) {
     print_hex(st);
     print("\n");
     return st;
+}
+
+static int guid_eq(const EFI_GUID *a, const EFI_GUID *b) {
+    const uint8_t *x = (const uint8_t *)a;
+    const uint8_t *y = (const uint8_t *)b;
+    for (int i = 0; i < 16; i++) {
+        if (x[i] != y[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Physical address of the RSDP, or 0. Read before ExitBootServices. */
+static uint64_t find_rsdp(void) {
+    uint64_t v1 = 0;
+    UINTN n = ST->NumberOfTableEntries;
+    if (!ST->ConfigurationTable || n > 512) {
+        return 0;
+    }
+    for (UINTN i = 0; i < n; i++) {
+        void *table = ST->ConfigurationTable[i].VendorTable;
+        if (!table) {
+            continue;
+        }
+        if (guid_eq(&ST->ConfigurationTable[i].VendorGuid, &acpi20_guid)) {
+            return (uint64_t)(uintptr_t)table;
+        }
+        if (guid_eq(&ST->ConfigurationTable[i].VendorGuid, &acpi10_guid)) {
+            v1 = (uint64_t)(uintptr_t)table;
+        }
+    }
+    return v1;
 }
 
 static void copy_name(char *dst, const char *src, int cap) {
@@ -268,6 +307,27 @@ static void setup_gop(struct boot_info *info) {
     fb->present = 1;
 }
 
+/* A few bone pixels in the corner, written through the GOP linear buffer
+   before ExitBootServices. If the kernel never paints, this bar is what
+   remains on a machine with no serial port. console_init clears it. */
+static void mark_gop(const struct boot_info *info) {
+    uint32_t color;
+    uint8_t *fb;
+    if (!info->fb.present || info->fb.bpp != 32 || info->fb.pitch < 4) {
+        return;
+    }
+    color = ((uint32_t)0xC4u << info->fb.red_pos) | ((uint32_t)0xB4u << info->fb.green_pos) |
+            ((uint32_t)0x9Au << info->fb.blue_pos);
+    fb = (uint8_t *)(uintptr_t)info->fb.addr;
+    for (uint32_t y = 0; y < 4 && y < info->fb.height; y++) {
+        uint32_t *row = (uint32_t *)(fb + (uint64_t)y * info->fb.pitch);
+        uint32_t n = info->fb.width < 64 ? info->fb.width : 64;
+        for (uint32_t x = 0; x < n; x++) {
+            row[x] = color;
+        }
+    }
+}
+
 static uint32_t region_type(uint32_t efi_type) {
     switch (efi_type) {
     case EfiLoaderCode:
@@ -335,6 +395,8 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st) {
     struct boot_info *info = (struct boot_info *)(uintptr_t)info_addr;
     memset(info, 0, sizeof *info);
     info->method = BOOT_UEFI;
+    info->firmware = FW_UEFI;
+    info->acpi_rsdp = find_rsdp();
 
     EFI_LOADED_IMAGE_PROTOCOL *li;
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs;
@@ -384,6 +446,10 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st) {
     }
 
     setup_gop(info);
+    if (info->fb.present) {
+        mark_gop(info);
+        print("llm-unikernel efi: gop\n");
+    }
 
     /* The map buffer is allocated before the final GetMemoryMap, and with
        slack, because allocating it changes the map. */

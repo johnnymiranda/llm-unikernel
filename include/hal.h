@@ -13,6 +13,10 @@ void hal_interrupts_init(void);
 /* ASCII from the PS/2 keyboard, or a byte from the serial port. -1 if none. */
 int hal_poll_char(void);
 
+/* 1 if the 8042 answered the boot probe. A missing controller is 0, and the
+   keyboard IRQ stays masked. Valid only after hal_interrupts_init. */
+int hal_i8042_present(void);
+
 /* 100 Hz. The PIT until the local APIC timer is calibrated, then the APIC. */
 uint64_t hal_ticks(void);
 const char *hal_timer_name(void);

@@ -32,6 +32,12 @@ MEM_OVERRIDE = None
 BOOT_TIMEOUT = 90
 MODULE_MIB = 0
 EXTRA_REQUIRED = []
+# --bringup sets these. The happy path leaves them off: 8042 present, ACPI
+# present, no xHCI device on the default machine.
+NO_I8042 = False
+ACPI_OFF = False
+WITH_XHCI = False
+BRINGUP = False
 
 TEST_MODULE_NAME = "llm-unikernel-test"
 TEST_MODULE_MAGIC = b"LLMUKPG\0"
@@ -292,9 +298,14 @@ def machine_args(profile, tag):
     VM with ostype other, the CD-ROM on ide2, VGA std, and a blank scsi0
     ahead of the CD in the boot order."""
     accel = pick_accel()
+    props = ""
+    if NO_I8042:
+        props += ",i8042=off"
+    if ACPI_OFF:
+        props += ",acpi=off"
     if profile == "qemu":
         return [
-            "-machine", f"pc,accel={accel}", "-cpu", "qemu64", "-m", MEM_OVERRIDE or "512M", "-smp", "2",
+            "-machine", f"pc{props},accel={accel}", "-cpu", "qemu64", "-m", MEM_OVERRIDE or "512M", "-smp", "2",
         ] + (["-drive", f"file={DISK},format=raw,if=ide,index=0"] if DISK
              else ["-boot", "order=d", "-cdrom", ISO])
     machine = "pc" if profile == "pve-i440fx" else "q35"
@@ -303,7 +314,7 @@ def machine_args(profile, tag):
         os.remove(blank)
     subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", blank, "1G"], check=True)
     return [
-        "-machine", f"{machine},accel={accel}",
+        "-machine", f"{machine}{props},accel={accel}",
         "-cpu", PVE_V2_AES,
         "-m", MEM_OVERRIDE or "2048M", "-smp", "1",
         "-boot", "menu=on,strict=on,reboot-timeout=1000",
@@ -738,6 +749,12 @@ def boot(firmware, profile="qemu"):
     tag = firmware if profile == "qemu" else f"{firmware}-{profile}"
     if MODULE_MIB:
         tag = f"mod{MODULE_MIB}-{tag}"
+    if NO_I8042:
+        tag += "-no8042"
+    if ACPI_OFF:
+        tag += "-noacpi"
+    if WITH_XHCI:
+        tag += "-xhci"
     serial_path = os.path.join(BUILD, f"serial-{tag}.sock")
     mon_path = os.path.join(BUILD, f"mon-{tag}.sock")
     ppm_path = os.path.join(BUILD, f"boot-{tag}.ppm")
@@ -756,6 +773,8 @@ def boot(firmware, profile="qemu"):
         "-serial", "chardev:ser",
         "-monitor", f"unix:{mon_path},server,nowait",
     ]
+    if WITH_XHCI:
+        cmd.extend(["-device", "qemu-xhci,id=xhci"])
     if firmware in ("uefi", "uefi-native"):
         if not os.path.exists(OVMF_CODE):
             raise SystemExit(f"missing {OVMF_CODE}")
@@ -818,7 +837,8 @@ def boot(firmware, profile="qemu"):
                 needles = list(LOAD_NEEDLES) + needles
             seq_start = time.time()
             banner, times = wait_seq(ser, needles, BOOT_TIMEOUT, fail=GRUB_FAILURES)
-            mon_cmd(mon, "sendkey x")
+            if not NO_I8042:
+                mon_cmd(mon, "sendkey x")
             if b"llm-unikernel> " not in banner:
                 banner += wait_for(ser, "llm-unikernel> ", BOOT_TIMEOUT)
             # QEMU holds the guest until the serial client connects, so this
@@ -832,33 +852,52 @@ def boot(firmware, profile="qemu"):
                 f"--- {err_path}\n{tail(err_path, 20)}"
                 f"--- {trace_path} (tail)\n{tail(trace_path, 80)}"
             ) from None
-        # Enter on the PS/2 keyboard flushes the early key (or an empty line)
-        # and proves IRQ1 still fires.
-        mon_cmd(mon, "sendkey ret")
+        # Enter flushes the early key (or an empty line) and proves input
+        # still works. With no 8042 that has to be a serial byte.
+        if NO_I8042:
+            ser.sendall(b"\r")
+        else:
+            mon_cmd(mon, "sendkey ret")
         try:
             banner += wait_for(ser, "llm-unikernel> ", 10)
         except TimeoutError as exc:
-            raise TimeoutError(f"{tag}: ps/2 dead after a key pressed during boot: {exc}") from None
+            raise TimeoutError(f"{tag}: input dead after a key pressed during boot: {exc}") from None
         ser.sendall(b"status\r")
         after_status = wait_for(ser, "llm-unikernel> ", 10)
         text = (banner + after_status).decode(errors="replace")
 
-        for key in ("h", "e", "l", "p", "ret"):
-            mon_cmd(mon, f"sendkey {key}")
-            time.sleep(0.03)
-        after_help = wait_for(ser, "show this list", 10)
-        text += after_help.decode(errors="replace")
-        # Drain until the prompt returns so the framebuffer includes the help text.
-        try:
-            text += wait_for(ser, "llm-unikernel> ", 5).decode(errors="replace")
-        except TimeoutError:
-            pass
+        if NO_I8042:
+            ser.sendall(b"help\r")
+            text += wait_for(ser, "show this list", 10).decode(errors="replace")
+            try:
+                text += wait_for(ser, "llm-unikernel> ", 5).decode(errors="replace")
+            except TimeoutError:
+                pass
+            ser.sendall(b"diag\r")
+            text += wait_for(ser, "llm-unikernel> ", 10).decode(errors="replace")
+        else:
+            for key in ("h", "e", "l", "p", "ret"):
+                mon_cmd(mon, f"sendkey {key}")
+                time.sleep(0.03)
+            after_help = wait_for(ser, "show this list", 10)
+            text += after_help.decode(errors="replace")
+            # Drain until the prompt returns so the framebuffer includes the help text.
+            try:
+                text += wait_for(ser, "llm-unikernel> ", 5).decode(errors="replace")
+            except TimeoutError:
+                pass
+            if BRINGUP:
+                ser.sendall(b"diag\r")
+                text += wait_for(ser, "llm-unikernel> ", 10).decode(errors="replace")
 
         # Empty lines spread over more than one cursor blink period (0.6 s at
         # 100 Hz), so at least one Enter lands while the bar is showing. A bar
         # that is not erased on newline then stays behind on a prompt line.
         for _ in range(6):
-            mon_cmd(mon, "sendkey ret")
+            if NO_I8042:
+                ser.sendall(b"\r")
+            else:
+                mon_cmd(mon, "sendkey ret")
             time.sleep(0.15)
         time.sleep(0.3)
 
@@ -878,11 +917,34 @@ def boot(firmware, profile="qemu"):
             "timer      lapic timer is running at 100 hz",
             "selftest ok",
             "llm-unikernel> ",
-            "ps/2",
             "show this list",
             "pulse the 8042",
+            "bring-up",
+            "mcfg       ",
         ] + EXTRA_REQUIRED
+        if NO_I8042:
+            required.append("8042       no response")
+        else:
+            required.extend(["ps/2", "8042       present"])
+        if ACPI_OFF:
+            required.extend([
+                "acpi       not found",
+                "madt       not found",
+                "mcfg       not found",
+            ])
+        else:
+            required.extend(["acpi       rsdp", "madt       lapic"])
+        if WITH_XHCI:
+            required.extend(["xhci       1", "xhci 0     "])
+        else:
+            required.append("xhci       none")
+        if firmware == "bios":
+            required.append("firmware   bios")
+        else:
+            required.append("firmware   uefi")
         missing = [s for s in required if s not in text]
+        if BRINGUP and text.count("bring-up") < 2:
+            missing.append("diag reprint")
         if firmware == "bios" and "1024 x 768 x 32" not in text:
             missing.append("1024 x 768 x 32")
         if " x 32" not in text:
@@ -903,7 +965,7 @@ def boot(firmware, profile="qemu"):
             raise SystemExit(f"{tag}: cursor bar left behind; bars at (row, col) {bars}; see {png_path}")
         write_png(png_path, w, h, rgb)
         guest_note = ""
-        if profile == "qemu" and not MODULE_MIB:
+        if profile == "qemu" and not MODULE_MIB and not BRINGUP:
             guest_note = (guest_checks(ser, mon, tag) + repair_checks(ser, mon, tag)
                           + tool_checks(ser, tag))
         mon.sendall(b"quit\n")
@@ -921,6 +983,17 @@ def boot(firmware, profile="qemu"):
         err_file.close()
 
 
+def bringup(firmware):
+    """The edges the laptop can hit: no 8042, no ACPI, and an xHCI that is there.
+       OVMF does not boot with ACPI disabled, so that case is SeaBIOS only."""
+    global NO_I8042, ACPI_OFF, WITH_XHCI, BRINGUP
+    BRINGUP = True
+    NO_I8042, ACPI_OFF, WITH_XHCI = True, firmware == "bios", False
+    boot(firmware, "qemu")
+    NO_I8042, ACPI_OFF, WITH_XHCI = False, False, True
+    boot(firmware, "qemu")
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--firmware", choices=("bios", "uefi", "uefi-native"), default="bios")
@@ -931,8 +1004,11 @@ def main():
     p.add_argument("--mem", help="guest RAM, e.g. 3072M (default 512M/2048M by profile)")
     p.add_argument("--clean", action="store_true",
                    help="delete the module ISO and its staging tree afterwards")
+    p.add_argument("--bringup", action="store_true",
+                   help="missing 8042, missing ACPI (BIOS only), and one xHCI controller")
     args = p.parse_args()
     global ISO, DISK, MEM_OVERRIDE, BOOT_TIMEOUT, MODULE_MIB, LOAD_NEEDLES, LOADER
+    global NO_I8042, ACPI_OFF, WITH_XHCI, BRINGUP
     MEM_OVERRIDE = args.mem
     native = args.firmware == "uefi-native"
     if native:
@@ -959,6 +1035,11 @@ def main():
         if not os.path.exists(ISO):
             raise SystemExit(f"missing {ISO}; run make iso")
         check_el_torito()
+    if args.bringup:
+        if args.firmware == "uefi-native":
+            raise SystemExit("--bringup boots the GRUB ISO; use bios or uefi")
+        bringup(args.firmware)
+        return
     profiles = PROFILES if args.profile == "all" else (args.profile,)
     try:
         for profile in profiles:

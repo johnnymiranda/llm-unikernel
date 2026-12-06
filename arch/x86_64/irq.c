@@ -44,8 +44,14 @@ void pic_mask_timer(void) {
 
 void irq_init(void) {
     pic_remap();
+    /* IRQ1 stays masked until the probe says the 8042 answered. A missing
+       controller must not be asked for a scancode. */
+    outb(0x21, (uint8_t)(inb(0x21) | 0x02));
     pit_init();
-    ps2_drain();
+    if (ps2_probe()) {
+        ps2_drain();
+        outb(0x21, (uint8_t)(inb(0x21) & ~(uint8_t)0x02));
+    }
     __asm__ volatile("sti");
     /* The PIT keeps hal_ticks running if there is no APIC or calibration
        fails. Otherwise the APIC timer replaces it and IRQ0 is masked. */

@@ -23,13 +23,18 @@ make image    # build/llm-unikernel.iso, hybrid BIOS and UEFI
 make run      # QEMU, serial on the terminal
 make test     # SeaBIOS, serial log, PS/2 keys, framebuffer screenshot
 make test-uefi
+make test-bringup # 8042 missing, ACPI missing, and one xHCI, on both firmwares
 make efi-img      # FAT32 disk image with the native EFI stub, no GRUB
 make test-native  # boots it on OVMF
+make usb DEV=/dev/sdX            # print the USB write plan
+make usb DEV=/dev/sdX CONFIRM=yes  # write the hybrid ISO to that whole disk
 ```
+
+The laptop checklist is [`docs/BARE_METAL.md`](docs/BARE_METAL.md). `/dev/sdX` is a placeholder for the USB disk.
 
 `make run` uses a window when `DISPLAY` is set, and `-display none` otherwise. The serial console still works headless: the prompt is `llm-unikernel>`. Copy `local.mk.example` to `local.mk` for a local QEMU override (`-enable-kvm`, memory, a gtk display). `local.mk` is gitignored.
 
-The shell understands `help`, `status`, `mem`, `progs`, `run NAME`, `pong`, `ray`, `repair NAME`, `load`, `clear`, `echo`, `reboot`, and `halt`. `pong` is a hand-written guest in `guest/pong.s`, assembled by the kernel and run in ring 3: `w`/`s` move the left paddle, `q` quits, Esc stops any guest. `ray` links `guest/ray_column.s`, `guest/ray_door.s`, and `guest/ray_sprite.s`. The kernel owns the map and the sprite. `w`/`s` move, `a`/`d` turn, `e` opens the door ahead, `q` quits. The console is black, bone, and blood red. A running guest keeps its listing on the right. Input is PS/2 scancode set 1 and COM1 at 115200 8n1.
+The shell understands `help`, `status`, `diag`, `mem`, `progs`, `run NAME`, `pong`, `ray`, `repair NAME`, `load`, `clear`, `echo`, `reboot`, and `halt`. `pong` is a hand-written guest in `guest/pong.s`, assembled by the kernel and run in ring 3: `w`/`s` move the left paddle, `q` quits, Esc stops any guest. `ray` links `guest/ray_column.s`, `guest/ray_door.s`, and `guest/ray_sprite.s`. The kernel owns the map and the sprite. `w`/`s` move, `a`/`d` turn, `e` opens the door ahead, `q` quits. The console is black, bone, and blood red. A running guest keeps its listing on the right. Input is PS/2 scancode set 1 and COM1 at 115200 8n1.
 
 Phase 1 does not load a model. The ISO is a few megabytes of GRUB plus a kernel of a few tens of kilobytes.
 
@@ -142,6 +147,7 @@ qm start 9000
 | `arch/x86_64/` | Multiboot entry, long mode, page tables, IDT, PS/2, UART |
 | `kernel/` | Console and shell. No port I/O |
 | `docs/DESIGN.md` | Architecture, ABI, sandbox, roadmap, Framework Laptop 13 |
+| `docs/BARE_METAL.md` | USB stick, bring-up lines, laptop checklist |
 | `docs/TRAINING.md` | Fine-tune plan for one 32 GB GPU |
 | `training/` | Fine-tune scripts. Weights stay in `training/out/` |
 | `scripts/boot_test.py` | The QEMU test `make test` runs |

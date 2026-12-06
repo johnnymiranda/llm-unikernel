@@ -17,6 +17,16 @@ static inline void io_wait(void) {
     outb(0x80, 0);
 }
 
+static inline void outl(uint16_t port, uint32_t val) {
+    __asm__ volatile("outl %0, %1" : : "a"(val), "Nd"(port));
+}
+
+static inline uint32_t inl(uint16_t port) {
+    uint32_t v;
+    __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+
 /* Identity-map [phys, phys+length) with 2 MiB pages so the framebuffer (and,
    later, a high module) is writable. Returns 0 on success. */
 int arch_map_physical(uint64_t phys, uint64_t length);
@@ -59,6 +69,12 @@ void serial_putc(char c);
 int serial_poll(void);
 
 void ps2_init(void);
+/* Bounded probe. 1 if the controller answered, 0 if it did not. Safe to
+   call once, before sti. A second call returns the first result. */
+int ps2_probe(void);
+int ps2_present(void);
+/* Command byte after a successful probe. Only meaningful when present. */
+uint8_t ps2_config(void);
 void ps2_drain(void);
 void ps2_push_scancode(uint8_t sc);
 int ps2_poll_ascii(void);

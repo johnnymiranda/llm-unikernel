@@ -121,6 +121,11 @@ typedef struct {
     void *StdErr;
     void *RuntimeServices;
     EFI_BOOT_SERVICES *BootServices;
+    UINTN NumberOfTableEntries;
+    struct {
+        EFI_GUID VendorGuid;
+        void *VendorTable;
+    } *ConfigurationTable;
 } EFI_SYSTEM_TABLE;
 
 typedef struct {

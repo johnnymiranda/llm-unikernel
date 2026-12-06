@@ -1,4 +1,5 @@
 #include "bootinfo.h"
+#include "bringup.h"
 #include "console.h"
 #include "hal.h"
 #include "mem.h"
@@ -109,15 +110,7 @@ void kernel_main(const struct boot_info *info) {
     module_report(info);
     mem_init(info);
     mem_selftest();
-    console_write("keyboard   ps/2 irq 1, scancode set 1; serial on com1\n");
     model_init(info);
-    model_line();
-    console_putc('\n');
-    console_set_color(COL_DIM);
-    console_write("phases 1-6: assembler, ring-3 sandbox, repair loop, and qwen3 on the cpu.\n");
-    console_write("help lists the commands. ask, chat, pong, repair, progs.\n");
-    console_set_color(COL_FG);
-    console_putc('\n');
 
     hal_interrupts_init();
     for (int i = 0; i < 5000000 && hal_ticks() == 0; i++) {
@@ -130,6 +123,21 @@ void kernel_main(const struct boot_info *info) {
     } else {
         kprintf("timer      %s is running at 100 hz\n", hal_timer_name());
     }
+
+    /* After the 8042 probe, so the block can say whether it answered.
+       This is the screen to photograph: there is no UART on the laptop. */
+    diag_print();
+    if (hal_i8042_present()) {
+        console_write("keyboard   ps/2 8042 present, scancode set 1; serial on com1\n");
+    } else {
+        console_write("keyboard   8042 no response; serial on com1\n");
+    }
+    model_line();
+    console_putc('\n');
+    console_set_color(COL_DIM);
+    console_write("phases 1-6: assembler, ring-3 sandbox, repair loop, and qwen3 on the cpu.\n");
+    console_write("help lists the commands. ask, chat, pong, repair, progs.\n");
+    console_set_color(COL_FG);
     console_putc('\n');
 
     shell();

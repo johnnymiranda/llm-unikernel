@@ -1,3 +1,4 @@
+#include "bringup.h"
 #include "console.h"
 #include "guest.h"
 #include "model.h"
@@ -58,13 +59,18 @@ static void status(void) {
             (unsigned long long)(mem_largest_free() >> 20));
     kprintf("modules    %d\n", b->module_count);
     kprintf("timer      %s, 100 hz\n", hal_timer_name());
-    console_write("input      ps/2 scancode set 1, serial 115200 8n1\n");
+    if (hal_i8042_present()) {
+        console_write("input      ps/2 scancode set 1, serial 115200 8n1\n");
+    } else {
+        console_write("input      serial 115200 8n1, 8042 no response\n");
+    }
     model_line();
 }
 
 static void help(void) {
     console_write("help     show this list\n");
     console_write("status   firmware, cpu, framebuffer, memory\n");
+    console_write("diag     bring-up: firmware, framebuffer, acpi, 8042, xhci\n");
     console_write("mem      free and reserved physical ranges\n");
     console_write("progs    list the built-in guest programs\n");
     console_write("run X    assemble program X and run it; the listing stays on the right\n");
@@ -106,6 +112,8 @@ static void run_command(char *line) {
         help();
     } else if (strcmp(cmd, "status") == 0) {
         status();
+    } else if (strcmp(cmd, "diag") == 0) {
+        diag_print();
     } else if (strcmp(cmd, "mem") == 0) {
         mem_dump();
     } else if (strcmp(cmd, "progs") == 0) {
