@@ -9,7 +9,9 @@ the kernel side: SSE/AVX enabled, the module bound, the KV cache allocated,
 and the engine's arithmetic unchanged by the freestanding build. The
 engine itself is checked against llama.cpp on the real model (docs/DESIGN.md).
 
-Needs build/llm-unikernel-tiny.iso (make test-llm builds it) and build/host/llm_host.
+Needs build/llm-unikernel-tiny.iso and build/host/llm_host. A fresh tree has
+neither. `make llm_test` builds the host binary and the tiny ISO, then runs
+this script. `make test-llm` also runs the host prefill check.
 Under TCG it uses -cpu max, which has AVX2 and FMA.
 """
 
@@ -28,7 +30,11 @@ STEPS = 24
 
 
 def main():
-    want = subprocess.run([os.path.join(BUILD, "host", "llm_host"), TINY, "llmtest", str(STEPS), IDS],
+    host = os.path.join(BUILD, "host", "llm_host")
+    missing = [path for path in (host, TINY, ISO) if not os.path.exists(path)]
+    if missing:
+        raise SystemExit("missing " + ", ".join(missing) + "; run make llm_test")
+    want = subprocess.run([host, TINY, "llmtest", str(STEPS), IDS],
                           capture_output=True, text=True, check=True).stdout.strip()
     accel = os.environ.get("BOOT_TEST_ACCEL") or ("kvm" if os.access("/dev/kvm", os.W_OK) else "tcg")
     cpu = "host" if accel == "kvm" else "max"

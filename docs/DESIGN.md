@@ -144,7 +144,7 @@ Checked three ways:
 | --- | --- |
 | Tokenizer against `llama-tokenize` (llama.cpp b13002), 14 strings: contractions, whitespace runs, digits, punctuation, emoji, accents, a URL | 14 of 14 identical |
 | Greedy generation against `llama-completion --temp 0`, 6 prompts, 60 to 80 tokens | 5 identical; the 6th splits at a near-tie (top-2 logit margin 0.075) |
-| The kernel's `llmtest` against `build/host/llm_host` (same engine, hosted), `make test-llm` on a tiny random model, in CI under TCG `-cpu max` | identical tokens and logits |
+| The kernel's `llmtest` against `build/host/llm_host` (same engine, hosted), `make test-llm` on a tiny random model, in CI under TCG `-cpu max`. `make llm_test` builds that host binary and the tiny ISO first; a fresh tree does not contain them | identical tokens and logits |
 
 Speed, one core of a Ryzen 7 3800X, measured the way `llama-bench` measures (`llm_host bench`: a 128-token prompt, then 64 decode steps from an empty context), against llama.cpp b13002 on one thread of the same core:
 

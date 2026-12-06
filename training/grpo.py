@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
 """GRPO on the flywheel prompts, scored by the QEMU oracle.
 
-A completion that hits the token cap scores 0.5 * (1 - duplicate-label
-fraction). One that stops scores the ladder: 1, then 2 for assembling, 3
-for a back-edge to `frame`, 4 for `smoke_ok`. `smoke_ok` is still the bar
-for keeping a checkpoint. A batch whose every reward is 0 is written out
-and the run stops before any update. A flat step is redrawn up to
-`--resample` times and then counted.
+A stopped listing that does not draw and does not jump back to `frame`
+scores 0.25. Assemble pays only after a `call fillrect` or `call putpixel`.
+A drawing program then scores 1 plus smoke progress, 2 plus progress when
+it also jumps back to `frame`, and 4 when `smoke_ok` is true. A cap still
+scores the duplicate-label fraction, and a cap that draws scores higher
+than a cap that does not. `smoke_ok` is the bar for keeping a checkpoint.
 
-`--rect-steps` draws rectangles at `--rect-tokens`. Later steps draw the
-short loops at `--game-tokens`. Pong, rally, and volley are not prompts.
+A batch whose every reward is 0 is written out and the run stops before
+any update. A flat step is redrawn up to `--resample` times and then
+counted. `--ckpt-every` writes a rolling checkpoint so a stopped run
+resumes with `--resume`.
+
+`--rect-steps` samples rectangles at `--rect-tokens` and scores their
+pixels without requiring a back-edge. Later steps sample the short loops
+at `--game-tokens`. Pong, rally, and volley are not prompts.
 
 The policy starts from the SFT checkpoint. A frozen copy of that same
 checkpoint is the KL reference. No second model size is trained.
-
-    uv run python grpo.py --base out/qwen3-0.6b-r4 --ref out/qwen3-0.6b-r4 \\
-        --data out/sft-r5.jsonl --out out/qwen3-0.6b-r5 \\
-        --steps 32 --group 8 --prompts 2 --temperature 0.9 \\
-        --lr 5e-6 --kl 0.02 --game-tokens 512 \\
-        --rect-steps 8 --rect-tokens 128 --resample 3
 """
 
 import argparse
@@ -42,6 +42,7 @@ JUMP = re.compile(
     re.I | re.M,
 )
 FRAME = re.compile(r"^[ \t]*frame:", re.M)
+DRAW = re.compile(r"^[ \t]*call[ \t]+(fillrect|putpixel)\b", re.I | re.M)
 DROPPED = {"pong", "rally", "volley"}
 UPWEIGHT = {"tap", "swing", "bounce", "walker", "hopper"}
 
@@ -91,22 +92,51 @@ def has_back_edge(src):
     return False
 
 
-def shaped_reward(stop, assemble_ok, back_edge, smoke, listing=""):
-    """Ladder once the completion stops. A cap scores the label penalty.
+def draws(src):
+    """True when the listing calls fillrect or putpixel."""
+    return bool(DRAW.search(src or ""))
+
+
+def clip01(value):
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if value < 0.0:
+        return 0.0
+    if value > 1.0:
+        return 1.0
+    return value
+
+
+def shaped_reward(stop, assemble_ok, back_edge, smoke, listing="", progress=0.0):
+    """Assemble pays only after a draw. A bare halt scores 0.25.
 
     `smoke` is True, False, or None when the prompt has no judge. None does
-    not add the last point and does not take one away: a bounce has a
-    back-edge and no ball for the rally judge to watch.
+    not add the smoke point: a bounce can jump back to `frame` with no ball
+    for the rally judge to watch. `progress` is 0..1 from that judge.
+    `back_edge` is the assembled back-edge; the listing text is used when
+    it is non-empty.
     """
+    jumped = has_back_edge(listing) if listing else bool(back_edge)
+    painted = draws(listing)
+    gained = clip01(progress)
     if stop not in ("im_end", "eot"):
-        return 0.5 * (1.0 - duplicate_label_fraction(listing))
+        frac = 1.0 - duplicate_label_fraction(listing)
+        if painted or jumped:
+            return 0.75 + 0.25 * frac
+        return 0.2 * frac
+    if not painted and not jumped:
+        return 0.25
     if not assemble_ok:
-        return 1
-    if not back_edge:
-        return 2
-    if smoke is None or not smoke:
-        return 3
-    return 4
+        return 0.75
+    if not painted:
+        return 0.5
+    if smoke is True:
+        return 4.0
+    if jumped:
+        return 2.0 + gained
+    return 1.0 + gained
 
 
 def batch_is_zero(rewards):
@@ -245,25 +275,36 @@ def choose_prompts(rows, n, rng, parents=None):
     return (first + rest)[:n]
 
 
+def smoke_ready(assemble_ok, listing, spec):
+    """Pixels are scored for a drawing that assembled. A bare halt is not."""
+    return bool(assemble_ok and draws(listing) and spec)
+
+
 def score_listing(listing, stop, parent, vm):
     assemble_ok = False
     if listing:
         assemble_ok, _err = flywheel.assemble(listing)
     back = has_back_edge(listing) if assemble_ok else False
     smoke = None
+    progress = 0.0
     spec = smoke_spec((parent or {}).get("spec"))
-    if assemble_ok and back and spec is not None and vm is not None:
+    # A rectangle has no jmp frame. Score its pixels once it draws.
+    if smoke_ready(assemble_ok, listing, spec) and vm is not None:
         prog = {
             "source": listing,
             "kind": (parent or {}).get("kind") or "loop",
             "spec": spec,
         }
-        smoke, _detail = flywheel.smoke_oracle(vm, prog)
-    reward = shaped_reward(stop, assemble_ok, back, smoke, listing or "")
+        live = flywheel.smoke_report(vm, prog)
+        if live is not None:
+            smoke = bool(live.get("smoke_ok"))
+            progress = live.get("progress") or 0.0
+    reward = shaped_reward(stop, assemble_ok, back, smoke, listing or "", progress)
     return {
         "assemble_ok": assemble_ok,
         "back_edge": back,
         "smoke_ok": smoke,
+        "progress": progress,
         "reward": reward,
     }
 
@@ -368,6 +409,32 @@ def _update(policy, ref, samples, advantages, dev, lr, kl_coef, step):
     return True
 
 
+def read_resume(path):
+    """Next step and optimizer updates stored beside a rolling checkpoint."""
+    if not path:
+        return 0, 0
+    meta = os.path.join(path, "grpo_step.json")
+    if not os.path.exists(meta):
+        return 0, 0
+    with open(meta) as f:
+        body = json.load(f)
+    return int(body.get("step") or 0), int(body.get("updates") or 0)
+
+
+def resume_step(path):
+    """The next step stored beside a rolling checkpoint. Missing means 0."""
+    return read_resume(path)[0]
+
+
+def _checkpoint(policy, tok, path, step, updates):
+    os.makedirs(path, exist_ok=True)
+    policy.save_pretrained(path, safe_serialization=True)
+    tok.save_pretrained(path)
+    with open(os.path.join(path, "grpo_step.json"), "w") as f:
+        json.dump({"step": step + 1, "updates": updates}, f)
+    print(f"grpo checkpoint step {step + 1} in {path}", flush=True)
+
+
 def _load_rows(path):
     rows = []
     with open(path) as f:
@@ -391,8 +458,14 @@ def run(a):
     rows = _load_rows(a.data)
     rng = random.Random(a.seed)
     parents = _parents()
-    tok = AutoTokenizer.from_pretrained(a.base)
-    policy = AutoModelForCausalLM.from_pretrained(a.base, dtype=torch.float32)
+    start, updates = read_resume(a.resume) if a.resume else (0, 0)
+    if a.resume and not os.path.isdir(a.resume):
+        raise SystemExit(f"missing resume checkpoint {a.resume}")
+    if start >= a.steps:
+        raise SystemExit(f"checkpoint {a.resume} is already at step {start}")
+    weights = a.resume or a.base
+    tok = AutoTokenizer.from_pretrained(weights)
+    policy = AutoModelForCausalLM.from_pretrained(weights, dtype=torch.float32)
     ref = AutoModelForCausalLM.from_pretrained(a.ref or a.base, dtype=torch.bfloat16)
     dev = "cuda"
     policy.to(dev)
@@ -422,9 +495,10 @@ def run(a):
                 vm_holder[0] = GuestVM(flywheel.ISO)
             return score_listing(listing, stop, parent, None)
 
-    updates = 0
+    if start:
+        print(f"grpo resume at step {start + 1}/{a.steps} updates {updates}", flush=True)
     try:
-        for step in range(a.steps):
+        for step in range(start, a.steps):
             if a.rect_steps > 0:
                 phase, budget = phase_budget(step, a.rect_steps, a.rect_tokens, a.game_tokens)
                 picked = prompts_for_phase(rows, phase, a.prompts, rng)
@@ -457,6 +531,7 @@ def run(a):
                             "assemble_ok": scored["assemble_ok"],
                             "back_edge": scored["back_edge"],
                             "smoke_ok": scored["smoke_ok"],
+                            "progress": scored["progress"],
                             "step": step,
                             "phase": phase,
                             "tokens": budget,
@@ -475,14 +550,18 @@ def run(a):
             dump_samples(a.dump, flat, append=step > 0)
             if zero:
                 print(f"grpo batch scored 0. samples: {a.dump}", flush=True)
+                if a.ckpt and a.ckpt_every:
+                    _checkpoint(policy, tok, a.ckpt, step, updates)
                 return 2
             if step_is_flat(rewards, a.group):
                 print(f"grpo step {step + 1} flat after {attempts} draws; counting it",
                       flush=True)
-                continue
-            advantages = group_advantages(rewards, a.group)
-            if _update(policy, ref, samples, advantages, dev, a.lr, a.kl, step):
-                updates += 1
+            else:
+                advantages = group_advantages(rewards, a.group)
+                if _update(policy, ref, samples, advantages, dev, a.lr, a.kl, step):
+                    updates += 1
+            if a.ckpt and a.ckpt_every and (step + 1) % a.ckpt_every == 0:
+                _checkpoint(policy, tok, a.ckpt, step, updates)
     finally:
         if vm_holder[0] is not None:
             vm_holder[0].close()
@@ -516,6 +595,11 @@ def main():
     p.add_argument("--lr", type=float, default=1e-6)
     p.add_argument("--kl", type=float, default=0.02)
     p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--ckpt", default="", help="rolling checkpoint directory")
+    p.add_argument("--ckpt-every", type=int, default=0,
+                   help="write --ckpt every N completed steps; 0 leaves checkpointing off")
+    p.add_argument("--resume", default="",
+                   help="policy weights to resume; KL reference stays --ref. Step comes from grpo_step.json")
     p.add_argument("--no-qemu", action="store_true",
                    help="score assemble and the back-edge only")
     a = p.parse_args()
