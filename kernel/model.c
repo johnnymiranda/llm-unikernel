@@ -69,7 +69,14 @@ void model_init(const struct boot_info *info) {
     if (budget > mem_free_bytes() / 2) {
         budget = mem_free_bytes() / 2;
     }
-    if (llm_open(&M, (const void *)(uintptr_t)mod->start, mod->end - mod->start, 0, budget,
+    if (!mod->virt) {
+        why = "model module is not mapped";
+        return;
+    }
+    /* The virtual alias, not the physical address. A module past 1 GiB
+       crosses the guest window, and that identity range is gone while a
+       guest runs. */
+    if (llm_open(&M, (const void *)(uintptr_t)mod->virt, mod->end - mod->start, 0, budget,
                  &allocator, &why) != 0) {
         M = 0;
         return;
@@ -112,9 +119,12 @@ void model_line(void) {
         uint32_t ctx = llm_ctx_len(M);
         uint64_t kv = (uint64_t)h->n_layers * h->n_kv_heads * h->head_dim * 2 * 2 * ctx; /* K and V, halves */
         console_set_color(COL_GOOD);
-        kprintf("model      qwen3 %u layers, dim %u, vocab %u, ctx %u, kv %llu MiB, %llu MiB "
-                "of weights\n", h->n_layers, h->dim, h->vocab, ctx, (unsigned long long)(kv >> 20),
-                (unsigned long long)((mod->end - mod->start) >> 20));
+        kprintf("model      qwen3 %u layers, dim %u, heads %u/%u, vocab %u, ctx %u, kv %llu MiB, "
+                "%llu MiB of weights, %s\n",
+                h->n_layers, h->dim, h->n_heads, h->n_kv_heads, h->vocab, ctx,
+                (unsigned long long)(kv >> 20),
+                (unsigned long long)((mod->end - mod->start) >> 20),
+                h->output ? "untied head" : "tied embeddings");
         console_set_color(COL_FG);
     } else if (mod) {
         console_set_color(COL_RED);

@@ -144,14 +144,21 @@ $(BUILD)/host/llm_host: $(LLM_SRCS) tools/llm_host.c include/llm.h kernel/llm/ll
 	$(HOST_CC) -std=c11 -D_DEFAULT_SOURCE -O2 -march=x86-64-v3 -fno-math-errno -Wall -Wextra -Werror \
 		-I include -I kernel/llm -o $@ $(LLM_SRCS) tools/llm_host.c
 
-# The engine in the kernel against the engine on the host, on a tiny random
-# model: no download, fast enough for CI under TCG. Its ISO has its own name
-# so it never replaces the real model's.
+# The engine in the kernel against the engine on the host, on tiny random
+# models: no download, fast enough for CI under TCG. The ISOs have their own
+# names so they never replace a real model's. The first shape is the 0.6B
+# relationship (q_dim = 2*dim). The second is the 1.7B relationship
+# (q_dim = dim, 16/8 heads, feed-forward = 3*dim).
 test-llm: $(BUILD)/host/llm_host $(ELF)
 	python3 tools/pack_model.py --synthetic $(BUILD)/tiny.bin
 	$(BUILD)/host/llm_host $(BUILD)/tiny.bin prefillcheck 70
 	$(MAKE) iso-model MODEL_BIN=$(BUILD)/tiny.bin MODEL_GGUF= MODEL_ISO=$(BUILD)/llm-unikernel-tiny.iso
-	python3 scripts/llm_test.py
+	python3 scripts/llm_test.py --expect "dim 64," --expect "heads 4/2" --expect "tied embeddings"
+	python3 tools/pack_model.py --synthetic --shape 1.7b $(BUILD)/tiny17.bin
+	$(BUILD)/host/llm_host $(BUILD)/tiny17.bin prefillcheck 70
+	$(MAKE) iso-model MODEL_BIN=$(BUILD)/tiny17.bin MODEL_GGUF= MODEL_ISO=$(BUILD)/llm-unikernel-tiny17.iso
+	python3 scripts/llm_test.py --bin $(BUILD)/tiny17.bin --iso $(BUILD)/llm-unikernel-tiny17.iso \
+		--expect "dim 256," --expect "heads 16/8" --expect "tied embeddings"
 
 efi: $(EFI)
 

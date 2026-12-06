@@ -17,9 +17,15 @@ static inline void io_wait(void) {
     outb(0x80, 0);
 }
 
-/* Identity-map [phys, phys+length) with 2 MiB pages so the framebuffer (and,
-   later, a high module) is writable. Returns 0 on success. */
+/* Identity-map [phys, phys+length) with 2 MiB pages so the framebuffer (and
+   RAM above 4 GiB) is writable. Returns 0 on success. */
 int arch_map_physical(uint64_t phys, uint64_t length);
+/* Map [phys, phys+length) at virt, 2 MiB pages, read-only. Both addresses
+   and the length are 2 MiB aligned. Returns 0 on success. */
+int arch_map_window(uint64_t virt, uint64_t phys, uint64_t length);
+/* cover nonzero: the two identity PDEs at 0x40000000 become not-present.
+   cover zero: they are put back. */
+void arch_cover_guest_alias(int cover);
 
 struct boot_info;
 void boot_reserve(struct boot_info *bi, uint64_t base, uint64_t length, const char *what);

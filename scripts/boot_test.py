@@ -36,6 +36,14 @@ EXTRA_REQUIRED = []
 TEST_MODULE_NAME = "llm-unikernel-test"
 TEST_MODULE_MAGIC = b"LLMUKPG\0"
 TEST_MODULE_PAGE = 4096
+# Same FNV-1a-64 the kernel uses. Image checksum is each page's first 24
+# bytes and last 8. Last-page checksum is all 4096 bytes of the last page,
+# snapshotted before page 0's checksum slots are filled (those bytes stay
+# zero in the hash).
+FNV_OFFSET = 14695981039346656037
+FNV_PRIME = 1099511628211
+FNV_MASK = (1 << 64) - 1
+TEST_MODULE_TAIL = 0xC0FFEE
 # GRUB prints these when it cannot load the kernel or a module. Fail at once
 # instead of waiting out the boot timeout.
 GRUB_FAILURES = (b"error: ", b"out of memory")
@@ -110,13 +118,34 @@ def wait_seq(sock, needles, timeout, fail=()):
     return data, times
 
 
+def fnv_mem(h, data):
+    for b in data:
+        h ^= b
+        h = (h * FNV_PRIME) & FNV_MASK
+    return h
+
+
 def write_test_module(path, mib):
-    """MiB of pages, each starting with magic, page index, page count."""
+    """MiB of pages. Each page is magic, index, count, zeros, and a tail word.
+    Page 0 stores the image checksum and the last page's checksum. The kernel
+    reads both through its module window, including with the guest alias covered."""
     pages = mib * 1024 * 1024 // TEST_MODULE_PAGE
-    pad = b"\0" * (TEST_MODULE_PAGE - 24)
+    magic = struct.unpack("<Q", TEST_MODULE_MAGIC)[0]
+    page = bytearray(TEST_MODULE_PAGE)
+    image = FNV_OFFSET
+    last = None
     with open(path, "wb") as f:
         for p in range(pages):
-            f.write(TEST_MODULE_MAGIC + struct.pack("<QQ", p, pages) + pad)
+            struct.pack_into("<QQQ", page, 0, magic, p, pages)
+            struct.pack_into("<Q", page, 4088, (p ^ pages ^ TEST_MODULE_TAIL) & FNV_MASK)
+            image = fnv_mem(image, page[:24])
+            image = fnv_mem(image, page[4088:])
+            if p + 1 == pages:
+                last = bytes(page)
+            f.write(page)
+        last_sum = fnv_mem(FNV_OFFSET, last)
+        f.seek(24)
+        f.write(struct.pack("<QQ", image, last_sum))
 
 
 def build_module_img(mib):
@@ -887,6 +916,8 @@ def boot(firmware, profile="qemu"):
             missing.append("1024 x 768 x 32")
         if " x 32" not in text:
             missing.append("32bpp framebuffer")
+        if "modtest    FAIL" in text or "virtual map failed" in text:
+            raise SystemExit("module selftest failed\n" + text)
         if missing:
             raise SystemExit("serial log missing: " + ", ".join(missing) + "\n" + text)
 
@@ -951,7 +982,19 @@ def main():
         # GRUB reads the module through the firmware disk services, and TCG
         # is slow at that. The point is to measure it, not to race it.
         BOOT_TIMEOUT = 1800
-        EXTRA_REQUIRED.extend([f"modules    1", TEST_MODULE_NAME, "modtest    ok"])
+        EXTRA_REQUIRED.extend([
+            "modules    1",
+            TEST_MODULE_NAME,
+            "modtest    ok",
+            "checksum 0x",
+            "last page",
+            "virt 0x2000",
+            "guest alias covered, last page readable",
+        ])
+        # 1024 MiB placed after the kernel crosses 0x40000000, where the
+        # guest window lives. The kernel must still read that page.
+        if args.module_mib >= 1024:
+            EXTRA_REQUIRED.append("overlap readable")
     if native:
         if not os.path.exists(DISK):
             raise SystemExit(f"missing {DISK}; run make efi-img")

@@ -1,6 +1,7 @@
 #ifndef LLM_UNIKERNEL_LLM_H
 #define LLM_UNIKERNEL_LLM_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 /* The flat model image tools/pack_model.py writes from a Q8_0 GGUF, and the
@@ -35,7 +36,7 @@ struct llm_header {
     uint32_t tok_endoftext, tok_im_start, tok_im_end, tok_think, tok_think_end;
     uint32_t pad0;
 
-    uint64_t embed;     /* Q8 [vocab, dim]; also the output head (tied) */
+    uint64_t embed;     /* Q8 [vocab, dim]. The output head when `output` is 0. */
     uint64_t out_norm;  /* f32 [dim] */
     uint64_t rope_cos;  /* f32 [rope_len][head_dim/2] */
     uint64_t rope_sin;
@@ -48,7 +49,15 @@ struct llm_header {
     uint64_t tok_off, tok_bytes, merges, byte_tok;
     uint32_t n_merges;
     uint32_t pad1;
+
+    /* 0: the output head is `embed` (tied). Otherwise a Q8 [vocab, dim]
+       matrix, same layout as the embedding. Older images leave this zero,
+       which is the tied case. */
+    uint64_t output;
 };
+
+_Static_assert(offsetof(struct llm_header, embed) == 88, "llm_header.embed");
+_Static_assert(offsetof(struct llm_header, output) == 168, "llm_header.output");
 
 struct llm_merge {
     uint64_t key;

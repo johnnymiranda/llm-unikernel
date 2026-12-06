@@ -28,6 +28,14 @@ int hal_fpu_init(void);
    success. */
 #define HAL_MAP_LIMIT 0x1000000000ull /* 64 GiB */
 int hal_map_ram(uint64_t base, uint64_t length);
+/* Map [phys, phys+length) at virt with 2 MiB pages. virt, phys, and length
+   are 2 MiB aligned. virt is above HAL_MAP_LIMIT. Read-only, supervisor.
+   0 on success. */
+int hal_map_window(uint64_t virt, uint64_t phys, uint64_t length);
+/* Drop or restore the identity pages the guest window replaces
+   (GUEST_CODE_BASE for GUEST_ALIAS_BYTES). A module window is a different
+   virtual range, so it stays. */
+void hal_cover_guest_alias(int cover);
 void hal_halt(void) __attribute__((noreturn));
 
 #endif

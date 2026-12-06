@@ -52,6 +52,20 @@ you> ...
 
 `model` shows the shape, context, and sampling; `temp 0` makes answers greedy and repeatable.
 
+Qwen3-1.7B Q8_0 is the fallback when the 0.6B fine-tune does not clear the game bar. The official file is 1.83 GB. Pack it and boot an 8 GiB guest. The script checks the kernel's first greedy tokens against the host build of the same engine. The model line should report 28 layers, dim 2048, 16/8 heads, and tied embeddings. The guest needs AVX2 and FMA. The script uses KVM when it is available; a 1.7B decode under TCG will not finish in a useful time. CI does not download weights.
+
+```sh
+LLM_UNIKERNEL_MODEL_URL=https://huggingface.co/Qwen/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q8_0.gguf \
+LLM_UNIKERNEL_MODEL_PATH=models/Qwen3-1.7B-Q8_0.gguf \
+  scripts/fetch-model.sh
+make iso-model MODEL_GGUF=models/Qwen3-1.7B-Q8_0.gguf \
+  MODEL_BIN=build/qwen3-1.7b.bin MODEL_ISO=build/llm-unikernel-1.7b.iso
+python3 scripts/llm_test.py --bin build/qwen3-1.7b.bin \
+  --iso build/llm-unikernel-1.7b.iso --mem 8G --steps 8 --ids 1,2,3 \
+  --boot-timeout 600 --timeout 1800 \
+  --expect "dim 2048," --expect "heads 16/8" --expect "tied embeddings"
+```
+
 `agent` gives the model tools, including ones it writes itself in assembly: ask it to define a tool and call it. `tools` lists them, and `toolcall JSON` runs a call by hand.
 
 ## Model weights
@@ -62,7 +76,7 @@ Not in git. The base file the inference phase will pack is Qwen3-0.6B Q8_0, Apac
 scripts/fetch-model.sh
 ```
 
-That writes `models/Qwen3-0.6B-Q8_0.gguf` (about 610 MiB). `models/` and `*.gguf` are gitignored. Copy `.env.example` to `.env` to point the script somewhere else. The running kernel does not read the file yet.
+That writes `models/Qwen3-0.6B-Q8_0.gguf` (about 610 MiB). `models/` and `*.gguf` are gitignored. Copy `.env.example` to `.env` to point the script somewhere else. `make iso-model` packs the file and the kernel reads it as the module named `model`. The 1.7B command above is the same path with a different URL.
 
 ## Proxmox
 

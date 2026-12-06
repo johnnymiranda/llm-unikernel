@@ -1,5 +1,7 @@
 #!/bin/sh
-# Download the base model. The kernel does not load it yet, and the file is gitignored.
+# Download a base GGUF into models/. The file is gitignored.
+# The default is Qwen3-0.6B Q8_0. For Qwen3-1.7B, set LLM_UNIKERNEL_MODEL_URL
+# and LLM_UNIKERNEL_MODEL_PATH as the README shows, then pack with make iso-model.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
