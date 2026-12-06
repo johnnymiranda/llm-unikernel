@@ -70,7 +70,7 @@ static void help(void) {
     console_write("run X    assemble program X and run it; the listing stays on the right\n");
     console_write("runframes N X   run X, stopping after N vsyncs\n");
     console_write("pong     run pong (w/s move, q quits, esc stops any guest)\n");
-    console_write("ray      linked raycaster (w/s move, a/d turn, e opens, q quits)\n");
+    console_write("ray      doom-like (w/s move, a/d turn, f shoots, e opens, q quits)\n");
     console_write("repair X run X through the repair loop with its scripted patches\n");
     console_write("load     read a listing until a line .end; it becomes program user\n");
     console_write("ask X    one question to the model, answer streamed (esc stops)\n");

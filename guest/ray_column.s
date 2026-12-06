@@ -1,7 +1,8 @@
 ; DDA column. The kernel owns the map; this generation asks map_cell.
-; `ray` links ray_door.s and ray_sprite.s after this file. An unknown key
-; jumps to more_keys. draw_view calls draw_sprites once the columns are up.
-; w/s move, a/d turn, q quits. Positions are 16.16 cell units.
+; `ray` links ray_door.s, ray_sprite.s, and ray_shot.s after this file.
+; An unknown key jumps to more_keys. draw_view calls draw_sprites once
+; the columns are up. w/s move, a/d turn, q quits. A step that would land
+; in a wall or a closed door stays put. Positions are 16.16 cell units.
 
 STRIDE equ 8
 TURN   equ 4
