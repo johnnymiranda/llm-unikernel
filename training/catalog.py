@@ -35,6 +35,8 @@ SEEDS = [
         "path": "training/seeds/walker.s",
         "kind": "loop",
         "curriculum": True,
+        "copies": 4,
+        "weight": 4,
         "prompts": [
             "A 40 by 28 block of color 0xE07020 walks right across a 0x181410 field and wraps before x=900.",
         ],
@@ -63,7 +65,8 @@ SEEDS = [
         "path": "training/seeds/tap.s",
         "kind": "loop",
         "curriculum": True,
-        "copies": 1,
+        "copies": 4,
+        "weight": 4,
         "prompts": [
             "Near bat answers w and s, q quits. Ball 0xE07020 crosses field 0x181410, the bat is 0x40A0C0, and a 0xC0A030 mark is drawn once the ball meets a side.",
         ],
@@ -77,7 +80,8 @@ SEEDS = [
         "path": "training/seeds/swing.s",
         "kind": "loop",
         "curriculum": True,
-        "copies": 1,
+        "copies": 4,
+        "weight": 4,
         "prompts": [
             "Near bat answers w and s, q quits. Ball 0x8040C0 starts right of center on field 0x101218, the bat is 0x20C0A0, and a white mark is drawn once the ball meets a side.",
         ],
@@ -91,6 +95,7 @@ SEEDS = [
         "path": "guest/pong.s",
         "kind": "loop",
         "long": True,
+        "loss": False,
         "curriculum": True,
         "copies": 1,
         "prompts": [
@@ -107,7 +112,8 @@ SEEDS = [
         "path": "training/seeds/hopper.s",
         "kind": "halt",
         "curriculum": True,
-        "copies": 2,
+        "copies": 4,
+        "weight": 4,
         "prompts": [
             "A 24 by 20 square of color 0xC060D0 falls under gravity, c sets its vertical speed upward, a 0x3A7A3A bar approaches from the right, and a collision with that bar or the bottom edge ends the program.",
         ],
@@ -118,7 +124,8 @@ SEEDS = [
         "path": "training/seeds/bounce.s",
         "kind": "loop",
         "curriculum": True,
-        "copies": 2,
+        "copies": 4,
+        "weight": 4,
         "prompts": [
             "A 16 by 16 block of color 0x44AAFF moves across a 0x181410 field and reverses direction at each screen edge.",
         ],
@@ -129,6 +136,7 @@ SEEDS = [
         "path": "training/seeds/rally.s",
         "kind": "loop",
         "long": True,
+        "loss": False,
         "curriculum": True,
         "copies": 1,
         "prompts": [
@@ -145,6 +153,7 @@ SEEDS = [
         "path": "training/seeds/volley.s",
         "kind": "loop",
         "long": True,
+        "loss": False,
         "curriculum": True,
         "copies": 1,
         "prompts": [

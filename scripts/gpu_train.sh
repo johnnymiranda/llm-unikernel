@@ -29,11 +29,20 @@
 # train 1.7B. Outputs are training/out/qwen3-0.6b-r4-grpo and
 # training/out/holdout-r4.json.
 #
+# Round 5, once training/out/qwen3-0.6b-r4/ (the round-4 SFT checkpoint)
+# is already there: GRPO from that directory. The round-4 GRPO directory
+# is not the base. Pong, rally, and volley are left out of the set.
+# Steps 1-8 sample rectangles at 128 tokens. Steps 9-32 sample the short
+# loops at 512 tokens. The holdout stays at 3072 tokens. It does not
+# train 1.7B. Outputs are training/out/qwen3-0.6b-r5.bin and
+# training/out/holdout-r5.json.
+#
 # TAG=r1 forces a fresh round 1. TAG=r2 forces round 2. TAG=r3 forces
-# round 3 even when round-3 weights are present. BASE overrides the 0.6B
-# starting weights. BASE_17 overrides the 1.7B starting weights.
-# WHICH=0.6b or WHICH=1.7b runs one of the two. Rounds 3 and 4 default
-# to WHICH=0.6b. 1.7B is only on the round-2 path.
+# round 3 even when round-3 weights are present. TAG=r4 forces round 4
+# even when the round-4 SFT directory is present. BASE overrides the 0.6B
+# starting weights on rounds 1-4. BASE_17 overrides the 1.7B starting
+# weights. WHICH=0.6b or WHICH=1.7b runs one of the two. Rounds 3, 4,
+# and 5 default to WHICH=0.6b. 1.7B is only on the round-2 path.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -44,9 +53,12 @@ R2_HF=$OUT/qwen3-0.6b-r2
 R2_BIN=$OUT/qwen3-0.6b-r2.bin
 R3_HF=$OUT/qwen3-0.6b-r3
 R3_BIN=$OUT/qwen3-0.6b-r3.bin
+R4_HF=$OUT/qwen3-0.6b-r4
 GAME_TOKENS=${GAME_TOKENS:-3072}
 
-if [ -z "${TAG:-}" ] && [ -f "$R3_BIN" ] && [ -d "$R3_HF" ]; then
+if [ -z "${TAG:-}" ] && [ -d "$R4_HF" ]; then
+    TAG=r5
+elif [ -z "${TAG:-}" ] && [ -f "$R3_BIN" ] && [ -d "$R3_HF" ]; then
     TAG=r4
 elif [ -z "${TAG:-}" ] && [ -f "$R2_BIN" ] && [ -d "$R2_HF" ]; then
     TAG=r3
@@ -54,10 +66,14 @@ elif [ -z "${TAG:-}" ] && [ -f "$PREV_BIN" ] && [ -d "$PREV_HF" ]; then
     TAG=r2
 fi
 TAG=${TAG:-r1}
-if [ "$TAG" = r3 ] || [ "$TAG" = r4 ]; then
+if [ "$TAG" = r3 ] || [ "$TAG" = r4 ] || [ "$TAG" = r5 ]; then
     WHICH=${WHICH:-0.6b}
 else
     WHICH=${WHICH:-both}
+fi
+if [ "$TAG" = r5 ] && [ "$WHICH" != 0.6b ]; then
+    echo "round 5 trains the 0.6B checkpoint only" >&2
+    exit 1
 fi
 
 if [ "$TAG" = r1 ]; then
@@ -72,6 +88,17 @@ if [ "$TAG" = r1 ]; then
     EVAL_TOKENS=${EVAL_TOKENS:-160}
     MIN_OPT=${MIN_OPT:-0}
     SAMPLE_BIN=
+elif [ "$TAG" = r5 ]; then
+    if [ ! -d "$R4_HF" ]; then
+        echo "round 5 needs $R4_HF, the round-4 SFT checkpoint" >&2
+        exit 1
+    fi
+    DATA=$OUT/sft-r5.jsonl
+    GRPO_OUT=$OUT/qwen3-0.6b-r5
+    GGUF_OUT=$OUT/qwen3-0.6b-r5-q8.gguf
+    BIN_OUT=$OUT/qwen3-0.6b-r5.bin
+    REPORT=$OUT/holdout-r5.json
+    TRAIN_BASE=$R4_HF
 elif [ "$TAG" = r4 ]; then
     if [ ! -f "$R3_BIN" ] || [ ! -d "$R3_HF" ]; then
         echo "round 4 needs $R3_BIN and $R3_HF" >&2
@@ -142,6 +169,11 @@ fi
 
 if [ "$TAG" = r1 ]; then
     python3 scripts/flywheel.py --out "$DATA"
+elif [ "$TAG" = r5 ]; then
+    python3 scripts/flywheel.py --out "$DATA" \
+        --max-mutations 6 \
+        --seed 1 \
+        --run-timeout 180
 else
     python3 scripts/flywheel.py --out "$DATA" \
         --model-bin "$SAMPLE_BIN" \
@@ -173,7 +205,43 @@ train_eval() {
     echo "holdout report: $report"
 }
 
-if [ "$TAG" = r4 ]; then
+if [ "$TAG" = r5 ]; then
+    set +e
+    uv run --project training python training/grpo.py \
+        --base "$TRAIN_BASE" \
+        --ref "$TRAIN_BASE" \
+        --data "$DATA" \
+        --out "$GRPO_OUT" \
+        --dump "$OUT/grpo-samples-r5.jsonl" \
+        --steps 32 \
+        --group 8 \
+        --prompts 2 \
+        --temperature 0.9 \
+        --lr 5e-6 \
+        --kl 0.02 \
+        --game-tokens 512 \
+        --rect-steps 8 \
+        --rect-tokens 128 \
+        --resample 3 \
+        --seed 1
+    grpo_status=$?
+    set -e
+    if [ "$grpo_status" -eq 2 ]; then
+        echo "grpo batch scored 0. samples: $OUT/grpo-samples-r5.jsonl" >&2
+        exit 2
+    fi
+    if [ "$grpo_status" -ne 0 ]; then
+        exit "$grpo_status"
+    fi
+    uv run --project training python training/export_q8.py \
+        --hf "$GRPO_OUT" --out "$GGUF_OUT" --vocab hf
+    python3 tools/pack_model.py "$GGUF_OUT" "$BIN_OUT"
+    python3 scripts/eval_holdout.py --model-bin "$BIN_OUT" --out "$REPORT" \
+        --tokens 160 --game-tokens 3072 \
+        --task-timeout 300 --send-timeout 30 \
+        --corpus "$DATA"
+    echo "holdout report: $REPORT"
+elif [ "$TAG" = r4 ]; then
     uv run --project training python training/train_sft.py \
         --base "$TRAIN_BASE" --data "$DATA" --out "$HF_OUT" \
         --epochs "$EPOCHS" --max-len "$MAX_LEN" --min-opt-steps "$MIN_OPT"

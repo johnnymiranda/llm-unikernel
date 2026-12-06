@@ -40,6 +40,11 @@ EQU = re.compile(r"^(\s*)([A-Za-z_][A-Za-z0-9_]*)\s+equ\s+(0x[0-9A-Fa-f]+|\d+)\s
 RUN_FRAMES = {"loop": 300}
 
 
+def trainable_seed(spec):
+    """Long games stay on disk for the self-test and stay out of the loss."""
+    return spec.get("loss", True) and not spec.get("long")
+
+
 def load_seed(spec):
     path = os.path.join(ROOT, spec["path"])
     with open(path) as f:
@@ -361,7 +366,7 @@ def main():
     os.makedirs(OUT, exist_ok=True)
     rng = random.Random(a.seed)
 
-    programs = [load_seed(s) for s in catalog.SEEDS]
+    programs = [load_seed(s) for s in catalog.SEEDS if trainable_seed(s)]
     mutants = []
     for prog in programs:
         mutants.extend(mutate(prog, rng, a.max_mutations))
@@ -416,6 +421,7 @@ def main():
                     "source": prog["origin"],
                     "id": prog["id"],
                     "task_kind": prog["kind"],
+                    "spec": prog.get("spec") or {},
                 })
 
     sample_kept = sample_drop = cap_hits = 0
