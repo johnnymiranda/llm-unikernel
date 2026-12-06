@@ -55,7 +55,7 @@ open_dec_row:
 open_look:
     mov rdi, r14
     mov rsi, r15
-    call map_cell
+    call cell_at
     test rax, rax
     jz open_next
     mov rcx, rax
@@ -65,6 +65,15 @@ open_look:
     mov rdi, r14
     mov rsi, r15
     call door_open
+    test rax, rax
+    jz open_done
+    mov rax, [grid_on]
+    test rax, rax
+    jz open_done
+    mov rax, r15
+    imul rax, [grid_w]
+    add rax, r14
+    mov qword [grid+rax*8], 0
     jmp open_done
 open_next:
     inc rbx
