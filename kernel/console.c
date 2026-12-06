@@ -28,6 +28,18 @@ static const char *status_text = "  no model";
    without repainting that cell, so every write erases the bar first;
    otherwise a newline or backspace leaves a stray bar behind. */
 static int cursor_r = -1, cursor_c = -1;
+/* Set while the right-hand strip shows a guest's listing. */
+static int panel_live;
+
+static uint32_t view_w(void) {
+    if (!fb) {
+        return 0;
+    }
+    if (!panel_live || fb->width < (uint32_t)GUEST_PANEL_W + 320) {
+        return fb->width;
+    }
+    return fb->width - (uint32_t)GUEST_PANEL_W;
+}
 
 static uint32_t pack(uint32_t rgb) {
     uint32_t r = (rgb >> 16) & 0xFFu;
@@ -109,7 +121,8 @@ static void paint_status(void) {
     if (!ready) {
         return;
     }
-    fill_rect(0, 0, (int)fb->width, 36, packed_bar);
+    int bar_w = (int)view_w();
+    fill_rect(0, 0, bar_w, 36, packed_bar);
     const char *left = "LLM-UNIKERNEL";
     int x = ORIGIN_X;
     for (int i = 0; left[i]; i++, x += CELL_W) {
@@ -120,7 +133,7 @@ static void paint_status(void) {
         draw_glyph(x, 10, (unsigned char)mid[i], pack(COL_DIM), packed_bar);
     }
     const char *right = "long mode";
-    int rx = (int)fb->width - ORIGIN_X - (int)strlen(right) * CELL_W;
+    int rx = bar_w - ORIGIN_X - (int)strlen(right) * CELL_W;
     for (int i = 0; right[i]; i++, rx += CELL_W) {
         draw_glyph(rx, 10, (unsigned char)right[i], pack(COL_GOOD), packed_bar);
     }
@@ -151,8 +164,8 @@ void console_fill_px(int64_t x, int64_t y, int64_t w, int64_t h, uint32_t rgb) {
     }
     int64_t x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
     int64_t x1 = x + w, y1 = y + h;
-    if (x1 > (int64_t)fb->width) {
-        x1 = fb->width;
+    if (x1 > (int64_t)view_w()) {
+        x1 = view_w();
     }
     if (y1 > (int64_t)fb->height) {
         y1 = fb->height;
@@ -170,17 +183,195 @@ void console_fill_px(int64_t x, int64_t y, int64_t w, int64_t h, uint32_t rgb) {
 }
 
 uint32_t console_fb_width(void) {
-    return ready ? fb->width : 0;
+    return ready ? view_w() : 0;
 }
 
 uint32_t console_fb_height(void) {
     return ready ? fb->height : 0;
 }
 
+static char *put_u(char *p, unsigned v) {
+    char tmp[10];
+    int n = 0;
+    do {
+        tmp[n++] = (char)('0' + (v % 10));
+        v /= 10;
+    } while (v);
+    while (n > 0) {
+        *p++ = tmp[--n];
+    }
+    return p;
+}
+
+static int is_label_line(const char *s, int len) {
+    int i = 0;
+    while (i < len && (s[i] == ' ' || s[i] == '\t')) {
+        i++;
+    }
+    if (i >= len) {
+        return 0;
+    }
+    if (s[i] == ';') {
+        return 0;
+    }
+    int j = i;
+    while (j < len && s[j] != ' ' && s[j] != '\t') {
+        j++;
+    }
+    if (j > i && s[j - 1] == ':') {
+        return 1;
+    }
+    for (int k = 0; k + 4 < len; k++) {
+        if ((k == 0 || s[k - 1] == ' ' || s[k - 1] == '\t') && s[k] == 'e' && s[k + 1] == 'q' &&
+            s[k + 2] == 'u' && (s[k + 3] == ' ' || s[k + 3] == '\t')) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void draw_text(int x, int y, const char *s, int n, uint32_t ink, uint32_t paper) {
+    uint32_t pk = pack(ink);
+    uint32_t pp = pack(paper);
+    for (int i = 0; i < n; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (ch < 32) {
+            ch = ' ';
+        }
+        draw_glyph(x, y, ch, pk, pp);
+        x += CELL_W;
+    }
+}
+
+/* The listing of the program that is running. A long file shows its top
+   and a count of how much is below. */
+static void draw_listing(const char *name, const char *src) {
+    int x0 = (int)view_w();
+    int pw = (int)fb->width - x0;
+    int ph = (int)fb->height;
+    uint32_t paper = COL_PANEL;
+    fill_rect(x0, 0, pw, ph, pack(paper));
+    fill_rect(x0, 0, 4, ph, pack(COL_RED));
+    fill_rect(x0, 0, pw, 28, pack(COL_BAR));
+    draw_text(x0 + 12, 6, "ASSEMBLY", 8, COL_RED, COL_BAR);
+    int name_n = 0;
+    while (name[name_n] && name_n < 24) {
+        name_n++;
+    }
+    if (name_n) {
+        int nx = x0 + pw - 8 - name_n * CELL_W;
+        if (nx < x0 + 12 + 9 * CELL_W) {
+            nx = x0 + 12 + 9 * CELL_W;
+        }
+        draw_text(nx, 6, name, name_n, COL_AMBER, COL_BAR);
+    }
+    int cols = (pw - 12) / CELL_W;
+    int gutter = 5;
+    int text_cols = cols - gutter;
+    if (text_cols < 8) {
+        return;
+    }
+    int rows_fit = (ph - 36) / CELL_H;
+    if (rows_fit < 1) {
+        return;
+    }
+    int total = 0;
+    for (const char *q = src; *q; q++) {
+        if (*q == '\n') {
+            total++;
+        }
+    }
+    if (src[0] && (total == 0 || src[strlen(src) - 1] != '\n')) {
+        total++;
+    }
+    int body = rows_fit;
+    int truncated = total > rows_fit;
+    if (truncated) {
+        body = rows_fit - 1;
+    }
+    const char *p = src;
+    for (int shown = 0; shown < body && *p; shown++) {
+        const char *nl = p;
+        while (*nl && *nl != '\n' && *nl != '\r') {
+            nl++;
+        }
+        int len = (int)(nl - p);
+        uint32_t ink = COL_FG;
+        int sp = 0;
+        while (sp < len && (p[sp] == ' ' || p[sp] == '\t')) {
+            sp++;
+        }
+        if (sp < len && p[sp] == ';') {
+            ink = COL_DIM;
+        } else if (is_label_line(p, len)) {
+            ink = COL_AMBER;
+        }
+        char num[8];
+        char *np = num;
+        int line_no = shown + 1;
+        int width = 4;
+        unsigned div = 1000;
+        int started = 0;
+        for (int d = 0; d < width; d++) {
+            int digit = (line_no / (int)div) % 10;
+            if (digit || started || d == width - 1) {
+                *np++ = (char)('0' + digit);
+                started = 1;
+            } else {
+                *np++ = ' ';
+            }
+            div /= 10;
+        }
+        *np = 0;
+        int y = 34 + shown * CELL_H;
+        draw_text(x0 + 8, y, num, 4, COL_DIM, paper);
+        draw_text(x0 + 8 + 4 * CELL_W, y, " ", 1, COL_DIM, paper);
+        int n = len < text_cols ? len : text_cols;
+        draw_text(x0 + 8 + gutter * CELL_W, y, p, n, ink, paper);
+        if (*nl == '\r') {
+            nl++;
+        }
+        p = *nl == '\n' ? nl + 1 : nl;
+    }
+    if (truncated) {
+        char foot[32];
+        char *fp = foot;
+        fp = put_u(fp, (unsigned)body);
+        const char *mid = " of ";
+        while (*mid) {
+            *fp++ = *mid++;
+        }
+        fp = put_u(fp, (unsigned)total);
+        const char *tail = " lines";
+        while (*tail) {
+            *fp++ = *tail++;
+        }
+        *fp = 0;
+        int n = (int)(fp - foot);
+        if (n > cols) {
+            n = cols;
+        }
+        draw_text(x0 + 8, 34 + body * CELL_H, foot, n, COL_AMBER, paper);
+    }
+}
+
+void console_guest_begin(const char *name, const char *src) {
+    panel_live = 0;
+    if (!ready || !src || !name) {
+        return;
+    }
+    if (fb->width < (uint32_t)GUEST_PANEL_W + 320 || fb->height < 200) {
+        return;
+    }
+    panel_live = 1;
+    draw_listing(name, src);
+}
+
 void console_refresh(void) {
     if (!ready) {
         return;
     }
+    panel_live = 0;
     fill_rect(0, 0, (int)fb->width, (int)fb->height, packed_bg);
     paint_status();
     redraw_all();

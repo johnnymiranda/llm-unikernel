@@ -80,7 +80,7 @@ int world_open(int64_t x, int64_t y) {
    north view shows it beside the door and an east or south view does not. */
 static const int64_t sprite_x[] = {((int64_t)14 << 16) + 32768};
 static const int64_t sprite_y[] = {((int64_t)6 << 16) + 32768};
-static const uint32_t sprite_rgb[] = {0xD4577Au};
+static const uint32_t sprite_rgb[] = {0xA84838u};
 
 int world_sprite_n(void) {
     return (int)(sizeof sprite_x / sizeof sprite_x[0]);

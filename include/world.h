@@ -14,8 +14,8 @@
    them. The column draws a closed door's color. The door generation opens
    one. The sprite generation draws the billboards. */
 
-#define WORLD_WALL 0x6B4F3Au
-#define WORLD_DOOR_COLOR 0xC4A15Au
+#define WORLD_WALL 0x6A3A28u
+#define WORLD_DOOR_COLOR 0x8C5A32u
 #define WORLD_DOOR 0x01000000u
 
 int world_w(void);

@@ -29,7 +29,7 @@ start:
     mov [py], rax
     mov qword [pdx], 6
     mov qword [pdy], 3
-    ; The shell's status line is the bat color and its text is the tally color.
+    ; Wipe the shell. Its pixels must not count as a bat or a tally.
     mov rdi, 0
     mov rsi, 0
     mov rdx, [wide]

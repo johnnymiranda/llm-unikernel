@@ -358,6 +358,7 @@ static void guest_command_capped(const char *name, uint64_t frames) {
         src = p->src;
     }
     struct guest_report rep;
+    console_guest_begin(name, src);
     console_status("  guest running   esc stops it");
     if (frames) {
         guest_run_limited(src, frames, &rep);
@@ -373,8 +374,8 @@ static void guest_command_capped(const char *name, uint64_t frames) {
         while (hal_poll_char() < 0) {
             __asm__ volatile("hlt");
         }
-        console_refresh();
     }
+    console_refresh();
     console_status(0);
     guest_print_report(name, src, &rep);
     if (linked) {

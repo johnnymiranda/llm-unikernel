@@ -67,7 +67,7 @@ static void help(void) {
     console_write("status   firmware, cpu, framebuffer, memory\n");
     console_write("mem      free and reserved physical ranges\n");
     console_write("progs    list the built-in guest programs\n");
-    console_write("run X    assemble program X and run it in ring 3\n");
+    console_write("run X    assemble program X and run it; the listing stays on the right\n");
     console_write("runframes N X   run X, stopping after N vsyncs\n");
     console_write("pong     run pong (w/s move, q quits, esc stops any guest)\n");
     console_write("ray      linked raycaster (w/s move, a/d turn, e opens, q quits)\n");

@@ -219,16 +219,24 @@ def write_png(path, w, h, rgb):
 PVE_V2_AES = "qemu64,+aes,+popcnt,+pni,+sse4.1,+sse4.2,+ssse3"
 PROFILES = ("qemu", "pve-i440fx", "pve-q35")
 
-# kernel/console.c geometry and include/console.h COL_AMBER. The blinking
-# cursor is an amber bar over the bottom 3 pixel rows of one cell.
+# kernel/console.c geometry and include/console.h. The blinking cursor is a
+# gold bar over the bottom 3 pixel rows of one cell. The guest rectangle is
+# still the old amber; it is a program color, not the console.
 CON_ORIGIN_X, CON_ORIGIN_Y, CELL_W, CELL_H = 20, 44, 8, 16
-AMBER = bytes((0xF0, 0xA2, 0x02))
-# kernel/world.h WORLD_WALL, guest/ray_column.s CEIL and FLOOR.
-RAY_WALL = bytes((0x6B, 0x4F, 0x3A))
-RAY_CEIL = bytes((0x1C, 0x24, 0x30))
-RAY_FLOOR = bytes((0x3A, 0x31, 0x28))
-RAY_DOOR = bytes((0xC4, 0xA1, 0x5A))
-RAY_SPRITE = bytes((0xD4, 0x57, 0x7A))
+CURSOR = bytes((0xE4, 0xC1, 0x5A))
+RECT = bytes((0xF0, 0xA2, 0x02))
+# include/console.h GUEST_PANEL_W, COL_RED, COL_FG. The listing occupies the
+# right strip while a guest runs. Fractions below are measured on the view.
+PANEL_W = 384
+PANEL_RED = bytes((0xB4, 0x32, 0x28))
+PANEL_FG = bytes((0xC4, 0xB4, 0x9A))
+# kernel/world.h WORLD_WALL / WORLD_DOOR_COLOR, guest/ray_column.s CEIL and FLOOR,
+# and the sprite in kernel/world.c.
+RAY_WALL = bytes((0x6A, 0x3A, 0x28))
+RAY_CEIL = bytes((0x16, 0x12, 0x10))
+RAY_FLOOR = bytes((0x3C, 0x2A, 0x22))
+RAY_DOOR = bytes((0x8C, 0x5A, 0x32))
+RAY_SPRITE = bytes((0xA8, 0x48, 0x38))
 
 
 def cursor_bars(w, h, rgb):
@@ -239,7 +247,7 @@ def cursor_bars(w, h, rgb):
         for c in range((w - CON_ORIGIN_X * 2) // CELL_W):
             x = CON_ORIGIN_X + c * CELL_W
             y = CON_ORIGIN_Y + r * CELL_H
-            if all(rgb[((y + yy) * w + x) * 3:((y + yy) * w + x + CELL_W) * 3] == AMBER * CELL_W
+            if all(rgb[((y + yy) * w + x) * 3:((y + yy) * w + x + CELL_W) * 3] == CURSOR * CELL_W
                    for yy in range(CELL_H - 3, CELL_H)):
                 found.append((r, c))
     return found
@@ -511,6 +519,51 @@ def tool_checks(ser, tag):
     return f"  tools: {len(TOOL_CALLS)} calls ok"
 
 
+def view_w(w):
+    return w - PANEL_W if w > PANEL_W + 320 else w
+
+
+def color_frac_view(rgb, w, h, color):
+    vw = view_w(w)
+    n = 0
+    for y in range(h):
+        base = y * w * 3
+        for x in range(vw):
+            i = base + x * 3
+            if rgb[i:i + 3] == color:
+                n += 1
+    return n / (vw * h)
+
+
+def row_frac_view(rgb, w, y, color):
+    vw = view_w(w)
+    base = y * w * 3
+    n = 0
+    for x in range(vw):
+        i = base + x * 3
+        if rgb[i:i + 3] == color:
+            n += 1
+    return n / vw
+
+
+def assert_listing(tag, rgb, w, h, where):
+    """The right strip is the assembled listing: a red rule and bone text."""
+    if w <= PANEL_W + 320:
+        return
+    x0 = w - PANEL_W
+    red = bone = 0
+    for y in range(h):
+        base = y * w * 3
+        for x in range(x0, w):
+            px = rgb[base + x * 3:base + x * 3 + 3]
+            if px == PANEL_RED:
+                red += 1
+            elif px == PANEL_FG:
+                bone += 1
+    if red < 40 or bone < 200:
+        raise SystemExit(f"{tag}: {where} listing panel red {red} bone {bone}")
+
+
 def color_frac(rgb, color):
     n = 0
     for i in range(0, len(rgb), 3):
@@ -538,7 +591,8 @@ def guest_checks(ser, mon, tag):
     wait_for(ser, "guest-exit: press a key", 20)
     w, h, rgb = screendump(mon, ppm)
     amber = sum(1 for y in range(40, 64) for x in range(40, 120)
-                if rgb[(y * w + x) * 3:(y * w + x) * 3 + 3] == AMBER)
+                if rgb[(y * w + x) * 3:(y * w + x) * 3 + 3] == RECT)
+    assert_listing(tag, rgb, w, h, "rect")
     if amber != 80 * 24:
         raise SystemExit(f"{tag}: rect drew {amber} amber pixels in its 80x24 box, want 1920")
     write_png(os.path.join(BUILD, f"guest-rect-{tag}.png"), w, h, rgb)
@@ -602,11 +656,12 @@ def guest_checks(ser, mon, tag):
     if h < 200 or w < 320:
         raise SystemExit(f"{tag}: ray framebuffer is {w}x{h}")
     yb = h // 5
-    east_band = row_frac(rgb, w, yb, RAY_WALL)
-    east_top = row_frac(rgb, w, 0, RAY_CEIL)
-    east_bot = row_frac(rgb, w, h - 1, RAY_FLOOR)
-    east_wall = color_frac(rgb, RAY_WALL)
+    east_band = row_frac_view(rgb, w, yb, RAY_WALL)
+    east_top = row_frac_view(rgb, w, 0, RAY_CEIL)
+    east_bot = row_frac_view(rgb, w, h - 1, RAY_FLOOR)
+    east_wall = color_frac_view(rgb, w, h, RAY_WALL)
     write_png(os.path.join(BUILD, f"guest-ray-east-{tag}.png"), w, h, rgb)
+    assert_listing(tag, rgb, w, h, "ray")
     if east_band < 0.98 or east_top < 0.98 or east_bot < 0.98 or not 0.60 < east_wall < 0.75:
         raise SystemExit(
             f"{tag}: ray east band {east_band:.3f} top {east_top:.3f} "
@@ -617,10 +672,10 @@ def guest_checks(ser, mon, tag):
     time.sleep(0.8)
     w, h, rgb = screendump(mon, ppm)
     yb = h // 5
-    south_band = row_frac(rgb, w, yb, RAY_CEIL)
-    south_top = row_frac(rgb, w, 0, RAY_CEIL)
-    south_bot = row_frac(rgb, w, h - 1, RAY_FLOOR)
-    south_wall = color_frac(rgb, RAY_WALL)
+    south_band = row_frac_view(rgb, w, yb, RAY_CEIL)
+    south_top = row_frac_view(rgb, w, 0, RAY_CEIL)
+    south_bot = row_frac_view(rgb, w, h - 1, RAY_FLOOR)
+    south_wall = color_frac_view(rgb, w, h, RAY_WALL)
     write_png(os.path.join(BUILD, f"guest-ray-south-{tag}.png"), w, h, rgb)
     if south_band < 0.98 or south_top < 0.98 or south_bot < 0.98 or not 0.12 < south_wall < 0.32:
         raise SystemExit(
@@ -633,23 +688,25 @@ def guest_checks(ser, mon, tag):
         time.sleep(0.04)
     time.sleep(0.8)
     w, h, rgb = fullest_shot(mon, ppm, RAY_SPRITE)
-    north_door = color_frac(rgb, RAY_DOOR)
-    north_sprite = color_frac(rgb, RAY_SPRITE)
-    center = rgb[((h // 2) * w + w // 2) * 3:((h // 2) * w + w // 2) * 3 + 3]
+    north_door = color_frac_view(rgb, w, h, RAY_DOOR)
+    north_sprite = color_frac_view(rgb, w, h, RAY_SPRITE)
+    cx = view_w(w) // 2
+    center = rgb[((h // 2) * w + cx) * 3:((h // 2) * w + cx) * 3 + 3]
     write_png(os.path.join(BUILD, f"guest-ray-north-{tag}.png"), w, h, rgb)
-    if (center != RAY_DOOR or not 0.02 < north_door < 0.08 or not 0.10 < north_sprite < 0.22):
+    if (center != RAY_DOOR or not 0.02 < north_door < 0.08 or not 0.15 < north_sprite < 0.28):
         raise SystemExit(
             f"{tag}: ray north door {north_door:.3f} sprite {north_sprite:.3f} "
             f"center {center.hex()}")
     mon_cmd(mon, "sendkey e")
     time.sleep(0.8)
     w, h, rgb = fullest_shot(mon, ppm, RAY_SPRITE)
-    open_door = color_frac(rgb, RAY_DOOR)
-    open_sprite = color_frac(rgb, RAY_SPRITE)
-    open_wall = color_frac(rgb, RAY_WALL)
-    center = rgb[((h // 2) * w + w // 2) * 3:((h // 2) * w + w // 2) * 3 + 3]
+    open_door = color_frac_view(rgb, w, h, RAY_DOOR)
+    open_sprite = color_frac_view(rgb, w, h, RAY_SPRITE)
+    open_wall = color_frac_view(rgb, w, h, RAY_WALL)
+    cx = view_w(w) // 2
+    center = rgb[((h // 2) * w + cx) * 3:((h // 2) * w + cx) * 3 + 3]
     write_png(os.path.join(BUILD, f"guest-ray-open-{tag}.png"), w, h, rgb)
-    if center != RAY_WALL or open_door > 0.005 or not 0.10 < open_sprite < 0.22 or open_wall < 0.05:
+    if center != RAY_WALL or open_door > 0.005 or not 0.15 < open_sprite < 0.28 or open_wall < 0.05:
         raise SystemExit(
             f"{tag}: ray open door {open_door:.3f} sprite {open_sprite:.3f} "
             f"wall {open_wall:.3f} center {center.hex()}")

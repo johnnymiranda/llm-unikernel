@@ -8,8 +8,8 @@ TURN   equ 4
 ONE    equ 65536
 FRAC   equ 65535
 FOV    equ 43691
-CEIL   equ 0x1C2430
-FLOOR  equ 0x3A3128
+CEIL   equ 0x161210
+FLOOR  equ 0x3C2A22
 BIG    equ 0x7fffffff
 
 start:
