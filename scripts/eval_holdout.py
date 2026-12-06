@@ -16,12 +16,15 @@ harvested from one sandbox failure, not the prefix.
 Every run prints the holdout leak check against training/out/sft.jsonl when
 that file exists, or against --corpus when a round wrote a different JSONL.
 Game prompts are generated with --game-tokens (3072). A row records whether
-generation ended on <|im_end|> or hit that cap.
+generation ended on <|im_end|> or hit that cap. Each model task boots its own
+guest. A serial write that the guest stops reading raises TimeoutError, and
+that task is recorded and skipped. `--task-timeout` bounds the whole task.
 """
 
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
 
@@ -170,38 +173,111 @@ def self_test(vm):
     return rows
 
 
-def model_eval(vm, model_bin, n, game_n, temp_milli):
-    rows = []
+def run_bounded(seconds, fn):
+    """Run fn on the main thread, or raise TimeoutError when seconds elapse."""
+    if seconds <= 0:
+        return fn()
+
+    def handle(signum, frame):
+        raise TimeoutError(f"task exceeded {seconds}s")
+
+    old = signal.signal(signal.SIGALRM, handle)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        return fn()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def isolate(open_vm, calls):
+    """A fresh guest for every call. A timeout is that task's result, not the next task's guest.
+
+    The return list matches `calls`. A failed call contributes the exception.
+    """
+    out = []
+    for call in calls:
+        vm = open_vm()
+        try:
+            out.append(call(vm))
+        except (TimeoutError, EOFError, OSError) as exc:
+            out.append(exc)
+        finally:
+            try:
+                vm.close()
+            except Exception:
+                pass
+    return out
+
+
+def _fail_row(task, meta, exc):
+    detail = f"guest timeout: {exc}"
+    if len(detail) > 240:
+        detail = detail[:240]
+    row = {"id": task["id"], "kind": task["kind"], "detail": detail}
+    row.update(meta)
+    if task["kind"] == "repair":
+        row["patch_at_1"] = False
+    else:
+        row.update(assemble_ok=False, run_ok=False, smoke_ok=False, asm="")
+    return row
+
+
+def model_eval_isolated(iso, model_bin, n, game_n, temp_milli, task_timeout, send_timeout):
+    """Generate every listing, then score each one on its own guest.
+
+    A guest that stops reading serial is closed. The next task boots a new one.
+    Listings are already in hand, so a wedged score does not drop the rest.
+    """
+    calls = []
+    metas = []
     rates = []
     for task in holdout.PROGRAMS:
         budget = game_n if task["kind"] in ("pong", "flappy") else n
         text, stop, rate, rc = generate(model_bin, dialect.user_text(task["prompt"]), budget, temp_milli)
         rates.append(rate)
         listing = dialect.extract_listing(text)
-        row = score_program(vm, task, listing)
-        row["gen_rc"] = rc
-        row["rate"] = rate
-        row["stop"] = stop
-        row["gen_tokens"] = budget
-        row["listing_lines"] = 0 if not listing else listing.count("\n")
-        row["listing"] = listing or ""
-        rows.append(row)
+        meta = {
+            "gen_rc": rc, "rate": rate, "stop": stop, "gen_tokens": budget,
+            "listing_lines": 0 if not listing else listing.count("\n"),
+            "listing": listing or "",
+        }
+
+        def score(vm, task=task, listing=listing, meta=meta):
+            row = run_bounded(task_timeout, lambda: score_program(vm, task, listing))
+            row.update(meta)
+            return row
+
+        calls.append(score)
+        metas.append((task, meta))
     for task in holdout.REPAIRS:
-        prompt, harvested = harvest_repair_prompt(vm, task)
-        if not prompt:
-            rows.append({"id": task["id"], "kind": "repair", "patch_at_1": False,
-                         "detail": "could not harvest repair prompt"})
-            continue
-        text, stop, rate, rc = generate(model_bin, prompt, 64, temp_milli)
-        rates.append(rate)
-        line = dialect.extract_repair_line(text)
-        row = score_repair(vm, task, line)
-        row["rate"] = rate
-        row["gen_rc"] = rc
-        row["stop"] = stop
-        row["gen_tokens"] = 64
-        row["line"] = line
-        rows.append(row)
+        def score_repair_task(vm, task=task):
+            def body():
+                prompt, _harvested = harvest_repair_prompt(vm, task)
+                if not prompt:
+                    return {"id": task["id"], "kind": "repair", "patch_at_1": False,
+                            "detail": "could not harvest repair prompt"}
+                text, stop, rate, rc = generate(model_bin, prompt, 64, temp_milli)
+                rates.append(rate)
+                line = dialect.extract_repair_line(text)
+                row = score_repair(vm, task, line)
+                row.update(rate=rate, gen_rc=rc, stop=stop, gen_tokens=64, line=line)
+                return row
+            return run_bounded(task_timeout, body)
+
+        calls.append(score_repair_task)
+        metas.append((task, {}))
+
+    def open_vm():
+        return GuestVM(iso, send_timeout=send_timeout)
+
+    scored = isolate(open_vm, calls)
+    rows = []
+    for (task, meta), result in zip(metas, scored):
+        if isinstance(result, Exception):
+            rows.append(_fail_row(task, meta, result))
+        else:
+            rows.append(result)
     return rows, rates
 
 
@@ -244,25 +320,31 @@ def main():
     p.add_argument("--temp-milli", type=int, default=0)
     p.add_argument("--corpus", help="JSONL to leak-check. Default is training/out/sft.jsonl, else the seeds.")
     p.add_argument("--out", help="write the rows as JSON")
+    p.add_argument("--task-timeout", type=int, default=300,
+                   help="seconds for one holdout task before that guest is discarded")
+    p.add_argument("--send-timeout", type=int, default=30,
+                   help="seconds for one serial write before it is a timeout")
     a = p.parse_args()
     leak = leak_block(a.corpus)
     if not a.self_test and not a.model_bin:
         print("nothing to score; pass --self-test or --model-bin")
         return 0 if leak["clean"] else 1
-    vm = GuestVM(a.iso)
-    try:
-        rows = []
-        if a.self_test:
+    rows = []
+    if a.self_test:
+        vm = GuestVM(a.iso, send_timeout=a.send_timeout)
+        try:
             rows.extend(self_test(vm))
-        if a.model_bin:
-            ev, rates = model_eval(vm, a.model_bin, a.tokens, a.game_tokens, a.temp_milli)
-            rows.extend(ev)
-            for rate in rates:
-                if rate:
-                    print(rate)
-        summarize(rows)
-    finally:
-        vm.close()
+        finally:
+            vm.close()
+    if a.model_bin:
+        ev, rates = model_eval_isolated(
+            a.iso, a.model_bin, a.tokens, a.game_tokens, a.temp_milli,
+            a.task_timeout, a.send_timeout)
+        rows.extend(ev)
+        for rate in rates:
+            if rate:
+                print(rate)
+    summarize(rows)
     if a.out:
         os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
         with open(a.out, "w") as f:

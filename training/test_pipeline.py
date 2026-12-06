@@ -356,6 +356,57 @@ def test_label_hygiene_and_reward():
     print("label hygiene and shaped reward ok")
 
 
+def test_guest_timeouts():
+    import socket
+    import time
+    import eval_holdout
+    from guest_vm import write_all
+    left, right = socket.socketpair()
+    left.setblocking(False)
+    try:
+        while True:
+            left.send(b"x" * 4096)
+    except BlockingIOError:
+        pass
+    left.setblocking(True)
+    started = time.time()
+    try:
+        write_all(left, b"y" * 65536, 0.3)
+    except TimeoutError:
+        elapsed = time.time() - started
+    else:
+        left.close()
+        right.close()
+        fail("a full serial buffer did not time out")
+    left.close()
+    right.close()
+    if elapsed > 2:
+        fail(f"serial write waited {elapsed:.1f}s")
+    opened = []
+
+    class Fake:
+        def __init__(self):
+            self.closed = False
+            self.n = len(opened)
+            opened.append(self)
+
+        def close(self):
+            self.closed = True
+
+    def ok(vm):
+        return ("ok", vm.n)
+
+    def wedge(vm):
+        raise TimeoutError("serial write timed out")
+
+    out = eval_holdout.isolate(Fake, [ok, wedge, ok])
+    if out[0] != ("ok", 0) or not isinstance(out[1], TimeoutError) or out[2] != ("ok", 2):
+        fail(f"isolate did not keep going: {out}")
+    if not all(vm.closed for vm in opened) or len(opened) != 3:
+        fail(f"isolate reused a guest: {len(opened)} closed={[vm.closed for vm in opened]}")
+    print("serial write times out and the next task gets a new guest")
+
+
 def test_flywheel_no_qemu_leak():
     with tempfile.TemporaryDirectory() as tmp:
         out = os.path.join(tmp, "sft.jsonl")
@@ -377,6 +428,7 @@ def main():
     test_added_tokens_round_trip()
     test_key_mutations_not_starved()
     test_label_hygiene_and_reward()
+    test_guest_timeouts()
     test_leak_clean()
     test_leak_detects()
     test_semantic_color_plant()

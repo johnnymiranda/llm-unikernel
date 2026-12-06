@@ -221,5 +221,19 @@ python3 scripts/eval_holdout.py \
     --corpus training/out/sft-r4.jsonl
 ```
 
-If GRPO prints `grpo batch scored 0`, stop there and read `training/out/grpo-samples.jsonl`. `scripts/gpu_train.sh` is the same sequence when the round-3 weights are already present.
+If GRPO prints `grpo batch scored 0`, stop there and read `training/out/grpo-samples.jsonl`. `scripts/gpu_train.sh` is the same sequence when the round-3 weights are already present. That script's GRPO step is one update (`--steps` defaults to 1).
+
+Measured from that run. The checkpoint is not promoted. SFT was 8 optimizer steps on 61 records. GRPO was one step, 4 prompts by 4 samples: 11 rewards at 0, one at 1, and 4 at 2 on the same rectangle prompt. Game groups were flat.
+
+| Metric | Round 3 | Round 4 SFT | Round 4 GRPO |
+| --- | --- | --- | --- |
+| `assemble_ok` | 3/5 | 3/5 | 3/5 |
+| `run_ok` | 3/5 | 3/5 | 3/5 |
+| `smoke_ok` | 2/5 | 2/5 | 2/5 |
+| `patch_at_1` | 1/2 | 1/2 | 1/2 |
+| `cap_hits` | 2/7 | 2/7 | 2/7 |
+
+`pong-b` is still three rectangles, one `vsync`, and `halt_guest`. `flappy-a` no longer uses `ticks` as a label. It repeats `frame:` and `wide:` until the cap. `repair-div` produced no line.
+
+A serial write now times out instead of blocking, and each model-eval task boots its own guest. `--task-timeout` defaults to 300 seconds. `--send-timeout` defaults to 30 seconds.
 

@@ -24,10 +24,27 @@ def accel():
     return "tcg"
 
 
+def write_all(sock, data, timeout):
+    """Send every byte, or raise TimeoutError.
+
+    A wedged guest stops draining the UART. `sendall` with no timeout then
+    blocks for as long as the socket buffer stays full. `timeout` is seconds
+    for this write, not a budget for the whole listing.
+    """
+    if timeout is None or timeout <= 0:
+        raise TimeoutError("serial write needs a positive timeout")
+    sock.settimeout(timeout)
+    try:
+        sock.sendall(data)
+    except socket.timeout as exc:
+        raise TimeoutError("serial write timed out") from exc
+
+
 class GuestVM:
-    def __init__(self, iso, mem="512M"):
+    def __init__(self, iso, mem="512M", send_timeout=30):
         if not os.path.exists(iso):
             raise SystemExit(f"missing {iso}; run make iso")
+        self.send_timeout = send_timeout
         self.tmp = tempfile.TemporaryDirectory(prefix="guestvm-")
         self.ser_path = os.path.join(self.tmp.name, "ser.sock")
         self.mon_path = os.path.join(self.tmp.name, "mon.sock")
@@ -61,10 +78,9 @@ class GuestVM:
         raise SystemExit(f"socket {path} never came up: {last}")
 
     def _send(self, sock, data):
-        """Writes must not inherit the short timeout `_until` leaves on the socket.
-        A slow TCG guest fills the UART, send blocks, and that timeout fires."""
-        sock.settimeout(None)
-        sock.sendall(data)
+        """Bound the write. A short read timeout must not be left on the socket,
+        and a missing timeout must not wait forever when the guest stops reading."""
+        write_all(sock, data, self.send_timeout)
 
     def _until(self, sock, needle, timeout):
         data = b""
