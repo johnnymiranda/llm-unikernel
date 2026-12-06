@@ -30,6 +30,11 @@ static const char *status_text = "  no model";
 static int cursor_r = -1, cursor_c = -1;
 /* Set while the right-hand strip shows a guest's listing. */
 static int panel_live;
+/* 1 when an 0xRRGGBB value is already a framebuffer pixel. */
+static int pack_id;
+
+typedef uint32_t __attribute__((may_alias)) pix32;
+typedef uint64_t __attribute__((may_alias)) pix64;
 
 static uint32_t view_w(void) {
     if (!fb) {
@@ -41,7 +46,7 @@ static uint32_t view_w(void) {
     return fb->width - (uint32_t)GUEST_PANEL_W;
 }
 
-static uint32_t pack(uint32_t rgb) {
+static uint32_t pack_slow(uint32_t rgb) {
     uint32_t r = (rgb >> 16) & 0xFFu;
     uint32_t g = (rgb >> 8) & 0xFFu;
     uint32_t b = rgb & 0xFFu;
@@ -63,6 +68,68 @@ static uint32_t pack(uint32_t rgb) {
     return (r << rp) | (g << gp) | (b << bp);
 }
 
+static uint32_t pack(uint32_t rgb) {
+    if (pack_id) {
+        return rgb & 0xFFFFFFu;
+    }
+    return pack_slow(rgb);
+}
+
+/* Rows of one color. A ray column is an 8-wide stripe, and a multiply to
+   reach each of those rows costs more than the stores, so that shape writes
+   the pixel twice per store and steps by the pitch. */
+static void fill_rows(uint8_t *row, uint32_t pitch, uint32_t span, uint32_t rows, uint32_t packed) {
+    pix64 pair = (pix64)packed | ((pix64)packed << 32);
+    if (span == 8 && ((uintptr_t)row & 7u) == 0 && (pitch & 7u) == 0) {
+        for (uint32_t y = 0; y < rows; y++) {
+            pix64 *q = (pix64 *)row;
+            q[0] = pair;
+            q[1] = pair;
+            q[2] = pair;
+            q[3] = pair;
+            row += pitch;
+        }
+        return;
+    }
+    for (uint32_t y = 0; y < rows; y++) {
+        uint8_t *p = row;
+        uint32_t n = span;
+        if (((uintptr_t)p & 7u) && n) {
+            *(pix32 *)p = packed;
+            p += 4;
+            n--;
+        }
+        pix64 *q = (pix64 *)p;
+        uint32_t pairs = n >> 1;
+        for (uint32_t i = 0; i < pairs; i++) {
+            q[i] = pair;
+        }
+        if (n & 1u) {
+            *(pix32 *)(q + pairs) = packed;
+        }
+        row += pitch;
+    }
+}
+
+static void fill_box(int64_t x, int64_t y, int64_t w, int64_t h, uint32_t packed, uint32_t max_x) {
+    if (!ready || w <= 0 || h <= 0) {
+        return;
+    }
+    int64_t x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+    int64_t x1 = x + w, y1 = y + h;
+    if (x1 > (int64_t)max_x) {
+        x1 = max_x;
+    }
+    if (y1 > (int64_t)fb->height) {
+        y1 = fb->height;
+    }
+    if (x0 >= x1 || y0 >= y1) {
+        return;
+    }
+    uint8_t *row = fbmem + (uint64_t)y0 * fb->pitch + (uint64_t)x0 * 4u;
+    fill_rows(row, fb->pitch, (uint32_t)(x1 - x0), (uint32_t)(y1 - y0), packed);
+}
+
 static void putpx(int x, int y, uint32_t packed) {
     if (!ready || x < 0 || y < 0 || (uint32_t)x >= fb->width || (uint32_t)y >= fb->height) {
         return;
@@ -72,11 +139,10 @@ static void putpx(int x, int y, uint32_t packed) {
 }
 
 static void fill_rect(int x, int y, int w, int h, uint32_t packed) {
-    for (int yy = 0; yy < h; yy++) {
-        for (int xx = 0; xx < w; xx++) {
-            putpx(x + xx, y + yy, packed);
-        }
+    if (!ready) {
+        return;
     }
+    fill_box(x, y, w, h, packed, fb->width);
 }
 
 static void draw_glyph(int x, int y, unsigned char ch, uint32_t packed_ink, uint32_t packed_paper) {
@@ -159,27 +225,10 @@ static void scroll(void) {
 }
 
 void console_fill_px(int64_t x, int64_t y, int64_t w, int64_t h, uint32_t rgb) {
-    if (!ready || w <= 0 || h <= 0) {
+    if (!ready) {
         return;
     }
-    int64_t x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
-    int64_t x1 = x + w, y1 = y + h;
-    if (x1 > (int64_t)view_w()) {
-        x1 = view_w();
-    }
-    if (y1 > (int64_t)fb->height) {
-        y1 = fb->height;
-    }
-    if (x0 >= x1 || y0 >= y1) {
-        return;
-    }
-    uint32_t packed = pack(rgb & 0xFFFFFFu);
-    for (int64_t yy = y0; yy < y1; yy++) {
-        uint32_t *row = (uint32_t *)(fbmem + (uint64_t)yy * fb->pitch);
-        for (int64_t xx = x0; xx < x1; xx++) {
-            row[xx] = packed;
-        }
-    }
+    fill_box(x, y, w, h, pack(rgb & 0xFFFFFFu), view_w());
 }
 
 uint32_t console_fb_width(void) {
@@ -402,6 +451,10 @@ void console_init(const struct boot_info *info) {
     }
     fb = &info->fb;
     fbmem = (uint8_t *)(uintptr_t)fb->addr;
+    pack_id = 0;
+    if (pack(0x010203) == 0x010203 && pack(0x80C040) == 0x80C040) {
+        pack_id = 1;
+    }
     packed_bg = pack(COL_BG);
     packed_fg = pack(COL_FG);
     packed_bar = pack(COL_BAR);
