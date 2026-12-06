@@ -76,11 +76,22 @@ int world_open(int64_t x, int64_t y) {
     return 1;
 }
 
-/* One cell east of the north ray and two cells north of the spawn, so a
-   north view shows it beside the door and an east or south view does not. */
-static const int64_t sprite_x[] = {((int64_t)14 << 16) + 32768};
-static const int64_t sprite_y[] = {((int64_t)6 << 16) + 32768};
-static uint32_t sprite_rgb[] = {0xA84838u};
+/* East-west patrol on the open row two cells north of the spawn. The ends
+   are x = 11.5 and x = 14.5, both empty cells, and neither the east view
+   nor the south view can see that segment. A step is 1/128 of a cell, once
+   per vsync, so the square covers the center of the north view for about a
+   second. The guest draws, then vsync steps, then keys run, so a shot aims
+   one step past the frame on screen. */
+#define PATROL_X0 (((int64_t)11 << 16) + 32768)
+#define PATROL_X1 (((int64_t)14 << 16) + 32768)
+#define PATROL_Y (((int64_t)6 << 16) + 32768)
+#define PATROL_STEP 512
+#define SPRITE_COLOR 0xA84838u
+
+static int64_t sprite_x[] = {PATROL_X1};
+static int64_t sprite_y[] = {PATROL_Y};
+static uint32_t sprite_rgb[] = {SPRITE_COLOR};
+static int sprite_dir = -1;
 
 int world_sprite_n(void) {
     return (int)(sizeof sprite_x / sizeof sprite_x[0]);
@@ -113,4 +124,23 @@ int world_sprite_hit(int64_t index) {
     }
     sprite_rgb[index] = 0;
     return 1;
+}
+
+void world_reset_actors(void) {
+    sprite_x[0] = PATROL_X1;
+    sprite_y[0] = PATROL_Y;
+    sprite_dir = -1;
+    sprite_rgb[0] = SPRITE_COLOR;
+}
+
+void world_tick(void) {
+    if (sprite_rgb[0] == 0) {
+        return;
+    }
+    int64_t nx = sprite_x[0] + (int64_t)sprite_dir * PATROL_STEP;
+    if (nx < PATROL_X0 || nx > PATROL_X1) {
+        sprite_dir = -sprite_dir;
+        nx = sprite_x[0] + (int64_t)sprite_dir * PATROL_STEP;
+    }
+    sprite_x[0] = nx;
 }

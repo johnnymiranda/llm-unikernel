@@ -535,6 +535,44 @@ def color_frac_view(rgb, w, h, color):
     return n / (vw * h)
 
 
+def sprite_view(rgb, w, h):
+    """Fraction, mean x, and the horizontal extent of sprite pixels in the view."""
+    vw = view_w(w)
+    n = 0
+    sx = 0
+    lo = hi = None
+    for y in range(h):
+        base = y * w * 3
+        for x in range(vw):
+            i = base + x * 3
+            if rgb[i:i + 3] == RAY_SPRITE:
+                n += 1
+                sx += x
+                lo = x if lo is None else min(lo, x)
+                hi = x if hi is None else max(hi, x)
+    if n == 0:
+        return 0.0, None, None, None
+    return n / (vw * h), sx / n, lo, hi
+
+
+def view_at(rgb, w, x, y):
+    i = (y * w + x) * 3
+    return rgb[i:i + 3]
+
+
+def deep_sprite(rgb, w, h, margin=80):
+    """The middle row is sprite for `margin` pixels either side of the center.
+
+    That is inside the square, not on its edge. The patrol steps once between
+    the draw and the shot, and this margin still leaves the shot a hit."""
+    cx = view_w(w) // 2
+    y = h // 2
+    for x in range(cx - margin, cx + margin + 1):
+        if view_at(rgb, w, x, y) != RAY_SPRITE:
+            return False
+    return True
+
+
 def row_frac_view(rgb, w, y, color):
     vw = view_w(w)
     base = y * w * 3
@@ -660,12 +698,14 @@ def guest_checks(ser, mon, tag):
     east_top = row_frac_view(rgb, w, 0, RAY_CEIL)
     east_bot = row_frac_view(rgb, w, h - 1, RAY_FLOOR)
     east_wall = color_frac_view(rgb, w, h, RAY_WALL)
+    east_sprite = color_frac_view(rgb, w, h, RAY_SPRITE)
     write_png(os.path.join(BUILD, f"guest-ray-east-{tag}.png"), w, h, rgb)
     assert_listing(tag, rgb, w, h, "ray")
-    if east_band < 0.98 or east_top < 0.98 or east_bot < 0.98 or not 0.60 < east_wall < 0.75:
+    if (east_band < 0.98 or east_top < 0.98 or east_bot < 0.98
+            or not 0.60 < east_wall < 0.75 or east_sprite > 0.005):
         raise SystemExit(
             f"{tag}: ray east band {east_band:.3f} top {east_top:.3f} "
-            f"bot {east_bot:.3f} wall {east_wall:.3f}")
+            f"bot {east_bot:.3f} wall {east_wall:.3f} sprite {east_sprite:.3f}")
     for _ in range(16):
         mon_cmd(mon, "sendkey d")
         time.sleep(0.04)
@@ -676,62 +716,90 @@ def guest_checks(ser, mon, tag):
     south_top = row_frac_view(rgb, w, 0, RAY_CEIL)
     south_bot = row_frac_view(rgb, w, h - 1, RAY_FLOOR)
     south_wall = color_frac_view(rgb, w, h, RAY_WALL)
+    south_sprite = color_frac_view(rgb, w, h, RAY_SPRITE)
     write_png(os.path.join(BUILD, f"guest-ray-south-{tag}.png"), w, h, rgb)
-    if south_band < 0.98 or south_top < 0.98 or south_bot < 0.98 or not 0.12 < south_wall < 0.32:
+    if (south_band < 0.98 or south_top < 0.98 or south_bot < 0.98
+            or not 0.12 < south_wall < 0.32 or south_sprite > 0.005):
         raise SystemExit(
             f"{tag}: ray south band {south_band:.3f} top {south_top:.3f} "
-            f"bot {south_bot:.3f} wall {south_wall:.3f}")
-    # Thirty-two more `d` keys turn from +y to -y. The door is on that axis.
-    # The sprite sits one cell east of it, so the center pixel stays the door.
+            f"bot {south_bot:.3f} wall {south_wall:.3f} sprite {south_sprite:.3f}")
+    # Thirty-two more `d` keys turn from +y to -y. The enemy is walking, so
+    # the north checks wait until the picture matches instead of trusting a timer.
     for _ in range(32):
         mon_cmd(mon, "sendkey d")
         time.sleep(0.04)
-    time.sleep(0.8)
-    w, h, rgb = fullest_shot(mon, ppm, RAY_SPRITE)
-    north_door = color_frac_view(rgb, w, h, RAY_DOOR)
-    north_sprite = color_frac_view(rgb, w, h, RAY_SPRITE)
-    cx = view_w(w) // 2
-    center = rgb[((h // 2) * w + cx) * 3:((h // 2) * w + cx) * 3 + 3]
-    write_png(os.path.join(BUILD, f"guest-ray-north-{tag}.png"), w, h, rgb)
-    if (center != RAY_DOOR or not 0.02 < north_door < 0.08 or not 0.15 < north_sprite < 0.28):
-        raise SystemExit(
-            f"{tag}: ray north door {north_door:.3f} sprite {north_sprite:.3f} "
-            f"center {center.hex()}")
-    # The sprite is beside this ray. A shot here misses.
-    mon_cmd(mon, "sendkey spc")
-    time.sleep(0.4)
-    w, h, rgb = fullest_shot(mon, ppm, RAY_SPRITE)
-    miss_door = color_frac_view(rgb, w, h, RAY_DOOR)
-    miss_sprite = color_frac_view(rgb, w, h, RAY_SPRITE)
-    write_png(os.path.join(BUILD, f"guest-ray-miss-{tag}.png"), w, h, rgb)
-    if not 0.02 < miss_door < 0.08 or not 0.15 < miss_sprite < 0.28:
-        raise SystemExit(
-            f"{tag}: ray miss door {miss_door:.3f} sprite {miss_sprite:.3f}")
+    means = []
+    for _ in range(8):
+        w, h, rgb = screendump(mon, ppm)
+        frac, mean, _, _ = sprite_view(rgb, w, h)
+        if mean is not None and frac > 0.02:
+            means.append(mean)
+    travel = (max(means) - min(means)) if len(means) >= 2 else 0
+    if travel < 24:
+        raise SystemExit(f"{tag}: ray sprite travel {travel:.0f}px from {means}")
+    # Beside the door the center pixel stays the door, so a shot misses.
+    north_door = north_sprite = None
+    deadline = time.time() + 6
+    while time.time() < deadline:
+        w, h, rgb = screendump(mon, ppm)
+        cx = view_w(w) // 2
+        center = view_at(rgb, w, cx, h // 2)
+        door = color_frac_view(rgb, w, h, RAY_DOOR)
+        spr, _, lo, hi = sprite_view(rgb, w, h)
+        # The dump is a tenth of a second old by the time the key lands, and
+        # the sprite is walking toward the crosshair. Require the blob to sit
+        # 120 pixels clear of the center so that delay is still a miss.
+        clear = hi is not None and (hi < cx - 120 or lo > cx + 120)
+        if center == RAY_DOOR and 0.02 < door < 0.08 and spr > 0.05 and clear:
+            north_door, north_sprite = door, spr
+            write_png(os.path.join(BUILD, f"guest-ray-north-{tag}.png"), w, h, rgb)
+            mon_cmd(mon, "sendkey spc")
+            break
+    if north_door is None:
+        raise SystemExit(f"{tag}: ray never showed the sprite beside the door")
+    alive = False
+    deadline = time.time() + 3
+    while time.time() < deadline:
+        w, h, rgb = screendump(mon, ppm)
+        door = color_frac_view(rgb, w, h, RAY_DOOR)
+        spr, _, _, _ = sprite_view(rgb, w, h)
+        if spr > 0.05 and 0.02 < door < 0.08:
+            alive = True
+            write_png(os.path.join(BUILD, f"guest-ray-miss-{tag}.png"), w, h, rgb)
+            break
+    if not alive:
+        raise SystemExit(f"{tag}: ray miss removed the sprite or the door")
     mon_cmd(mon, "sendkey e")
-    time.sleep(0.8)
-    w, h, rgb = fullest_shot(mon, ppm, RAY_SPRITE)
-    open_door = color_frac_view(rgb, w, h, RAY_DOOR)
-    open_sprite = color_frac_view(rgb, w, h, RAY_SPRITE)
-    open_wall = color_frac_view(rgb, w, h, RAY_WALL)
-    cx = view_w(w) // 2
-    center = rgb[((h // 2) * w + cx) * 3:((h // 2) * w + cx) * 3 + 3]
-    write_png(os.path.join(BUILD, f"guest-ray-open-{tag}.png"), w, h, rgb)
-    if center != RAY_WALL or open_door > 0.005 or not 0.15 < open_sprite < 0.28 or open_wall < 0.05:
+    opened = False
+    open_door = open_sprite = open_wall = None
+    deadline = time.time() + 4
+    while time.time() < deadline:
+        w, h, rgb = screendump(mon, ppm)
+        cx = view_w(w) // 2
+        center = view_at(rgb, w, cx, h // 2)
+        door = color_frac_view(rgb, w, h, RAY_DOOR)
+        wall = color_frac_view(rgb, w, h, RAY_WALL)
+        spr, _, _, _ = sprite_view(rgb, w, h)
+        if center == RAY_WALL and door <= 0.005 and wall >= 0.05 and spr > 0.02:
+            opened = True
+            open_door, open_sprite, open_wall = door, spr, wall
+            write_png(os.path.join(BUILD, f"guest-ray-open-{tag}.png"), w, h, rgb)
+            break
+    if not opened:
         raise SystemExit(
-            f"{tag}: ray open door {open_door:.3f} sprite {open_sprite:.3f} "
-            f"wall {open_wall:.3f} center {center.hex()}")
-    # Five `d` keys from angle 192 land on 212. The square covers the center.
-    for _ in range(5):
-        mon_cmd(mon, "sendkey d")
-        time.sleep(0.04)
-    time.sleep(0.8)
-    w, h, rgb = fullest_shot(mon, ppm, RAY_SPRITE)
-    aim_sprite = color_frac_view(rgb, w, h, RAY_SPRITE)
-    write_png(os.path.join(BUILD, f"guest-ray-aim-{tag}.png"), w, h, rgb)
-    if not 0.18 < aim_sprite < 0.30:
-        raise SystemExit(f"{tag}: ray aim sprite {aim_sprite:.3f}")
-    mon_cmd(mon, "sendkey spc")
-    time.sleep(0.8)
+            f"{tag}: ray open door {open_door} sprite {open_sprite} wall {open_wall}")
+    aim_sprite = None
+    deadline = time.time() + 4
+    while time.time() < deadline:
+        w, h, rgb = screendump(mon, ppm)
+        if deep_sprite(rgb, w, h):
+            aim_sprite, _, _, _ = sprite_view(rgb, w, h)
+            write_png(os.path.join(BUILD, f"guest-ray-aim-{tag}.png"), w, h, rgb)
+            mon_cmd(mon, "sendkey spc")
+            break
+    if aim_sprite is None:
+        raise SystemExit(f"{tag}: ray sprite never covered the center")
+    time.sleep(0.6)
     w, h, rgb = fullest_shot(mon, ppm, RAY_SPRITE)
     dead_sprite = color_frac_view(rgb, w, h, RAY_SPRITE)
     write_png(os.path.join(BUILD, f"guest-ray-dead-{tag}.png"), w, h, rgb)
@@ -757,7 +825,7 @@ def guest_checks(ser, mon, tag):
     return (f"  rect ok, pong {secs:.1f} s {vsyncs} frames, paddle {y0}->{y1},"
             f" ray east {east_wall:.2f} south {south_wall:.2f}"
             f" north door {north_door:.3f} sprite {north_sprite:.3f}"
-            f" aim {aim_sprite:.3f} dead {dead_sprite:.3f},"
+            f" travel {travel:.0f}px aim {aim_sprite:.3f} dead {dead_sprite:.3f},"
             f" {len(BAD_GUESTS)} sandbox violations caught")
 
 

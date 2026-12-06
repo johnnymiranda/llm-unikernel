@@ -11,9 +11,10 @@
    and bit 24 is set when the cell is a door. Out of range is a wall, so
    a ray ends. door_open clears a door cell, after which map_cell returns
    0 there. Sprites are not cells: sprite_n and sprite_x/y/rgb describe
-   them. The column draws a closed door's color. The door generation opens
-   one. The sprite generation draws the billboards. sprite_hit clears a
-   sprite, after which sprite_rgb returns 0 and the billboard is not drawn. */
+   them. sprite_x and sprite_y change as the enemy patrols. The column
+   draws a closed door's color. The door generation opens one. The sprite
+   generation draws the billboards. sprite_hit clears a sprite, after which
+   sprite_rgb returns 0 and the billboard is not drawn. */
 
 #define WORLD_WALL 0x6A3A28u
 #define WORLD_DOOR_COLOR 0x8C5A32u
@@ -35,5 +36,9 @@ int64_t world_sprite_y(int64_t index);
 uint32_t world_sprite_rgb(int64_t index);
 /* 1 if that sprite was visible and is now clear. */
 int world_sprite_hit(int64_t index);
+/* Each guest starts the patrol over, including a sprite a previous run shot. */
+void world_reset_actors(void);
+/* One patrol step. The guest calls this from vsync, after it has drawn. */
+void world_tick(void);
 
 #endif
