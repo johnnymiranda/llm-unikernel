@@ -31,6 +31,7 @@ import catalog  # noqa: E402
 import dialect  # noqa: E402
 import holdout  # noqa: E402
 import judge  # noqa: E402
+import repair_pairs  # noqa: E402
 
 ASMC = os.path.join(ROOT, "build", "host", "asmc")
 ISO = os.path.join(ROOT, "build", "llm-unikernel.iso")
@@ -52,6 +53,7 @@ def load_seed(spec):
         "origin": "seed",
         "copies": int(spec.get("copies") or 1),
         "curriculum": bool(spec.get("curriculum")),
+        "long": bool(spec.get("long")),
     }
 
 
@@ -90,9 +92,12 @@ def mutate(prog, rng, n):
 
     Key retargets come first. A paddle listing has several color equs, and a
     small budget used to be spent on those before any key triple was emitted,
-    so the model only ever saw w/s/q.
+    so the model only ever saw w/s/q. A long game is kept once: copying all
+    of it under every key triple is how the set filled up with 300-line rows.
     """
     del rng  # the variants are deterministic; the caller owns the shuffle
+    if prog.get("long"):
+        return []
     banned = set(holdout.spec_colors())
     colors = _colors(prog["source"])
     palette = [c for c in catalog.PALETTE if c not in banned]
@@ -170,12 +175,19 @@ def shift_imm(src, reg, old, new):
     return pat.sub(rf"\g<1>{new}", src, count=1)
 
 
-def oracle_qemu(vm, prog):
+def run_timeout(frames, override=0):
+    """Seconds for one sandbox run. `override` replaces the frame wait."""
+    if frames:
+        return override or 180
+    return 20
+
+
+def oracle_qemu(vm, prog, run_timeout_s=0):
     frames = RUN_FRAMES.get(prog["kind"], 0)
     rep = None
     for attempt in range(2):
         vm.load(prog["source"])
-        text = vm.run(frames, timeout=90 if frames else 20)
+        text = vm.run(frames, timeout=run_timeout(frames, run_timeout_s))
         rep = judge.parse_report(text)
         # The host assembler already accepted this source. An assemble error
         # from the kernel is a dropped serial byte, not a bad program.
@@ -206,6 +218,68 @@ def smoke_oracle(vm, prog):
         live = judge.judge_rect_live(vm, prog["source"], spec)
         return bool(live.get("smoke_ok")), f"pixels={live.get('pixels', 0)}"
     return True, ""
+
+
+ABI_LABELS = {
+    "putpixel", "fillrect", "getkey", "vsync", "ticks", "rand",
+    "fb_width", "fb_height", "halt_guest", "map_w", "map_h", "map_cell",
+    "spawn_x", "spawn_y", "spawn_ang", "door_open", "sprite_n",
+    "sprite_x", "sprite_y", "sprite_rgb",
+}
+LABEL_KEYWORDS = {"byte", "word", "dword", "qword", "ptr"}
+LABEL_REGS = {
+    "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
+    "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp",
+    "al", "bl", "cl", "dl", "sil", "dil", "bpl", "spl",
+    "ax", "bx", "cx", "dx", "si", "di", "sp", "bp", "ah", "bh", "ch", "dh",
+    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+    "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d",
+    "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b", "r15b",
+    "r8w", "r9w", "r10w", "r11w", "r12w", "r13w", "r14w", "r15w",
+    "rip", "cr0", "cr2", "cr3", "cr4", "cr8",
+}
+LABEL_LINE = re.compile(r"^[ \t]*([A-Za-z_.][A-Za-z0-9_]*):", re.M)
+
+
+def label_issues(src):
+    """Duplicate labels, and labels the assembler rejects as reserved.
+
+    `ticks` is an ABI name. A second `frame:` is the other fault the
+    holdout games actually emitted.
+    """
+    names = LABEL_LINE.findall(src or "")
+    issues = []
+    seen = {}
+    for name in names:
+        key = name.lower()
+        if key in seen:
+            issues.append(f"duplicate:{name}")
+        else:
+            seen[key] = name
+        if key in ABI_LABELS or key in LABEL_KEYWORDS or key in LABEL_REGS:
+            issues.append(f"reserved:{name}")
+    return issues
+
+
+def unique_repairs(rows):
+    """One row per repair line. Repeated rectangle repairs were half of
+    round 2, and both models answered the divide holdout with one of them."""
+    seen = set()
+    out = []
+    for rec in rows:
+        key = rec.get("repair") or ""
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(rec)
+    return out
+
+
+def program_for_prompt(programs, prompt):
+    for prog in programs:
+        if prompt in (prog.get("prompts") or []):
+            return prog
+    return None
 
 
 def sample_prompts(programs, rng, n):
@@ -281,6 +355,8 @@ def main():
     p.add_argument("--temp-milli", type=int, default=700)
     p.add_argument("--out", default=os.path.join(OUT, "sft.jsonl"))
     p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--run-timeout", type=int, default=0,
+                   help="seconds for runframes; 0 uses 180. Still pictures stay at 20.")
     a = p.parse_args()
     os.makedirs(OUT, exist_ok=True)
     rng = random.Random(a.seed)
@@ -293,7 +369,13 @@ def main():
 
     kept = []
     asm_fail = 0
+    label_dropped = 0
     for prog in candidates:
+        issues = label_issues(prog["source"])
+        if issues:
+            label_dropped += 1
+            print(f"label drop {prog['id']}: {issues[0]}", file=sys.stderr)
+            continue
         ok, err = assemble(prog["source"])
         if not ok:
             asm_fail += 1
@@ -310,7 +392,7 @@ def main():
         try:
             survived = []
             for prog in kept:
-                ok, rep = oracle_qemu(vm, prog)
+                ok, rep = oracle_qemu(vm, prog, a.run_timeout)
                 if ok:
                     survived.append(prog)
                 else:
@@ -353,12 +435,22 @@ def main():
                 if not listing:
                     sample_drop += 1
                     continue
+                issues = label_issues(listing)
+                if issues:
+                    label_dropped += 1
+                    sample_drop += 1
+                    continue
                 ok, err = assemble(listing)
                 if not ok:
                     sample_drop += 1
                     continue
                 if vm:
-                    ok, _rep = oracle_qemu(vm, {"source": listing, "kind": "loop"})
+                    parent = program_for_prompt(programs, row["prompt"]) or {}
+                    ok, _rep = oracle_qemu(vm, {
+                        "source": listing,
+                        "kind": parent.get("kind") or "loop",
+                        "spec": parent.get("spec") or {},
+                    }, a.run_timeout)
                     if not ok:
                         sample_drop += 1
                         continue
@@ -377,9 +469,20 @@ def main():
                 vm.close()
 
     repairs = []
+    repairs_fixed = 0
+    hygiene = []
+    for spec in catalog.SEEDS:
+        if spec["id"] not in ("tap", "swing"):
+            continue
+        with open(os.path.join(ROOT, spec["path"])) as f:
+            hygiene.extend(repair_pairs.hygiene_rows(spec["id"], f.read()))
     if not a.no_qemu:
-        repairs = repair_records()
-        records.extend(repairs)
+        raw_repairs = repair_records()
+        repairs_fixed = len(raw_repairs)
+        repairs = unique_repairs(raw_repairs + hygiene)
+    else:
+        repairs = unique_repairs(hygiene)
+    records.extend(repairs)
 
     report = dialect.leak_report(holdout.leak_texts(), corpus_parts(records))
     with open(a.out, "w") as f:
@@ -389,6 +492,7 @@ def main():
         "seeds": len(programs),
         "mutations": len(mutants),
         "assemble_fail": asm_fail,
+        "label_dropped": label_dropped,
         "oracle_fail": run_fail,
         "program_rows": sum(1 for r in records if r["kind"] == "program" and r["source"] != "sample"),
         "programs": len({r["id"] for r in records if r["kind"] == "program" and r["source"] != "sample"}),
@@ -397,7 +501,8 @@ def main():
         "sample_dropped": sample_drop,
         "sample_stops": sample_stops,
         "cap_hits": cap_hits,
-        "repairs_fixed": len(repairs),
+        "repairs_fixed": repairs_fixed,
+        "repairs_kept": len(repairs),
         "records": len(records),
         "leak": report,
         "out": a.out,

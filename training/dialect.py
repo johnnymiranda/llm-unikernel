@@ -26,6 +26,8 @@ PREFIX = (
     "Use rax through r15, their 32-bit halves, and their low bytes. "
     "No 16-bit registers, no rip, no privileged opcodes. "
     "Colors are 0xRRGGBB. A game calls vsync once per frame. "
+    "A game jumps back to its frame label. "
+    "The reply ends after the data section. "
     "A still picture ends with halt_guest. "
     "Reply with the listing only, no markdown.\n\n"
 )

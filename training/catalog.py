@@ -59,9 +59,38 @@ SEEDS = [
         "spec": {},
     },
     {
+        "id": "tap",
+        "path": "training/seeds/tap.s",
+        "kind": "loop",
+        "curriculum": True,
+        "copies": 1,
+        "prompts": [
+            "Near bat answers w and s, q quits. Ball 0xE07020 crosses field 0x181410, the bat is 0x40A0C0, and a 0xC0A030 mark is drawn once the ball meets a side.",
+        ],
+        "spec": {
+            "ball": 0xE07020, "paddle": 0x40A0C0, "score": 0xC0A030,
+            "up": "w", "down": "s", "quit": "q",
+        },
+    },
+    {
+        "id": "swing",
+        "path": "training/seeds/swing.s",
+        "kind": "loop",
+        "curriculum": True,
+        "copies": 1,
+        "prompts": [
+            "Near bat answers w and s, q quits. Ball 0x8040C0 starts right of center on field 0x101218, the bat is 0x20C0A0, and a white mark is drawn once the ball meets a side.",
+        ],
+        "spec": {
+            "ball": 0x8040C0, "paddle": 0x20C0A0, "score": 0xFFFFFF,
+            "up": "w", "down": "s", "quit": "q",
+        },
+    },
+    {
         "id": "pong",
         "path": "guest/pong.s",
         "kind": "loop",
+        "long": True,
         "curriculum": True,
         "copies": 1,
         "prompts": [
@@ -99,6 +128,7 @@ SEEDS = [
         "id": "rally",
         "path": "training/seeds/rally.s",
         "kind": "loop",
+        "long": True,
         "curriculum": True,
         "copies": 1,
         "prompts": [
@@ -114,8 +144,9 @@ SEEDS = [
         "id": "volley",
         "path": "training/seeds/volley.s",
         "kind": "loop",
+        "long": True,
         "curriculum": True,
-        "copies": 2,
+        "copies": 1,
         "prompts": [
             "Short volley. The near bat answers w and s, the other bat follows the ball, q quits. Ball 0xF0A202, bats 0x7DCEA0, tally 0xE6E1D4, field 0x101218.",
             "A short paddle game on w, s, and q. The other bat chases the ball. A tally appears after the ball leaves a side. Colors 0xF0A202, 0x7DCEA0, 0xE6E1D4, and 0x101218.",
