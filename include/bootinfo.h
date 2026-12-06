@@ -11,6 +11,13 @@ enum boot_method {
     BOOT_UEFI = 2
 };
 
+/* How the machine firmware handed us off. GRUB on UEFI is still
+   BOOT_MULTIBOOT2; firmware says which firmware GRUB ran under. */
+enum firmware_kind {
+    FW_BIOS = 1,
+    FW_UEFI = 2
+};
+
 struct mem_region {
     uint64_t base;
     uint64_t length;
@@ -58,6 +65,15 @@ struct boot_info {
     struct mem_range reserved[BOOT_MAX_RESERVED];
     int reserved_count;
     uint64_t usable_bytes;
+    /* FW_BIOS or FW_UEFI. The native stub is FW_UEFI. GRUB sets this from
+       the EFI tags it passes, and leaves FW_BIOS when those tags are absent. */
+    uint32_t firmware;
+    /* Physical address of an RSDP, or 0 if the loader did not pass one.
+       acpi_rsdp_span is the number of bytes at that address when it is a
+       copy inside the loader's tables; 0 means the firmware's own RSDP,
+       whose length field is authoritative. */
+    uint32_t acpi_rsdp_span;
+    uint64_t acpi_rsdp;
 };
 
 extern const struct boot_info *g_boot;

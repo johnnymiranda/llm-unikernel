@@ -23,7 +23,7 @@ kernel/         console, shell, printf. No ports, no page tables
 boot/grub/      grub.cfg for the hybrid ISO
 scripts/        QEMU boot test, model download, Proxmox command printer
 training/       fine-tune scaffold only. See docs/TRAINING.md
-docs/           this file, the training plan, the boot screenshot
+docs/           this file, the training plan, the laptop checklist, the boot screenshot
 ```
 
 `hal_poll_char`, `hal_ticks`, `hal_reboot`, and `hal_halt` are the whole interrupt-and-input surface the kernel sees. The shell does not know whether a byte came from the 8042 or the UART. A later xHCI HID driver pushes ASCII into the same queue.
@@ -45,7 +45,7 @@ GRUB on UEFI still enters an i386 Multiboot2 kernel in protected mode. The stub 
 
 That stub exists. `arch/x86_64/efi/stub.c` is a PE32+ application built with mingw-w64 (Microsoft x64 calls into the firmware), installed as `\EFI\BOOT\BOOTX64.EFI` on a FAT32 system partition by `make efi-img`. It reads `\boot\llm-unikernel.elf` from the same volume, claims the ELF's physical range with `AllocateAddress`, copies the `PT_LOAD` segments there, and finds the 64-bit entry from a marker after the Multiboot2 header (`"LLMUK64"`, then the address of `_start64`), so GRUB and the stub load the same file. Optional `\boot\model.bin` and `\boot\test.mod` become modules `model` and `llm-unikernel-test`, read into pages below 4 GiB. It sets GOP to 1024x768 when the mode exists, converts the EFI memory map (merging neighbours of the same kind, so a map of a hundred descriptors fits), exits boot services, and calls `_start64` with a `boot_info` pointer. `_start64` takes its own stack, zeroes `.pages` and `.bss`, builds the same identity map, loads its GDT, reloads `CS` with a far return, and calls `kentry_efi`, which copies `boot_info` before the page allocator can hand that memory out. `make test-native` boots it in all three QEMU profiles.
 
-The ISO is hybrid (`grub-mkrescue` with the i386-pc and x86_64-efi platforms). `dd` it to a USB stick and it is a bootable image. A native stub is for the day GRUB is in the way, not for the first time the machine powers on. The image is unsigned, so Secure Boot has to be off on every UEFI target: OVMF with enrolled keys (the Proxmox web UI default for a new EFI disk) refuses it with `Access Denied`.
+The ISO is hybrid (`grub-mkrescue` with the i386-pc and x86_64-efi platforms). `make usb DEV=/dev/sdX CONFIRM=yes` writes it to a USB stick. The steps and the Secure Boot switch are in `docs/BARE_METAL.md`. A native stub is for the day GRUB is in the way, not for the first time the machine powers on. The image is unsigned, so Secure Boot has to be off on every UEFI target: OVMF with enrolled keys (the Proxmox web UI default for a new EFI disk) refuses it with `Access Denied`.
 
 ELF segments are split. Code is read-execute, rodata is read-only, data, page tables, and BSS are read-write. Nothing in the image is writable and executable. The page tables themselves still map the low 4 GiB as supervisor read-write-execute, because `EFER.NXE` is off. Phase 5 turns NX on before any guest runs. Phase 1's ELF flags are the habit; the page tables are the actual policy and they are not done.
 
@@ -329,7 +329,9 @@ The corpus is original programs written against the ABI. It is not id's source a
 
 The machine is a Framework Laptop 13, Intel or AMD. No serial number, no board revision, no claim about one CPU. The OS on it can be wiped. The first experiment is the phase-1 ISO on a USB stick, Secure Boot off, before any new driver. GRUB already programs GOP and hands us a framebuffer; the OVMF run is that path. If the internal keyboard shows up as an 8042, the prompt is usable that day. If it does not, we can see the prompt and cannot type, and that is the result that justifies xHCI rather than a surprise.
 
-There is no dependable UART on this laptop. The COM1 driver is for QEMU and for a Proxmox serial socket. A USB serial adapter is a debug aid that itself needs xHCI, so it is not the bring-up console. The bring-up console is the GOP framebuffer. Keep GRUB until a native stub has drawn a character to that same buffer.
+There is no dependable UART on this laptop. The COM1 driver is for QEMU and for a Proxmox serial socket. A USB serial adapter is a debug aid that itself needs xHCI, so it is not the bring-up console. The bring-up console is the GOP framebuffer. The stub already draws a bar through that buffer before `ExitBootServices`, then the kernel paints the same console GRUB boots. It stays off the default image (`make efi-img`, or `make NATIVE_EFI=1`). The first stick is still the GRUB ISO.
+
+`docs/BARE_METAL.md` is the checklist for that stick: how to write it, which lines to photograph, and what each line means. The block is `bring-up` on the framebuffer. It names the firmware path, the framebuffer geometry, the RSDP and the MADT, whether the 8042 answered before a timeout, and every xHCI controller PCI config space exposed. A missing table or device is a line. The 8042 is enabled when it answers, and IRQ1 stays masked when it does not. xHCI HID is specified there and is not in the image yet.
 
 Drivers, in the order they unblock something:
 

@@ -16,6 +16,10 @@ void hal_interrupts_init(void) {
     irq_init();
 }
 
+int hal_i8042_present(void) {
+    return ps2_present();
+}
+
 int hal_poll_char(void) {
     int c = ps2_poll_ascii();
     if (c >= 0) {

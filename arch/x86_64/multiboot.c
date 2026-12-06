@@ -97,6 +97,17 @@ static void parse_mb2(uint32_t info_phys) {
             m->start = *(const uint32_t *)(p + 8);
             m->end = *(const uint32_t *)(p + 12);
             copy_name(m->name, (const char *)(p + 16));
+        } else if ((type == 14 || type == 15) && size >= 28) {
+            /* The tag holds a copy of the RSDP. Prefer the revision-2 copy
+               when GRUB passes both. The bytes live in the multiboot info,
+               which is reserved, so the pointer stays valid. */
+            if (type == 15 || info.acpi_rsdp == 0) {
+                info.acpi_rsdp = (uint64_t)(uintptr_t)(p + 8);
+                info.acpi_rsdp_span = size - 8;
+            }
+        } else if (type == 11 || type == 12 || type == 17 || type == 18 || type == 19 ||
+                   type == 20) {
+            info.firmware = FW_UEFI;
         }
 
         p += (size + 7u) & ~7u;
@@ -126,6 +137,7 @@ void kentry_efi(const struct boot_info *src) {
     serial_puts("llm-unikernel: long mode (native uefi)\r\n");
     memcpy(&info, src, sizeof info);
     info.method = BOOT_UEFI;
+    info.firmware = FW_UEFI;
     info.reserved_count = 0;
     boot_reserve(&info, (uint64_t)(uintptr_t)__image_start,
                  (uint64_t)(__image_end - __image_start), "kernel");
@@ -138,6 +150,7 @@ void kentry(uint32_t magic, uint32_t info_phys) {
     hal_serial_init();
     memset(&info, 0, sizeof info);
     info.method = BOOT_MULTIBOOT2;
+    info.firmware = FW_BIOS;
 
     if (magic != 0x36d76289u) {
         const char *msg = "llm-unikernel: bad multiboot2 magic\r\n";

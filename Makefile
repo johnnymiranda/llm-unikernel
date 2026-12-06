@@ -47,7 +47,9 @@ C_SRCS := \
 	kernel/model.c \
 	kernel/tools.c \
 	kernel/json.c \
+	kernel/diag.c \
 	arch/$(ARCH)/multiboot.c \
+	arch/$(ARCH)/bringup.c \
 	arch/$(ARCH)/paging.c \
 	arch/$(ARCH)/hal.c \
 	arch/$(ARCH)/serial.c \
@@ -92,10 +94,17 @@ EFI_CFLAGS := -std=c11 -ffreestanding -fno-stack-protector -fno-builtin \
 	-I include -I arch/$(ARCH)/efi
 EFI_LDFLAGS := -nostdlib -Wl,--subsystem,10 -e efi_main -s
 
-.PHONY: all image iso efi efi-img model-bin iso-model test-llm run test test-uefi test-native asm-test repair-pairs \
-	flywheel test-pipeline eval-self train-smoke clean
+.PHONY: all image iso efi efi-img model-bin iso-model test-llm run test test-uefi test-native test-bringup \
+	usb asm-test repair-pairs flywheel test-pipeline eval-self train-smoke clean
 
+# The hybrid GRUB ISO is the default (`make`, `make image`, `make usb`).
+# NATIVE_EFI=1 also builds the stub disk. `make efi-img` builds that disk alone.
+NATIVE_EFI ?= 0
+ifeq ($(NATIVE_EFI),1)
+all: iso efi-img
+else
 all: iso
+endif
 
 image: iso
 
@@ -214,6 +223,17 @@ test: iso
 
 test-uefi: iso
 	python3 scripts/boot_test.py --firmware uefi
+
+# Missing 8042, missing ACPI, and one qemu-xhci, on SeaBIOS and OVMF.
+test-bringup: iso
+	python3 scripts/boot_test.py --firmware bios --profile qemu --bringup
+	python3 scripts/boot_test.py --firmware uefi --profile qemu --bringup
+
+# Write the hybrid ISO to a whole-disk USB stick. Without CONFIRM=yes this
+# prints the plan and does not write. DEV is the disk, not a partition.
+usb: iso
+	@test -n "$(DEV)" || { echo 'usage: make usb DEV=/dev/sdX'; echo 'add CONFIRM=yes to overwrite that whole disk'; exit 1; }
+	sh scripts/write-usb.sh "$(ISO)" "$(DEV)" "$(CONFIRM)"
 
 # The guest assembler on the host: differential against NASM, golden bytes,
 # expected errors, and the forbidden-encoding scan.

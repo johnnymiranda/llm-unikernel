@@ -38,6 +38,9 @@ jobs:
       - name: boot on OVMF
         if: success() || failure()
         run: make test-uefi
+      - name: bring-up diagnostics on SeaBIOS and OVMF
+        if: success() || failure()
+        run: make test-bringup
       - name: boot the native EFI stub on OVMF
         if: success() || failure()
         run: make test-native
