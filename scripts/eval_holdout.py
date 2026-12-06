@@ -111,10 +111,14 @@ def score_program(vm, task, listing):
     else:
         rep = judge.judge_loop(vm, listing, 0)
         rep["smoke_ok"] = False
+    asm = (rep.get("asm") or "").strip()
+    detail = rep.get("detail") or ""
+    if asm and asm not in detail:
+        detail = f"{detail}: {asm}" if detail else asm
     row.update(assemble_ok=bool(rep.get("assemble_ok")), run_ok=bool(rep.get("run_ok")),
                smoke_ok=bool(rep.get("smoke_ok")), exit=rep.get("exit"),
-               vsyncs=rep.get("vsyncs", 0), detail=rep.get("detail", ""),
-               pixels=rep.get("pixels", 0))
+               vsyncs=rep.get("vsyncs", 0), detail=detail,
+               pixels=rep.get("pixels", 0), asm=asm)
     return row
 
 
@@ -180,6 +184,7 @@ def model_eval(vm, model_bin, n, game_n, temp_milli):
         row["stop"] = stop
         row["gen_tokens"] = budget
         row["listing_lines"] = 0 if not listing else listing.count("\n")
+        row["listing"] = listing or ""
         rows.append(row)
     for task in holdout.REPAIRS:
         prompt, harvested = harvest_repair_prompt(vm, task)
