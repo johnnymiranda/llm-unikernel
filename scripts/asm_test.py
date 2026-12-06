@@ -24,7 +24,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASMC = os.path.join(ROOT, "build", "host", "asmc")
 TESTS = os.path.join(ROOT, "tests", "asm")
 ABI = ["putpixel", "fillrect", "getkey", "vsync", "ticks", "rand", "fb_width", "fb_height",
-       "halt_guest"]
+       "halt_guest", "map_w", "map_h", "map_cell", "spawn_x", "spawn_y", "spawn_ang",
+       "door_open", "sprite_n", "sprite_x", "sprite_y", "sprite_rgb"]
 TRAMP_BASE = 0x40300000
 
 R64 = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
@@ -254,12 +255,36 @@ def to_nasm_program(text):
     return "\n".join(out) + "\n"
 
 
+# guest/ray_*.s are generations. They assemble together, in this order,
+# which is the order kernel/guest.c links under the name `ray`.
+RAY_PARTS = ["ray_column", "ray_door", "ray_sprite"]
+
+
+def linked_ray_source():
+    parts = []
+    for name in RAY_PARTS:
+        with open(os.path.join(ROOT, "guest", name + ".s")) as f:
+            text = f.read()
+        if text and not text.endswith("\n"):
+            text += "\n"
+        parts.append(text)
+    return "".join(parts)
+
+
 def test_programs(tmp, update):
     bad = 0
     # tests/asm/*.s, plus the kernel's built-in guest listings as guest-*.
+    # The ray generations are one linked program, not three standalone ones.
     progs = [(f[:-2], os.path.join(TESTS, f)) for f in os.listdir(TESTS) if f.endswith(".s")]
     gdir = os.path.join(ROOT, "guest")
-    progs += [("guest-" + f[:-2], os.path.join(gdir, f)) for f in os.listdir(gdir) if f.endswith(".s")]
+    for f in os.listdir(gdir):
+        if not f.endswith(".s") or f[:-2] in RAY_PARTS:
+            continue
+        progs.append(("guest-" + f[:-2], os.path.join(gdir, f)))
+    ray_path = os.path.join(tmp, "ray.s")
+    with open(ray_path, "w") as f:
+        f.write(linked_ray_source())
+    progs.append(("guest-ray", ray_path))
     for name, path in sorted(progs):
         ours = asmc(path, "--scan")
         if ours["err"]:

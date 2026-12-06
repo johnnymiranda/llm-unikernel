@@ -219,10 +219,24 @@ def write_png(path, w, h, rgb):
 PVE_V2_AES = "qemu64,+aes,+popcnt,+pni,+sse4.1,+sse4.2,+ssse3"
 PROFILES = ("qemu", "pve-i440fx", "pve-q35")
 
-# kernel/console.c geometry and include/console.h COL_AMBER. The blinking
-# cursor is an amber bar over the bottom 3 pixel rows of one cell.
+# kernel/console.c geometry and include/console.h. The blinking cursor is a
+# gold bar over the bottom 3 pixel rows of one cell. The guest rectangle is
+# still the old amber; it is a program color, not the console.
 CON_ORIGIN_X, CON_ORIGIN_Y, CELL_W, CELL_H = 20, 44, 8, 16
-AMBER = bytes((0xF0, 0xA2, 0x02))
+CURSOR = bytes((0xE4, 0xC1, 0x5A))
+RECT = bytes((0xF0, 0xA2, 0x02))
+# include/console.h GUEST_PANEL_W, COL_RED, COL_FG. The listing occupies the
+# right strip while a guest runs. Fractions below are measured on the view.
+PANEL_W = 384
+PANEL_RED = bytes((0xB4, 0x32, 0x28))
+PANEL_FG = bytes((0xC4, 0xB4, 0x9A))
+# kernel/world.h WORLD_WALL / WORLD_DOOR_COLOR, guest/ray_column.s CEIL and FLOOR,
+# and the sprite in kernel/world.c.
+RAY_WALL = bytes((0x6A, 0x3A, 0x28))
+RAY_CEIL = bytes((0x16, 0x12, 0x10))
+RAY_FLOOR = bytes((0x3C, 0x2A, 0x22))
+RAY_DOOR = bytes((0x8C, 0x5A, 0x32))
+RAY_SPRITE = bytes((0xA8, 0x48, 0x38))
 
 
 def cursor_bars(w, h, rgb):
@@ -233,7 +247,7 @@ def cursor_bars(w, h, rgb):
         for c in range((w - CON_ORIGIN_X * 2) // CELL_W):
             x = CON_ORIGIN_X + c * CELL_W
             y = CON_ORIGIN_Y + r * CELL_H
-            if all(rgb[((y + yy) * w + x) * 3:((y + yy) * w + x + CELL_W) * 3] == AMBER * CELL_W
+            if all(rgb[((y + yy) * w + x) * 3:((y + yy) * w + x + CELL_W) * 3] == CURSOR * CELL_W
                    for yy in range(CELL_H - 3, CELL_H)):
                 found.append((r, c))
     return found
@@ -342,6 +356,29 @@ def paddle_shot(mon, ppm):
             return w, h, rgb, y
         time.sleep(0.013)
     return w, h, rgb, None
+
+
+def color_count(rgb, color):
+    n = 0
+    for i in range(0, len(rgb), 3):
+        if rgb[i:i + 3] == color:
+            n += 1
+    return n
+
+
+def fullest_shot(mon, ppm, color, tries=6):
+    """A column frame paints the wall across the sprite and draws the sprite
+    last. One dump can land in that gap and count a short sprite. Keep the
+    dump with the most pixels of `color`."""
+    best = None
+    best_n = -1
+    for _ in range(tries):
+        w, h, rgb = screendump(mon, ppm)
+        n = color_count(rgb, color)
+        if n > best_n:
+            best = (w, h, rgb)
+            best_n = n
+    return best
 
 
 # Each guest breaks one sandbox rule and must die with exactly this report:
@@ -482,6 +519,69 @@ def tool_checks(ser, tag):
     return f"  tools: {len(TOOL_CALLS)} calls ok"
 
 
+def view_w(w):
+    return w - PANEL_W if w > PANEL_W + 320 else w
+
+
+def color_frac_view(rgb, w, h, color):
+    vw = view_w(w)
+    n = 0
+    for y in range(h):
+        base = y * w * 3
+        for x in range(vw):
+            i = base + x * 3
+            if rgb[i:i + 3] == color:
+                n += 1
+    return n / (vw * h)
+
+
+def row_frac_view(rgb, w, y, color):
+    vw = view_w(w)
+    base = y * w * 3
+    n = 0
+    for x in range(vw):
+        i = base + x * 3
+        if rgb[i:i + 3] == color:
+            n += 1
+    return n / vw
+
+
+def assert_listing(tag, rgb, w, h, where):
+    """The right strip is the assembled listing: a red rule and bone text."""
+    if w <= PANEL_W + 320:
+        return
+    x0 = w - PANEL_W
+    red = bone = 0
+    for y in range(h):
+        base = y * w * 3
+        for x in range(x0, w):
+            px = rgb[base + x * 3:base + x * 3 + 3]
+            if px == PANEL_RED:
+                red += 1
+            elif px == PANEL_FG:
+                bone += 1
+    if red < 40 or bone < 200:
+        raise SystemExit(f"{tag}: {where} listing panel red {red} bone {bone}")
+
+
+def color_frac(rgb, color):
+    n = 0
+    for i in range(0, len(rgb), 3):
+        if rgb[i:i + 3] == color:
+            n += 1
+    return n / (len(rgb) // 3)
+
+
+def row_frac(rgb, w, y, color):
+    base = y * w * 3
+    n = 0
+    for x in range(w):
+        i = base + x * 3
+        if rgb[i:i + 3] == color:
+            n += 1
+    return n / w
+
+
 def guest_checks(ser, mon, tag):
     """Phase 4: run guests in ring 3 from the shell. rect must leave its
     rectangle on screen; pong must answer the keyboard, run without a fault,
@@ -491,7 +591,8 @@ def guest_checks(ser, mon, tag):
     wait_for(ser, "guest-exit: press a key", 20)
     w, h, rgb = screendump(mon, ppm)
     amber = sum(1 for y in range(40, 64) for x in range(40, 120)
-                if rgb[(y * w + x) * 3:(y * w + x) * 3 + 3] == AMBER)
+                if rgb[(y * w + x) * 3:(y * w + x) * 3 + 3] == RECT)
+    assert_listing(tag, rgb, w, h, "rect")
     if amber != 80 * 24:
         raise SystemExit(f"{tag}: rect drew {amber} amber pixels in its 80x24 box, want 1920")
     write_png(os.path.join(BUILD, f"guest-rect-{tag}.png"), w, h, rgb)
@@ -499,6 +600,21 @@ def guest_checks(ser, mon, tag):
     out = wait_for(ser, "llm-unikernel> ", 10).decode(errors="replace")
     if "rect: halted after" not in out:
         raise SystemExit(f"{tag}: rect did not halt cleanly:\n{out}")
+
+    # runframes caps a guest at N vsyncs. One vsync, then the frame limit,
+    # must win over the halt that would have been the next instruction.
+    ser.sendall(b"load\r")
+    for line in (b"start:", b"    call vsync", b"    call vsync", b"    call halt_guest", b".end"):
+        ser.sendall(line + b"\r")
+    loaded = wait_for(ser, "llm-unikernel> ", 10).decode(errors="replace")
+    if "loaded     4 lines as program user" not in loaded:
+        raise SystemExit(f"{tag}: load for runframes:\n{loaded}")
+    ser.sendall(b"runframes 1 user\r")
+    wait_for(ser, "guest-exit: press a key", 10)
+    mon_cmd(mon, "sendkey spc")
+    out = wait_for(ser, "llm-unikernel> ", 10).decode(errors="replace")
+    if "user: ran its frames after 1 vsyncs" not in out:
+        raise SystemExit(f"{tag}: runframes:\n{out}")
 
     ser.sendall(b"pong\r")
     started = time.time()
@@ -530,6 +646,77 @@ def guest_checks(ser, mon, tag):
     if secs < PONG_SECONDS * 0.8 or vsyncs < secs * 20:
         raise SystemExit(f"{tag}: pong ran {secs:.2f} s with {vsyncs} vsyncs")
 
+    # Phase 10: the linked column, facing +x into a wall 1.5 cells away, then
+    # turned 90 degrees with sixteen `d` keys (4 angle units each). The east
+    # view is a wall band; the south view's band starts lower, so row h/5 is
+    # ceiling there and wall here.
+    ser.sendall(b"ray\r")
+    time.sleep(1.5)
+    w, h, rgb = screendump(mon, ppm)
+    if h < 200 or w < 320:
+        raise SystemExit(f"{tag}: ray framebuffer is {w}x{h}")
+    yb = h // 5
+    east_band = row_frac_view(rgb, w, yb, RAY_WALL)
+    east_top = row_frac_view(rgb, w, 0, RAY_CEIL)
+    east_bot = row_frac_view(rgb, w, h - 1, RAY_FLOOR)
+    east_wall = color_frac_view(rgb, w, h, RAY_WALL)
+    write_png(os.path.join(BUILD, f"guest-ray-east-{tag}.png"), w, h, rgb)
+    assert_listing(tag, rgb, w, h, "ray")
+    if east_band < 0.98 or east_top < 0.98 or east_bot < 0.98 or not 0.60 < east_wall < 0.75:
+        raise SystemExit(
+            f"{tag}: ray east band {east_band:.3f} top {east_top:.3f} "
+            f"bot {east_bot:.3f} wall {east_wall:.3f}")
+    for _ in range(16):
+        mon_cmd(mon, "sendkey d")
+        time.sleep(0.04)
+    time.sleep(0.8)
+    w, h, rgb = screendump(mon, ppm)
+    yb = h // 5
+    south_band = row_frac_view(rgb, w, yb, RAY_CEIL)
+    south_top = row_frac_view(rgb, w, 0, RAY_CEIL)
+    south_bot = row_frac_view(rgb, w, h - 1, RAY_FLOOR)
+    south_wall = color_frac_view(rgb, w, h, RAY_WALL)
+    write_png(os.path.join(BUILD, f"guest-ray-south-{tag}.png"), w, h, rgb)
+    if south_band < 0.98 or south_top < 0.98 or south_bot < 0.98 or not 0.12 < south_wall < 0.32:
+        raise SystemExit(
+            f"{tag}: ray south band {south_band:.3f} top {south_top:.3f} "
+            f"bot {south_bot:.3f} wall {south_wall:.3f}")
+    # Thirty-two more `d` keys turn from +y to -y. The door is on that axis.
+    # The sprite sits one cell east of it, so the center pixel stays the door.
+    for _ in range(32):
+        mon_cmd(mon, "sendkey d")
+        time.sleep(0.04)
+    time.sleep(0.8)
+    w, h, rgb = fullest_shot(mon, ppm, RAY_SPRITE)
+    north_door = color_frac_view(rgb, w, h, RAY_DOOR)
+    north_sprite = color_frac_view(rgb, w, h, RAY_SPRITE)
+    cx = view_w(w) // 2
+    center = rgb[((h // 2) * w + cx) * 3:((h // 2) * w + cx) * 3 + 3]
+    write_png(os.path.join(BUILD, f"guest-ray-north-{tag}.png"), w, h, rgb)
+    if (center != RAY_DOOR or not 0.02 < north_door < 0.08 or not 0.15 < north_sprite < 0.28):
+        raise SystemExit(
+            f"{tag}: ray north door {north_door:.3f} sprite {north_sprite:.3f} "
+            f"center {center.hex()}")
+    mon_cmd(mon, "sendkey e")
+    time.sleep(0.8)
+    w, h, rgb = fullest_shot(mon, ppm, RAY_SPRITE)
+    open_door = color_frac_view(rgb, w, h, RAY_DOOR)
+    open_sprite = color_frac_view(rgb, w, h, RAY_SPRITE)
+    open_wall = color_frac_view(rgb, w, h, RAY_WALL)
+    cx = view_w(w) // 2
+    center = rgb[((h // 2) * w + cx) * 3:((h // 2) * w + cx) * 3 + 3]
+    write_png(os.path.join(BUILD, f"guest-ray-open-{tag}.png"), w, h, rgb)
+    if center != RAY_WALL or open_door > 0.005 or not 0.15 < open_sprite < 0.28 or open_wall < 0.05:
+        raise SystemExit(
+            f"{tag}: ray open door {open_door:.3f} sprite {open_sprite:.3f} "
+            f"wall {open_wall:.3f} center {center.hex()}")
+    mon_cmd(mon, "sendkey q")
+    wait_for(ser, "guest-exit: press a key", 10)
+    mon_cmd(mon, "sendkey spc")
+    out = wait_for(ser, "llm-unikernel> ", 10).decode(errors="replace")
+    if "ray: halted after" not in out:
+        raise SystemExit(f"{tag}: ray did not halt cleanly:\n{out}")
+
     for name, exit_kind, patterns in BAD_GUESTS:
         ser.sendall(f"run {name}\r".encode())
         wait_for(ser, "guest-exit: press a key", 15)
@@ -541,6 +728,8 @@ def guest_checks(ser, mon, tag):
             if not re.search(pat, out):
                 raise SystemExit(f"{tag}: {name} report does not match {pat!r}:\n{out}")
     return (f"  rect ok, pong {secs:.1f} s {vsyncs} frames, paddle {y0}->{y1},"
+            f" ray east {east_wall:.2f} south {south_wall:.2f}"
+            f" north door {north_door:.3f} sprite {north_sprite:.3f},"
             f" {len(BAD_GUESTS)} sandbox violations caught")
 
 

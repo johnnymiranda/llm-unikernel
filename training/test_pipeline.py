@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""Host-side checks for the flywheel, the leak gate, and the Q8 export.
+
+No qemu. The sandbox judge is scripts/eval_holdout.py --self-test.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "training"))
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+
+import catalog  # noqa: E402
+import dialect  # noqa: E402
+import holdout  # noqa: E402
+import flywheel  # noqa: E402
+
+
+def fail(msg):
+    raise SystemExit(msg)
+
+
+def seed_corpus():
+    parts = []
+    for spec in catalog.SEEDS:
+        with open(os.path.join(ROOT, spec["path"])) as f:
+            parts.append(f.read())
+        parts.extend(spec["prompts"])
+    return parts
+
+
+def test_leak_clean():
+    rep = dialect.leak_report(holdout.leak_texts(), seed_corpus())
+    if not rep["clean"]:
+        fail(f"holdout leaked into seeds: {rep}")
+    print("leak clean")
+
+
+def test_leak_detects():
+    planted = holdout.PROGRAMS[0]["prompt"]
+    rep = dialect.leak_report(holdout.leak_texts(), seed_corpus() + [planted])
+    if rep["clean"] or rep["max_overlap"] == 0 and not rep["substring_hits"]:
+        fail(f"planted holdout prompt was not detected: {rep}")
+    print("leak detects a planted prompt")
+
+
+def test_semantic_color_plant():
+    planted = dialect.leak_report(holdout.leak_texts(), ["BIRD equ 0xF0C020\n"])
+    if planted["clean"] or "color:0xF0C020" not in planted["semantic"]:
+        fail(f"planted holdout color was not detected: {planted}")
+    quoted = dialect.leak_report(holdout.leak_texts(), ["    cmp rax, 'x'\n"])
+    if "key:x" not in quoted["semantic"]:
+        fail(f"quoted holdout key was not detected: {quoted}")
+    coord = dialect.leak_report(holdout.leak_texts(), ["Draw a block at x=16, y=24 and stop.\n"])
+    if any(hit == "key:x" for hit in coord["semantic"]) or not coord["clean"]:
+        fail(f"a coordinate was treated as the holdout quit key: {coord}")
+    label = dialect.leak_report(holdout.leak_texts(), ["x: dq 0\n    mov qword [x], 20\n"])
+    if any(hit == "key:x" for hit in label["semantic"]):
+        fail(f"a label named x was treated as the holdout quit key: {label}")
+    space = dialect.leak_report(holdout.leak_texts(), ["rises on space\n"])
+    if "key:spc" not in space["semantic"]:
+        fail(f"the word space was not detected: {space}")
+    print("leak detects a planted holdout color")
+
+
+def test_phrase_boundary():
+    # A longer token must not count as the shorter phrase.
+    if dialect.phrase_in("mov rax, 70", "mov rax, 7"):
+        fail("phrase match crossed a token boundary")
+    if not dialect.phrase_in("mov rax, 19\n", "mov rax, 19"):
+        fail("phrase match missed an exact line")
+    print("phrase boundary ok")
+
+
+def test_assemble_and_mutate():
+    subprocess.check_call(["make", "-C", ROOT, "build/host/asmc"], stdout=subprocess.DEVNULL)
+    for spec in catalog.SEEDS:
+        src = open(os.path.join(ROOT, spec["path"])).read()
+        ok, err = flywheel.assemble(src)
+        if not ok:
+            fail(f"{spec['id']} did not assemble:\n{err}")
+    prog = flywheel.load_seed(catalog.SEEDS[0])
+    mutants = flywheel.mutate(prog, __import__("random").Random(0), 4)
+    if not mutants:
+        fail("rect produced no mutation")
+    ok, err = flywheel.assemble(mutants[0]["source"])
+    if not ok:
+        fail(f"mutation did not assemble:\n{err}")
+    print(f"assembled {len(catalog.SEEDS)} seeds and a mutation")
+
+
+def test_export_and_pack():
+    subprocess.check_call(["make", "-C", ROOT, "build/host/llm_host"], stdout=subprocess.DEVNULL)
+    out = os.path.join(ROOT, "training", "out")
+    os.makedirs(out, exist_ok=True)
+    gguf = os.path.join(out, "synthetic.gguf")
+    packed = os.path.join(out, "synthetic.bin")
+    subprocess.check_call([sys.executable, os.path.join(ROOT, "training", "export_q8.py"),
+                           "--synthetic", "--out", gguf])
+    subprocess.check_call([sys.executable, os.path.join(ROOT, "tools", "pack_model.py"), gguf, packed])
+    r = subprocess.run([os.path.join(ROOT, "build", "host", "llm_host"), packed, "prefillcheck", "32"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        fail(f"prefillcheck failed:\n{r.stdout}\n{r.stderr}")
+    if "0 of" not in r.stdout:
+        fail(f"prefillcheck output unexpected:\n{r.stdout}")
+    print(r.stdout.strip())
+
+
+def test_parse_generation():
+    out = "prompt 1\ngen 9\ntext start:\n    call halt_guest\nprefill 4 tok 1.0 tok/s, decode 1 tok 1.0 tok/s\nstop im_end\n"
+    text, stop, rate = dialect.parse_generation(out)
+    if stop != "im_end" or "halt_guest" not in text or not rate.startswith("prefill"):
+        fail(f"parse_generation: {text!r} {stop!r} {rate!r}")
+    text, stop, _rate = dialect.parse_generation("\ntext abc\nprefill 1\n")
+    if stop != "cap" or text != "abc":
+        fail(f"missing stop should be a cap: {text!r} {stop!r}")
+    print("generation stop ok")
+
+
+def test_plan_steps():
+    import train_sft
+    micro, opt_n, epochs = train_sft.plan_steps(87, 1, 1, 8, 0)
+    if micro != 87 or opt_n != 11:
+        fail(f"round-1 step plan: micro {micro} opt {opt_n}")
+    micro, opt_n, epochs = train_sft.plan_steps(87, 1, 1, 8, 100)
+    if opt_n != 100 or micro != 800:
+        fail(f"min optimizer steps not reached: micro {micro} opt {opt_n} epochs {epochs}")
+    xs, ys = train_sft.pad_batch([([1, 2], [3, 4]), ([5], [6])], 0)
+    if xs != [[1, 2], [5, 0]] or ys != [[3, 4], [6, -100]]:
+        fail(f"pad_batch: {xs} {ys}")
+    if abs(train_sft.lr_at(5, 100, 2e-5) - 2e-5) > 1e-12:
+        fail("warmup did not reach the base lr")
+    if train_sft.lr_at(100, 100, 2e-5) > 1e-8:
+        fail("cosine did not decay")
+    print("trainer schedule ok")
+
+
+def test_extract():
+    text = "Sure.\nstart:\n    mov rdi, 1\n    call halt_guest\n"
+    got = dialect.extract_listing(text)
+    if not got or "halt_guest" not in got or not got.startswith("start:"):
+        fail(f"extract_listing: {got!r}")
+    bare = dialect.extract_listing("start\n    mov rax, 1\n")
+    if not bare or not bare.startswith("start\n"):
+        fail(f"bare start was rewritten or dropped: {bare!r}")
+    line = dialect.extract_repair_line("12: mov rax, 19\n")
+    if line != "mov rax, 19":
+        fail(f"extract_repair_line: {line!r}")
+    print("extract ok")
+
+
+def test_added_tokens_round_trip():
+    """transformers 5 omits vocab.json. Chat ids live in added_tokens.
+
+    Missing ones pack as 0xffffffff and llm_host faults in embed_row.
+    A non-special added token must not be marked control.
+    """
+    import struct
+
+    import export_q8
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import pack_model
+
+    b2u = pack_model.bytes_to_unicode()
+    vocab = {b2u[b]: b for b in range(256)}
+    specials = [
+        (256, "<|endoftext|>", True),
+        (257, "<|im_start|>", True),
+        (258, "<|im_end|>", True),
+        (259, "<think>", True),
+        (260, "</think>", True),
+        (261, "<|extra|>", False),
+    ]
+    n = 262
+    tj = {
+        "model": {"type": "BPE", "vocab": vocab, "merges": [["a", "a"]]},
+        "added_tokens": [{"id": i, "content": s, "special": flag} for i, s, flag in specials],
+    }
+
+    def write_checkpoint(d, vocab_json):
+        with open(os.path.join(d, "tokenizer.json"), "w", encoding="utf-8") as f:
+            json.dump(tj, f)
+        if vocab_json:
+            with open(os.path.join(d, "vocab.json"), "w", encoding="utf-8") as f:
+                json.dump(vocab, f)
+            with open(os.path.join(d, "merges.txt"), "w", encoding="utf-8") as f:
+                f.write("#version: 0.2\n")
+        dim, layers, heads, kv, hd, hid = 32, 1, 4, 2, 16, 32
+        q_dim, kv_dim = heads * hd, kv * hd
+        cfg = {
+            "hidden_size": dim, "num_hidden_layers": layers,
+            "num_attention_heads": heads, "num_key_value_heads": kv,
+            "head_dim": hd, "intermediate_size": hid,
+            "rope_theta": 1000000.0, "rms_norm_eps": 1e-6,
+        }
+        with open(os.path.join(d, "config.json"), "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+        rng = __import__("numpy").random.default_rng(0)
+        arrays = {
+            "model.embed_tokens.weight": rng.normal(0, 0.02, (n, dim)).astype("float32"),
+            "model.norm.weight": __import__("numpy").ones(dim, "float32"),
+            "model.layers.0.input_layernorm.weight": __import__("numpy").ones(dim, "float32"),
+            "model.layers.0.self_attn.q_proj.weight": rng.normal(0, 0.02, (q_dim, dim)).astype("float32"),
+            "model.layers.0.self_attn.k_proj.weight": rng.normal(0, 0.02, (kv_dim, dim)).astype("float32"),
+            "model.layers.0.self_attn.v_proj.weight": rng.normal(0, 0.02, (kv_dim, dim)).astype("float32"),
+            "model.layers.0.self_attn.q_norm.weight": __import__("numpy").ones(hd, "float32"),
+            "model.layers.0.self_attn.k_norm.weight": __import__("numpy").ones(hd, "float32"),
+            "model.layers.0.self_attn.o_proj.weight": rng.normal(0, 0.02, (dim, q_dim)).astype("float32"),
+            "model.layers.0.post_attention_layernorm.weight": __import__("numpy").ones(dim, "float32"),
+            "model.layers.0.mlp.gate_proj.weight": rng.normal(0, 0.02, (hid, dim)).astype("float32"),
+            "model.layers.0.mlp.up_proj.weight": rng.normal(0, 0.02, (hid, dim)).astype("float32"),
+            "model.layers.0.mlp.down_proj.weight": rng.normal(0, 0.02, (dim, hid)).astype("float32"),
+        }
+        header = {}
+        blobs = []
+        off = 0
+        for name, arr in arrays.items():
+            raw = arr.tobytes()
+            header[name] = {"dtype": "F32", "shape": list(arr.shape), "data_offsets": [off, off + len(raw)]}
+            blobs.append(raw)
+            off += len(raw)
+        meta = json.dumps(header).encode()
+        with open(os.path.join(d, "model.safetensors"), "wb") as f:
+            f.write(struct.pack("<Q", len(meta)))
+            f.write(meta)
+            for raw in blobs:
+                f.write(raw)
+
+    def assert_chat_ids(d, label):
+        (tokens, types), merges = export_q8.load_hf_vocab(d, n)
+        if tokens[257] != "<|im_start|>" or types[257] != 3:
+            fail(f"{label}: <|im_start|> missing or not control: {tokens[257]!r} type {types[257]}")
+        if tokens[261] != "<|extra|>" or types[261] == 3:
+            fail(f"{label}: non-special added token was dropped or marked control")
+        if merges != ["a a"]:
+            fail(f"{label}: merges {merges}")
+        shape, weights = export_q8.load_hf_weights(d)
+        gguf = os.path.join(d, "m.gguf")
+        packed = os.path.join(d, "m.bin")
+        export_q8.emit(gguf, shape, tokens, types, merges, weights)
+        subprocess.check_call([sys.executable, os.path.join(ROOT, "tools", "pack_model.py"), gguf, packed],
+                              stdout=subprocess.DEVNULL)
+        blob = open(packed, "rb").read(128)
+        # magic, version, header_size, total, 8xu32 shape, 2xf32, then specials
+        fields = struct.unpack_from("<QIIQ8Iff6I", blob)
+        im_start = fields[15]
+        if im_start != 257:
+            fail(f"{label}: packed tok_im_start is {im_start}, want 257")
+
+    with tempfile.TemporaryDirectory() as d:
+        write_checkpoint(d, vocab_json=False)
+        assert_chat_ids(d, "tokenizer.json only")
+    with tempfile.TemporaryDirectory() as d:
+        # vocab.json copied without the chat tokens, which is the second failure.
+        write_checkpoint(d, vocab_json=True)
+        assert_chat_ids(d, "vocab.json missing added tokens")
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            export_q8.load_hf_vocab(d, 8)
+        except SystemExit:
+            pass
+        else:
+            fail("empty checkpoint should refuse --vocab hf")
+    print("added tokens survive export")
+
+
+def test_key_mutations_not_starved():
+    prog = flywheel.load_seed(next(s for s in catalog.SEEDS if s["id"] == "pong"))
+    mutants = flywheel.mutate(prog, __import__("random").Random(0), 4)
+    ids = [m["id"] for m in mutants]
+    if not any(".keys" in i for i in ids):
+        fail(f"pong key variant was starved: {ids}")
+    got = flywheel.sample_prompts(
+        [{"curriculum": False, "prompts": ["draw a block"]},
+         {"curriculum": True, "prompts": ["write the rally"]}],
+        __import__("random").Random(0), 1)
+    if got != ["write the rally"]:
+        fail(f"sample budget skipped the game prompt: {got}")
+    print("key variants and game samples come first")
+
+
+def test_flywheel_no_qemu_leak():
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "sft.jsonl")
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "flywheel.py"),
+                            "--no-qemu", "--max-mutations", "2", "--out", out],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            fail(f"flywheel --no-qemu failed\n{r.stdout}\n{r.stderr}")
+        n = sum(1 for _ in open(out))
+        if n < len(catalog.SEEDS):
+            fail(f"flywheel wrote {n} rows")
+        # The report's leak block is on stdout.
+        if "clean=True" not in r.stdout:
+            fail(f"flywheel leak check did not pass:\n{r.stdout}")
+    print("flywheel --no-qemu ok")
+
+
+def main():
+    test_added_tokens_round_trip()
+    test_key_mutations_not_starved()
+    test_leak_clean()
+    test_leak_detects()
+    test_semantic_color_plant()
+    test_phrase_boundary()
+    test_parse_generation()
+    test_plan_steps()
+    test_extract()
+    test_assemble_and_mutate()
+    test_export_and_pack()
+    test_flywheel_no_qemu_leak()
+    print("pipeline tests ok")
+
+
+if __name__ == "__main__":
+    main()

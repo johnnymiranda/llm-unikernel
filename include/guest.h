@@ -45,6 +45,8 @@ void guest_print_report(const char *name, const char *src, const struct guest_re
 void guest_source_line(const char *src, uint32_t n, char *buf, int cap);
 const struct guest_prog *guest_find(const char *name);
 void guest_command(const char *name);
+/* Run `name` and end it after `frames` vsyncs (the run_ok cap). */
+void guest_command_frames(const char *name, uint64_t frames);
 void guest_list(void);
 void guest_repair_command(const char *name);
 

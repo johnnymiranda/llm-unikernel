@@ -70,7 +70,7 @@ Low memory stays identity-mapped and supervisor. User pages are a different set 
 
 ## Framebuffer and keyboard
 
-The console in `kernel/console.c` reads `boot_info.fb`: physical address, pitch, geometry, and the RGB shifts from the Multiboot framebuffer tag. Phase 1 requires 32 bpp. The font is a public-domain 8×8 set, drawn double-height, so a cell is 8×16. Output is mirrored to COM1 at 115200 8n1.
+The console in `kernel/console.c` reads `boot_info.fb`: physical address, pitch, geometry, and the RGB shifts from the Multiboot framebuffer tag. Phase 1 requires 32 bpp. The font is a public-domain 8×8 set, drawn double-height, so a cell is 8×16. Output is mirrored to COM1 at 115200 8n1. The palette is black, bone, gold, and blood red. While a guest runs, the right 384 pixels are the listing it assembled, `fb_width` is the view to the left of that strip, and guest pixels are clipped there. The raycaster's ceiling, floor, wall, and door are the same family of colors.
 
 Input is `hal_poll_char`. The PS/2 driver owns scancode set 1 and shift state. The UART is polled, not IRQ-driven, and the PIT at 100 Hz wakes the CPU so the cursor blinks and a serial byte is noticed without a UART interrupt. IRQ0 and IRQ1 come through the 8259, remapped to vectors 32 and 33, because that is the controller GRUB leaves behind on the PC machine. `hal_ticks` hides the timer. At boot the PIT runs first; `arch/x86_64/apic.c` then software-enables the local APIC, counts its timer down across 10 PIT ticks to calibrate, masks IRQ0 at the 8259, and runs the APIC timer periodic at 100 Hz on vector 64. The 8259 stays for IRQ1: firmware leaves `LINT0` in ExtINT mode, so the keyboard still arrives with the APIC on. If there is no APIC, or calibration fails, the PIT keeps the job. The shell does not change.
 
@@ -126,7 +126,7 @@ The block family is Qwen3: RMSNorm, grouped-query attention, SwiGLU. Qwen3-0.6B 
 
 AVX2, FMA, and F16C are the fast path, turned on later: clear `CR0.EM` and `CR0.TS`, set `CR0.MP` and `CR0.NE`, set `CR4.OSFXSR`, `CR4.OSXMMEXCPT`, and `CR4.OSXSAVE`, then set `XCR0`. Phase 1 is compiled with `-mgeneral-regs-only` and does not touch XMM. One core first. SMP matmul is an optimization after the results match a host reference. The inspiration's ~37 tok/s decode is a hand-scheduled NASM kernel on a large EPYC. A C kernel on QEMU TCG will not post that number. On a host with AVX2, the same order of magnitude is the goal.
 
-RAM: the 0.6B Q8_0 weights are about 610 MiB, and a short assembly context does not need the model's 32k window. Cap the context (2k is plenty for a game listing) and a 2 GiB VM holds it. A 1.7B Q8_0 is around 2 GiB of weights and wants 4–8 GiB. A 7B model makes CPU decode in this kernel worse and does not fix a missing ABI. Don't plan one.
+RAM: the 0.6B Q8_0 weights are about 610 MiB. The context cap is the rope table, 4096, which holds a full Pong listing plus the chat prefix. A 2 GiB VM holds the weights. A 1.7B Q8_0 is around 2 GiB of weights and wants 4–8 GiB. A 7B model makes CPU decode in this kernel worse and does not fix a missing ABI. Don't plan one.
 
 ## Inference
 
@@ -134,9 +134,9 @@ RAM: the 0.6B Q8_0 weights are about 610 MiB, and a short assembly context does 
 
 - **Weights in place.** The image is a boot module; nothing is copied. Each matrix product quantizes the activations to Q8 per 32-block (scale rounded to fp16, as GGML does) and runs AVX2 integer dot products: `|x|` is computed once per activation, so a weight block costs one `sign`, one `maddubs`, one `madd`, a convert, and an FMA. Decode goes one weight row at a time with two accumulators, which keeps the hardware prefetcher on one sequential stream (16.4 GB/s of weights from one core; four rows per pass managed 11.8, and software prefetch made every variant slower).
 - **Batched prefill.** A prompt goes through in batches of 32 tokens, so each weight row is fetched from memory once per batch and reused from L1; four tokens share each weight-block load. Every token keeps decode's accumulation order, so a batch produces bit-identical logits to one token at a time (`llm_host prefillcheck`, also in `make test-llm`). SiLU and the softmax use an eight-lane `exp` that matches the scalar one bit for bit.
-- **The block.** RMSNorm, Q/K/V, per-head RMSNorm on Q and K (Qwen3's `q_norm`/`k_norm`), NeoX RoPE from the table, grouped-query attention (16 query heads over 8 KV heads) with an f32 KV cache, output projection, SwiGLU. Tied embeddings are the output head.
+- **The block.** RMSNorm, Q/K/V, per-head RMSNorm on Q and K (Qwen3's `q_norm`/`k_norm`), NeoX RoPE from the table, grouped-query attention (16 query heads over 8 KV heads) with an f16 KV cache, output projection, SwiGLU. Tied embeddings are the output head.
 - **Tokenizer.** Qwen2's byte-level BPE: the pre-tokenizer regex done as hand-written rules (UTF-8 bytes count as letters), then merges by rank through a binary search of the merge table.
-- **Context.** Chosen at boot from free memory, up to the RoPE table (4096): a 4 GiB VM gets 2048 positions and a 448 MiB KV cache. The allocator only hands out memory below 4 GiB for now, so RAM above that is unused.
+- **Context.** Chosen at boot from free memory, up to the RoPE table (4096). The cache stores f16, so 4096 positions cost the 448 MiB that 2048 floats used to, and a 4 GiB VM gets the full 4096. The allocator only hands out memory below 4 GiB for now, so RAM above that is unused.
 
 Checked three ways:
 
@@ -249,8 +249,23 @@ System V. Integer arguments in `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`. Return in
 | `fb_width` | 6 | | pixels |
 | `fb_height` | 7 | | pixels |
 | `halt_guest` | 8 | | does not return |
+| `map_w` | 9 | | cells |
+| `map_h` | 10 | | cells |
+| `map_cell` | 11 | x, y cell | 0 if empty, else `0xRRGGBB` with bit 24 set for a door |
+| `spawn_x` | 12 | | 16.16 cell position |
+| `spawn_y` | 13 | | 16.16 cell position |
+| `spawn_ang` | 14 | | 0..255. 0 faces +x, 64 faces +y |
+| `door_open` | 15 | cell column, cell row | 1 if that cell was a door and is now empty |
+| `sprite_n` | 16 | | how many sprites |
+| `sprite_x` | 17 | index | 16.16 cell position |
+| `sprite_y` | 18 | index | 16.16 cell position |
+| `sprite_rgb` | 19 | index | `0xRRGGBB` |
+
+Ids already in a training set do not move. New calls are appended.
 
 `getkey` is non-blocking. The guest does not know the resolution; it asks. Colors are `0xRRGGBB` and the kernel packs them into the framebuffer format. A guest that writes the framebuffer pointer directly takes a page fault, which is the lesson the repair loop is for.
+
+The map is the kernel's (`kernel/world.c`). A listing reads it with `map_cell` and does not embed the grid. Out of range is a wall, so a ray ends. Bit 24 marks a door. The column generation draws the low 24 bits. `door_open` clears that cell, and the next `map_cell` returns 0. Sprites are not cells. `sprite_n`, `sprite_x`, `sprite_y`, and `sprite_rgb` describe them. `spawn_x` and `spawn_y` are the player start in 16.16 cell units, one cell being 65536. `ray` concatenates `ray_column`, `ray_door`, and `ray_sprite`, in that order, and runs that listing. The column calls `more_keys` and `draw_sprites`, which the later files define.
 
 ```asm
 start:
@@ -302,10 +317,10 @@ The corpus is original programs written against the ABI. It is not id's source a
 4. **Ring-3 sandbox.** Done. The windows, the TSS, the trampoline, `iretq`. A hand-written Pong runs for 60 seconds, paddles answer the keyboard, the ball is not a fault. This is the `run_ok` oracle. The model is not involved.
 5. **Repair loop.** Done. Scripted patches, not a model. Faults print the line and `CR2`, the listing is reassembled, the cap is enforced. This is what emits real repair pairs.
 6. **CPU inference.** Done. Qwen3-0.6B Q8_0, one core, AVX2, the flat image from the packer, loaded as a module if GRUB can hold it. Token stream on the console. No games yet.
-7. **Fine-tune.** `docs/TRAINING.md`. The oracle is phase 3 plus phase 4, and the repair pairs are phase 5. Do this before asking the base model to write Pong.
-8. **Model-written Pong.** Held-out prompt, `smoke_ok` as defined in the training doc.
+7. **Fine-tune.** The corpus, the full Qwen3-0.6B trainer, the Q8_0 export, and the packer are in the tree (`scripts/flywheel.py`, `training/train_sft.py`, `training/export_q8.py`). The oracle is phase 3 plus phase 4, and the repair pairs are phase 5. Closing the phase means a CUDA checkpoint whose holdout `assemble_ok` and `run_ok` beat the base model. The first measured run did that. The numbers are in `docs/TRAINING.md`. Pong `smoke_ok` is still open.
+8. **Model-written Pong.** `scripts/eval_holdout.py` scores `smoke_ok` on the held-out prompts, which are frozen in `training/holdout.py` and rejected from the corpus by a 5-word gram check. The curriculum target for that predicate is `training/seeds/volley.s`, and the flywheel keeps a game only when the same judge passes. The milestone is not closed until a fine-tuned checkpoint, packed into the ISO, passes that bar. The hand-written guests are the judge's self-test (`--self-test`), not the model.
 9. **Flappy.** Same bar. Expect to need the fine-tune. If `smoke_ok` is still ~0 after a real data flywheel, that is the signal to full-fine-tune Qwen3-1.7B, not to jump to a 7B.
-10. **Raycaster.** Staged. One generation for the map format the kernel owns, one for a DDA column, one for sprites, one for a door. The kernel links them. A single prompt that emits the whole thing is not the plan.
+10. **Raycaster.** The map, the DDA column, one sprite, and a door that opens are in. `kernel/world.c` is the grid (empty, a wall color, a door bit), the player start, and the sprite. `guest/ray_column.s` casts one column per stripe with `fillrect` and moves with `w`/`s`/`a`/`d`. `guest/ray_door.s` answers `e` by clearing the door on the facing axis. `guest/ray_sprite.s` draws each sprite as a square billboard after the columns. `ray` links those three, in that order. A shot that changes the sprite is phase 11. A single prompt that emits the whole view is not the plan.
 11. **Doom-like.** Staged the same way: movement, a map, walls, one enemy, a hitscan weapon, a door. Original geometry. No IWAD loader. "Playable" means WASD, a wall you cannot walk through, something you can shoot, and a door that opens. It does not mean shareware Doom compatibility.
 12. **Bare metal: Framework Laptop 13.** Below.
 13. **Not scheduled: aarch64.** Below.

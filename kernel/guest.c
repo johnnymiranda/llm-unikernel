@@ -11,6 +11,7 @@
 #include "repair.h"
 #include "sandbox.h"
 #include "string.h"
+#include "world.h"
 
 #define CODE_PAGES (GUEST_CODE_MAX / PAGE_SIZE)
 #define DATA_PAGES (GUEST_DATA_MAX / PAGE_SIZE)
@@ -45,6 +46,28 @@ static uint64_t service(uint64_t id, const uint64_t a[5], int *stop) {
         current->ret = a[0]; /* halt_guest(result): rdi is the return value */
         *stop = GUEST_HALT;
         return 0;
+    case ABI_MAP_W:
+        return (uint64_t)world_w();
+    case ABI_MAP_H:
+        return (uint64_t)world_h();
+    case ABI_MAP_CELL:
+        return world_cell((int64_t)a[0], (int64_t)a[1]);
+    case ABI_SPAWN_X:
+        return (uint64_t)world_spawn_x();
+    case ABI_SPAWN_Y:
+        return (uint64_t)world_spawn_y();
+    case ABI_SPAWN_ANG:
+        return (uint64_t)world_spawn_ang();
+    case ABI_DOOR_OPEN:
+        return (uint64_t)world_open((int64_t)a[0], (int64_t)a[1]);
+    case ABI_SPRITE_N:
+        return (uint64_t)world_sprite_n();
+    case ABI_SPRITE_X:
+        return (uint64_t)world_sprite_x((int64_t)a[0]);
+    case ABI_SPRITE_Y:
+        return (uint64_t)world_sprite_y((int64_t)a[0]);
+    case ABI_SPRITE_RGB:
+        return world_sprite_rgb((int64_t)a[0]);
     default:
         return (uint64_t)-1;
     }
@@ -272,19 +295,76 @@ const struct guest_prog *guest_find(const char *name) {
     return 0;
 }
 
+/* Phase 10 generations, in link order. The first owns `start` and calls
+   more_keys and draw_sprites, which the later files define. The map and
+   the sprites are not listings; the kernel owns them. */
+static const char *const ray_parts[] = {"ray_column", "ray_door", "ray_sprite"};
+#define RAY_PAGES 16
+
+static char *link_parts(const char *const *names, int n, uint64_t pages) {
+    char *buf = page_alloc(pages);
+    if (!buf) {
+        return 0;
+    }
+    uint32_t cap = (uint32_t)(pages * PAGE_SIZE);
+    uint32_t len = 0;
+    for (int i = 0; i < n; i++) {
+        const struct guest_prog *p = guest_find(names[i]);
+        if (!p) {
+            page_free(buf, pages);
+            return 0;
+        }
+        size_t sl = strlen(p->src);
+        if (len + sl + 2 >= cap) {
+            page_free(buf, pages);
+            return 0;
+        }
+        memcpy(buf + len, p->src, sl);
+        len += (uint32_t)sl;
+        if (len == 0 || buf[len - 1] != '\n') {
+            buf[len++] = '\n';
+        }
+    }
+    buf[len] = 0;
+    return buf;
+}
+
 /* Shell: run a built-in listing. The guest's picture stays on screen until
-   a key is pressed, so it can be looked at (and screendumped by the test). */
-void guest_command(const char *name) {
-    const struct guest_prog *p = guest_find(name);
-    if (!p) {
-        console_set_color(COL_RED);
-        kprintf("no program \"%s\"; try progs\n", name);
-        console_set_color(COL_FG);
-        return;
+   a key is pressed, so it can be looked at (and screendumped by the test).
+   frames == 0 runs until halt, fault, timeout, or Esc. A non-zero cap ends
+   the guest with "ran its frames" at that many vsyncs, which is run_ok.
+   `ray` is the linked program, not a single guest file. */
+static void guest_command_capped(const char *name, uint64_t frames) {
+    const struct guest_prog *p = 0;
+    char *linked = 0;
+    const char *src;
+    if (strcmp(name, "ray") == 0) {
+        linked = link_parts(ray_parts, (int)(sizeof ray_parts / sizeof ray_parts[0]), RAY_PAGES);
+        if (!linked) {
+            console_set_color(COL_RED);
+            kprintf("ray        link failed\n");
+            console_set_color(COL_FG);
+            return;
+        }
+        src = linked;
+    } else {
+        p = guest_find(name);
+        if (!p) {
+            console_set_color(COL_RED);
+            kprintf("no program \"%s\"; try progs\n", name);
+            console_set_color(COL_FG);
+            return;
+        }
+        src = p->src;
     }
     struct guest_report rep;
+    console_guest_begin(name, src);
     console_status("  guest running   esc stops it");
-    guest_run(p->src, &rep);
+    if (frames) {
+        guest_run_limited(src, frames, &rep);
+    } else {
+        guest_run(src, &rep);
+    }
     if (rep.stage == GUEST_STAGE_RUN) {
         const char *m = "guest-exit: press a key\r\n";
         while (*m) {
@@ -294,10 +374,21 @@ void guest_command(const char *name) {
         while (hal_poll_char() < 0) {
             __asm__ volatile("hlt");
         }
-        console_refresh();
     }
+    console_refresh();
     console_status(0);
-    guest_print_report(p->name, p->src, &rep);
+    guest_print_report(name, src, &rep);
+    if (linked) {
+        page_free(linked, RAY_PAGES);
+    }
+}
+
+void guest_command(const char *name) {
+    guest_command_capped(name, 0);
+}
+
+void guest_command_frames(const char *name, uint64_t frames) {
+    guest_command_capped(name, frames);
 }
 
 void guest_repair_command(const char *name) {
@@ -323,4 +414,5 @@ void guest_list(void) {
         }
         kprintf(" %s\n", guest_progs[i].about);
     }
+    kprintf("ray        linked column, door, and sprite\n");
 }

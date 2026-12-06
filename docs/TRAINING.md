@@ -2,7 +2,7 @@
 
 Fine-tune a small model so it emits the assembly dialect in `docs/DESIGN.md`. The kernel runs the result on the CPU. Training does not.
 
-This is sized for one 32 GB NVIDIA GPU (RTX 5090 class) on Windows. The toolchain lives in WSL2. No hostnames, no machine names, no paths off this repo. `training/` holds a `pyproject.toml` and nothing else. There are no training scripts yet, and there must be no weights and no datasets in git.
+This is sized for one GPU with about 32 GB. No hostnames, no machine names, no paths off this repo. `training/` holds the fine-tune. Weights, the JSONL, and GGUFs stay in `training/out/` and are not committed. Regenerate them with the commands below.
 
 ## Recommendation
 
@@ -28,7 +28,7 @@ Numbers are BF16 weights, FP32 Adam moments, FP32 gradients, gradient checkpoint
 
 ## Dataset
 
-Everything the model emits is the dialect in `docs/DESIGN.md`: the mnemonic subset, the `start` label, and `call`s only to `putpixel`, `fillrect`, `getkey`, `vsync`, `ticks`, `rand`, `fb_width`, `fb_height`, `halt_guest`. Original programs. Do not scrape a game's source, and do not put an IWAD or any commercial asset in the set.
+Everything the model emits is the dialect in `docs/DESIGN.md`: the mnemonic subset, the `start` label, and `call`s only to `putpixel`, `fillrect`, `getkey`, `vsync`, `ticks`, `rand`, `fb_width`, `fb_height`, `halt_guest`, `map_w`, `map_h`, `map_cell`, `spawn_x`, `spawn_y`, `spawn_ang`, `door_open`, `sprite_n`, `sprite_x`, `sprite_y`, `sprite_rgb`. Original programs. Do not scrape a game's source, and do not put an IWAD or any commercial asset in the set. The raycaster is linked from separate generations. Do not train one listing that is the whole view.
 
 Four sources, in the order they become available:
 
@@ -64,7 +64,7 @@ Held-out prompts are written down before the first training run and never mutate
 | Metric | Pass |
 | --- | --- |
 | `assemble_ok` | The host assembler accepts the listing and the bytes match the golden file for any seed that has one. |
-| `run_ok` | The sandbox runs it for 300 frames with no `#PF`, `#UD`, `#GP`, `#DE`, `#DF`, and no timeout. The program called `vsync`. |
+| `run_ok` | The sandbox accepts the listing. It halted through `halt_guest`, or it reached 300 `vsync`s, with no fault and no timeout, and it called `vsync` at least once. 300 is the cap the repair loop already uses. A finished drawing does not have to spin for three seconds. |
 | `smoke_ok` | The task predicate below. |
 | `patch_at_1` | One repair round turns a broken seed into `run_ok`. |
 
@@ -79,15 +79,58 @@ The harness is headless QEMU on `build/llm-unikernel.iso`, the same image `make 
 
 ## Tooling
 
-Windows host, WSL2, `uv`. The NVIDIA driver is installed on Windows. WSL sees the GPU. Do not install a second CUDA toolkit as the primary path. Check with `nvidia-smi` inside WSL before spending time on a CPU torch wheel.
+`uv`. The NVIDIA driver has to be visible to the process that runs torch. Do not install a second CUDA toolkit as the primary path. Check with `nvidia-smi` before spending time on a CPU torch wheel.
 
 ```sh
 cd training
 uv sync
 ```
 
-`uv sync` on the committed `pyproject.toml` will pull a default torch build, which may be CPU-only. Install the CUDA build of torch that matches the driver WSL reports before a real run. Outputs go to `training/out/` and stay gitignored.
+`uv sync` on the committed `pyproject.toml` will pull a default torch build, which may be CPU-only. Install the CUDA build of torch that matches `nvidia-smi` before a real run. Outputs go to `training/out/` and stay gitignored.
 
-Export, when there is a checkpoint worth exporting: the Hugging Face BF16 weights, then `llama.cpp`'s convert and quantize to Q8_0 GGUF, then the packer the inference phase adds. Point `LLM_UNIKERNEL_MODEL_PATH` at that GGUF, or build with `make iso-model MODEL_GGUF=path`.
+The pipeline:
 
-There is no trainer yet. The repair-pair writer (`scripts/repair_pairs.py`, phase 5) and the packer (`tools/pack_model.py`, phase 6) exist; the trainer is phase 7.
+1. `python3 scripts/flywheel.py` writes `training/out/sft.jsonl`. Seeds, mutations, temperature samples (when `--model-bin` is a packed image), and fixed repair pairs. A row is kept only when the host assembler accepts it and the sandbox halts cleanly or reaches the frame cap. The script prints a 5-word gram and verbatim-phrase check against `training/holdout.py` and exits non-zero on a hit.
+2. `uv run --project training python training/train_sft.py --base Qwen/Qwen3-0.6B --data training/out/sft.jsonl --out training/out/qwen3-0.6b` is the full fine-tune. It refuses to start on CPU. `--smoke` is a one-step tiny Qwen3 used to prove the pipeline, not a checkpoint to boot.
+3. `python3 training/export_q8.py --hf training/out/qwen3-0.6b --out training/out/qwen3-0.6b-q8.gguf --vocab hf` writes Q8_0. It reads `tokenizer.json` (transformers 5 writes that file and not `vocab.json` / `merges.txt`) and overlays `added_tokens`, so `<|im_start|>` and the other chat ids are real rows. `vocab.json` plus `merges.txt` still work when `tokenizer.json` is absent. `llama.cpp`'s `convert_hf_to_gguf.py --outtype q8_0` is the other exporter if neither is there.
+4. `python3 tools/pack_model.py` turns that GGUF into the flat image. `make iso-model MODEL_GGUF=path` packs it into the ISO.
+5. `python3 scripts/eval_holdout.py --model-bin training/out/qwen3-0.6b.bin` boots the ISO and prints `assemble_ok`, `run_ok`, `smoke_ok`, and `patch_at_1`, plus the leak check. `--self-test` scores the hand-written guests instead of a model.
+
+`scripts/gpu_train.sh` is that sequence. With no checkpoint in `training/out/` it is round 1. When `training/out/qwen3-0.6b.bin` and `training/out/qwen3-0.6b/` are already there, the same command is round 2. It re-scores the round-1 bin first (`training/out/holdout-r1-3072.json`, game prompts at 3072 tokens), samples from that packed model (`--sample-tokens 3072`, game prompts first), continues SFT from that Hugging Face directory, and writes `training/out/qwen3-0.6b-r2.bin` plus `training/out/holdout-r2.json`. It then full-fine-tunes `Qwen/Qwen3-1.7B` on the same JSONL into `training/out/qwen3-1.7b-r2.*` and `training/out/holdout-1.7b-r2.json`. The round-1 bin is not an output path. `TAG=r1` forces a fresh round 1. `BASE` overrides the 0.6B weights and `BASE_17` the 1.7B weights. `WHICH=0.6b` or `WHICH=1.7b` runs one of the two. `training/train_agent.py` is still the LoRA ablation for tool transcripts. It is not the run we keep.
+
+## Round 1
+
+Measured 5 Dec 2026. Full fine-tune of `Qwen/Qwen3-0.6B`, 1 epoch, 87 steps, lr `2e-5`, batch 1, grad accum 8. Peak GPU memory about 12.7 GB. Wall time 61 s. Loss 5.7884 at step 8, 0.6845 at step 87. The flywheel wrote 8 seeds, 18 mutations, 26 programs (32 prompt rows), 55 fixed repair pairs, 87 records. The sample stage was skipped (no `--model-bin`). Leak check clean: 11 holdouts, max 5-word overlap 0.
+
+The packed image `training/out/qwen3-0.6b.bin` is not committed. sha256 `95a7d310795540d0de5fc53493c98fd7e667524e8b50ae7fe86b85f291aa87e8`.
+
+Holdout, base Qwen3-0.6B Q8_0 against this checkpoint. Greedy. The 1024-token column is the same checkpoint with `--tokens 1024`.
+
+| Metric | Base | Round 1, 160 tok | Round 1, 1024 tok |
+| --- | --- | --- | --- |
+| `assemble_ok` | 0/5 | 5/5 | 5/5 |
+| `run_ok` | 0/5 | 2/5 | 2/5 |
+| `smoke_ok` | 0/5 | 2/5 | 2/5 |
+| `patch_at_1` | 0/2 | 1/2 | 1/2 |
+
+`smoke_ok` is rect-a and rect-b. repair-null passed `patch_at_1` (the model emitted `mov rax, 40`). repair-div failed (the model emitted `mov r8, BG`).
+
+Pong-a, pong-b, and flappy-a assemble and fault before the first vsync. At 160 tokens the listings are 18 lines. At 1024 tokens they are 114 lines, against 311 lines in `guest/pong.s`, and the pass/fail numbers do not move. That does not show the model can finish the game. The 1024-token budget can still cut the listing before `vsync`. The next score uses 3072 tokens for pong and flappy, and each row records whether generation stopped on `<|im_end|>` or hit the cap. `llm_host` and a 4 GiB guest both use a 4096 context, so that generation fits with room for the chat prefix.
+
+Phase 7's bar is met: assemble_ok and run_ok both beat the base. Pong smoke_ok is still 0. Stay on 0.6B for round 2.
+
+## Round 2
+
+What round 1 did not teach:
+
+- The mutation budget was spent on color equs, so no paddle listing was retargeted off w/s/q. Key triples are emitted first now. Held-out i/k/x stay out of the corpus.
+- One 311-line Pong and one hopper were drowned by short rectangles and 55 repair lines. `training/seeds/bounce.s` is a block that reverses at the edges. `training/seeds/lifter.s` is a second fall-and-stop program. `training/seeds/volley.s` is a rally of 191 lines: the near bat answers `w` and `s`, the far bat follows, and a tally is drawn when the ball passes either side. Bounce, the hopper, the lifter, and volley are marked curriculum and written twice. `guest/pong.s` and `training/seeds/rally.s` stay in the set once. Rally now draws the near-side tally as well as the far one, and it applies a burst of keys in the same frame. Samples from `--model-bin` draw the curriculum prompts first, at 3072 tokens for a game, and still have to pass the oracle. With QEMU, a rectangle, a rally, or a hopper is kept only when `smoke_ok` passes.
+- `train_sft.py` keeps fp32 master weights and runs the forward pass in bf16. AdamW is not applied to bf16 parameters. The schedule is a linear warmup of about 5% of optimizer steps, then cosine decay. The saved checkpoint is bf16. It prints the optimizer step count. Round 1 was 87 rows at grad accum 8, about 11 updates. Round 2 passes `--min-opt-steps 100`, which repeats rows until there are at least 100 optimizer steps. `--batch` pads to the longest row in the forward.
+- `train_sft.py` clips a row at `--max-len` from the tail and prints how many rows were clipped. Round 2 trains at 4096 so `guest/pong.s` plus the chat prefix is not cut. Eval and sampling for game prompts use 3072 tokens. A rectangle stays at 160.
+
+```sh
+scripts/gpu_train.sh
+```
+
+Run that from a checkout that already has `training/out/qwen3-0.6b.bin` and `training/out/qwen3-0.6b/`. Do not start it on CPU. The script writes three holdout files: `training/out/holdout-r1-3072.json` (the round-1 checkpoint scored again at 3072), `training/out/holdout-r2.json` (the 0.6B round 2), and `training/out/holdout-1.7b-r2.json` (the 1.7B fine-tune on the same JSONL). Read `cap_hits` in each file before comparing `smoke_ok`. A 7B model is still not the next step.
+

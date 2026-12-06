@@ -29,7 +29,7 @@ make test-native  # boots it on OVMF
 
 `make run` uses a window when `DISPLAY` is set, and `-display none` otherwise. The serial console still works headless: the prompt is `llm-unikernel>`. Copy `local.mk.example` to `local.mk` for a local QEMU override (`-enable-kvm`, memory, a gtk display). `local.mk` is gitignored.
 
-The shell understands `help`, `status`, `mem`, `progs`, `run NAME`, `pong`, `repair NAME`, `load`, `clear`, `echo`, `reboot`, and `halt`. `pong` is a hand-written guest in `guest/pong.s`, assembled by the kernel and run in ring 3: `w`/`s` move the left paddle, `q` quits, Esc stops any guest. Input is PS/2 scancode set 1 and COM1 at 115200 8n1.
+The shell understands `help`, `status`, `mem`, `progs`, `run NAME`, `pong`, `ray`, `repair NAME`, `load`, `clear`, `echo`, `reboot`, and `halt`. `pong` is a hand-written guest in `guest/pong.s`, assembled by the kernel and run in ring 3: `w`/`s` move the left paddle, `q` quits, Esc stops any guest. `ray` links `guest/ray_column.s`, `guest/ray_door.s`, and `guest/ray_sprite.s`. The kernel owns the map and the sprite. `w`/`s` move, `a`/`d` turn, `e` opens the door ahead, `q` quits. The console is black, bone, and blood red. A running guest keeps its listing on the right. Input is PS/2 scancode set 1 and COM1 at 115200 8n1.
 
 Phase 1 does not load a model. The ISO is a few megabytes of GRUB plus a kernel of a few tens of kilobytes.
 
@@ -40,12 +40,12 @@ scripts/fetch-model.sh   # models/Qwen3-0.6B-Q8_0.gguf, about 610 MiB
 make iso-model           # packs it (needs python3-numpy) into build/llm-unikernel-model.iso
 ```
 
-Boot that ISO with at least 2 GiB of RAM (4 GiB gives a 2048-token context) on a CPU with AVX2 and FMA. On Proxmox: machine `q35` (the module loads in about a second over AHCI, against a minute over i440fx IDE), CPU type `host`, the ISO on `ide2`. Then, at the prompt:
+Boot that ISO with at least 2 GiB of RAM (4 GiB gives a 4096-token context) on a CPU with AVX2 and FMA. On Proxmox: machine `q35` (the module loads in about a second over AHCI, against a minute over i440fx IDE), CPU type `host`, the ISO on `ide2`. Then, at the prompt:
 
 ```
 llm-unikernel> ask What is the capital of France?
 The capital of France is Paris.
-[prefill 24 tok, 71.87 tok/s, decode 7 tok, 23.35 tok/s, ctx 32/2048]
+[prefill 24 tok, 71.87 tok/s, decode 7 tok, 23.35 tok/s, ctx 32/4096]
 llm-unikernel> chat
 you> ...
 ```
@@ -143,7 +143,7 @@ qm start 9000
 | `kernel/` | Console and shell. No port I/O |
 | `docs/DESIGN.md` | Architecture, ABI, sandbox, roadmap, Framework Laptop 13 |
 | `docs/TRAINING.md` | Fine-tune plan for one 32 GB GPU |
-| `training/` | `pyproject.toml` only |
+| `training/` | Fine-tune scripts. Weights stay in `training/out/` |
 | `scripts/boot_test.py` | The QEMU test `make test` runs |
 | `scripts/kvm-test.sh` | Boot and module tests with KVM required |
 | `scripts/pve-kvm-test.sh` | Runs `kvm-test.sh` in a Proxmox container |

@@ -67,8 +67,10 @@ static void help(void) {
     console_write("status   firmware, cpu, framebuffer, memory\n");
     console_write("mem      free and reserved physical ranges\n");
     console_write("progs    list the built-in guest programs\n");
-    console_write("run X    assemble program X and run it in ring 3\n");
+    console_write("run X    assemble program X and run it; the listing stays on the right\n");
+    console_write("runframes N X   run X, stopping after N vsyncs\n");
     console_write("pong     run pong (w/s move, q quits, esc stops any guest)\n");
+    console_write("ray      linked raycaster (w/s move, a/d turn, e opens, q quits)\n");
     console_write("repair X run X through the repair loop with its scripted patches\n");
     console_write("load     read a listing until a line .end; it becomes program user\n");
     console_write("ask X    one question to the model, answer streamed (esc stops)\n");
@@ -110,6 +112,40 @@ static void run_command(char *line) {
         guest_list();
     } else if (strcmp(cmd, "run") == 0) {
         guest_command(arg);
+    } else if (strcmp(cmd, "runframes") == 0) {
+        char *sp = arg;
+        while (*sp && *sp != ' ') {
+            sp++;
+        }
+        int ok = *arg && *sp;
+        uint32_t n = 0;
+        if (ok) {
+            *sp++ = 0;
+            while (*sp == ' ') {
+                sp++;
+            }
+            ok = *sp != 0;
+            /* 1000000 is 7 digits. A longer digit string is rejected before
+               the multiply, so a huge N cannot wrap a uint32. */
+            if (strlen(arg) > 7) {
+                ok = 0;
+            }
+            for (char *q = arg; ok && *q; q++) {
+                if (*q < '0' || *q > '9') {
+                    ok = 0;
+                } else if (n > 1000000u / 10u ||
+                           (n == 1000000u / 10u && (uint32_t)(*q - '0') > 1000000u % 10u)) {
+                    ok = 0;
+                } else {
+                    n = n * 10u + (uint32_t)(*q - '0');
+                }
+            }
+        }
+        if (!ok || n == 0 || n > 1000000u) {
+            console_write("usage: runframes N NAME\n");
+        } else {
+            guest_command_frames(sp, n);
+        }
     } else if (strcmp(cmd, "repair") == 0) {
         guest_repair_command(arg);
     } else if (strcmp(cmd, "ask") == 0) {
@@ -135,6 +171,8 @@ static void run_command(char *line) {
         kprintf("loaded     %d lines as program user\n", n);
     } else if (strcmp(cmd, "pong") == 0) {
         guest_command("pong");
+    } else if (strcmp(cmd, "ray") == 0) {
+        guest_command("ray");
     } else if (strcmp(cmd, "clear") == 0) {
         console_clear();
     } else if (strcmp(cmd, "echo") == 0) {

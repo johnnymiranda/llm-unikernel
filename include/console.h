@@ -5,13 +5,17 @@
 
 #include "bootinfo.h"
 
-#define COL_BG 0x101218u
-#define COL_FG 0xE6E1D4u
-#define COL_DIM 0x8B93A7u
-#define COL_AMBER 0xF0A202u
-#define COL_GOOD 0x7DCEA0u
-#define COL_BAR 0x171B26u
-#define COL_RED 0xE85D4Cu
+/* Black, bone, gold, and blood red. The bar is the dark stone under them. */
+#define COL_BG 0x120E0Cu
+#define COL_FG 0xC4B49Au
+#define COL_DIM 0x7A6856u
+#define COL_AMBER 0xE4C15Au
+#define COL_GOOD 0x6E9A3Cu
+#define COL_BAR 0x1A120Eu
+#define COL_RED 0xB43228u
+#define COL_PANEL 0x0C0A08u
+/* The right-hand listing while a guest runs. fb_width is the rest. */
+#define GUEST_PANEL_W 384
 
 void console_init(const struct boot_info *info);
 void console_clear(void);
@@ -25,6 +29,9 @@ uint32_t console_fb_width(void);
 uint32_t console_fb_height(void);
 /* Repaint the text grid and status bar over whatever a guest drew. */
 void console_refresh(void);
+/* Take the right-hand strip for `src` until the next refresh. Guest pixels
+   and fb_width stay in the view to the left. */
+void console_guest_begin(const char *name, const char *src);
 /* The middle of the status bar, e.g. "phase 4   no model". */
 void console_status(const char *text);
 void kprintf(const char *fmt, ...);

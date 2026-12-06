@@ -42,6 +42,7 @@ C_SRCS := \
 	kernel/mem.c \
 	kernel/asm.c \
 	kernel/guest.c \
+	kernel/world.c \
 	kernel/repair.c \
 	kernel/model.c \
 	kernel/tools.c \
@@ -91,7 +92,8 @@ EFI_CFLAGS := -std=c11 -ffreestanding -fno-stack-protector -fno-builtin \
 	-I include -I arch/$(ARCH)/efi
 EFI_LDFLAGS := -nostdlib -Wl,--subsystem,10 -e efi_main -s
 
-.PHONY: all image iso efi efi-img model-bin iso-model test-llm run test test-uefi test-native asm-test repair-pairs clean
+.PHONY: all image iso efi efi-img model-bin iso-model test-llm run test test-uefi test-native asm-test repair-pairs \
+	flywheel test-pipeline eval-self train-smoke clean
 
 all: iso
 
@@ -226,6 +228,28 @@ asm-test: $(BUILD)/host/asmc
 # Real repair pairs from the sandbox into training/out/ (gitignored).
 repair-pairs: iso
 	python3 scripts/repair_pairs.py
+
+# Phase 7 corpus. Oracle-filtered; the JSONL stays in training/out/.
+flywheel: iso $(BUILD)/host/asmc
+	python3 scripts/flywheel.py
+
+# Assembler, leak gate, Q8 export, pack, prefill check. No qemu.
+test-pipeline: $(BUILD)/host/asmc $(BUILD)/host/llm_host
+	python3 training/test_pipeline.py
+
+# The smoke_ok judge against the hand-written guests. Needs the ISO.
+eval-self: iso
+	python3 scripts/eval_holdout.py --self-test
+
+# One CPU step of a tiny Qwen3, then Q8_0 and the packer. Not a real checkpoint.
+train-smoke: $(BUILD)/host/llm_host
+	test -s training/out/sft.jsonl || python3 scripts/flywheel.py --no-qemu
+	uv run --project training python training/train_sft.py --smoke \
+		--data training/out/sft.jsonl --out training/out/smoke-hf
+	python3 training/export_q8.py --hf training/out/smoke-hf \
+		--out training/out/smoke.gguf --vocab synthetic
+	python3 tools/pack_model.py training/out/smoke.gguf training/out/smoke.bin
+	$(BUILD)/host/llm_host training/out/smoke.bin prefillcheck 32
 
 test-native: efi-img
 	python3 scripts/boot_test.py --firmware uefi-native

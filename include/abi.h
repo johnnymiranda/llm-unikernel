@@ -25,6 +25,17 @@ enum abi_call {
     ABI_FB_WIDTH = 6,
     ABI_FB_HEIGHT = 7,
     ABI_HALT_GUEST = 8,
+    ABI_MAP_W = 9,
+    ABI_MAP_H = 10,
+    ABI_MAP_CELL = 11,
+    ABI_SPAWN_X = 12,
+    ABI_SPAWN_Y = 13,
+    ABI_SPAWN_ANG = 14,
+    ABI_DOOR_OPEN = 15,
+    ABI_SPRITE_N = 16,
+    ABI_SPRITE_X = 17,
+    ABI_SPRITE_Y = 18,
+    ABI_SPRITE_RGB = 19,
     ABI_COUNT
 };
 
