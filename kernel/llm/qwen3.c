@@ -2,6 +2,13 @@
    image, f32 activations quantized to Q8 per 32-block for each matrix-vector
    product, AVX2 integer dot products, f32 attention with a KV cache.
 
+   The shape is the packed header, not a 0.6B constant. Qwen3-0.6B is dim
+   1024, 28 layers, 16/8 heads, head dim 128, feed-forward 3072 (the query
+   projection is wider than the residual). Qwen3-1.7B is dim 2048, the same
+   28 layers and 16/8 heads and head dim, feed-forward 6144 (the query
+   projection matches the residual). The output head is `output` when that
+   offset is set, and the embedding when it is 0 (both of these are tied).
+
    Built with AVX2/FMA (x86-64-v3) and SSE enabled; the rest of the kernel is
    general-registers-only, so nothing here takes or returns a float across
    the API in include/llm.h. Interrupt handlers never touch vector registers,
@@ -181,7 +188,7 @@ static inline __m256 dot_block(const int8_t *w, __m256i xa, __m256i xv) {
     return _mm256_cvtepi32_ps(_mm256_madd_epi16(prod, _mm256_set1_epi16(1)));
 }
 
-#define MAX_BLOCKS 256 /* cols up to 8192 */
+#define MAX_BLOCKS 256 /* cols up to 8192; Qwen3-1.7B's feed-forward is 6144 */
 
 /* out[t*ldo + r] = sum_c W[r,c] * x_t[c] for n activation vectors x_t
    (quantized: xq + t*cols, xs + t*cols/32), against a packed Q8 matrix at
@@ -325,6 +332,14 @@ int llm_open(struct llm **out, const void *image, uint64_t size, uint32_t ctx_le
     }
     if (h->total_size > size) {
         *why = "packed model is truncated";
+        return -1;
+    }
+    if (!h->embed || h->embed >= h->total_size || h->output >= h->total_size) {
+        *why = "embedding or output head is not inside the image";
+        return -1;
+    }
+    if (h->n_layers == 0 || h->n_heads == 0 || h->n_kv_heads == 0 || h->vocab == 0) {
+        *why = "model shape is not supported";
         return -1;
     }
     if (h->dim % 32 || h->hidden_dim % 32 || h->head_dim % 16 || h->n_heads % h->n_kv_heads ||
@@ -546,7 +561,9 @@ static void forward_batch(struct llm *m, const uint32_t *ids, uint32_t n, uint32
     rmsnorm(last, last, (const float *)(m->base + h->out_norm), dim, eps);
     quantize_q8(last, dim, m->xq, m->xs);
     PROF(0);
-    matmat(m->logits, h->vocab, m, h->embed, h->vocab, dim, m->xq, m->xs, 1, m->xa);
+    /* Tied when output is 0: the embedding is the output head. */
+    uint64_t head = h->output ? h->output : h->embed;
+    matmat(m->logits, h->vocab, m, head, h->vocab, dim, m->xq, m->xs, 1, m->xa);
     PROF(5);
 }
 

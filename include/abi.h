@@ -8,6 +8,10 @@
 
 #define GUEST_CODE_BASE 0x40000000ull
 #define GUEST_CODE_MAX 0x100000ull  /* 1 MiB */
+/* Identity bytes the sandbox replaces while a guest runs: the first two
+   2 MiB pages at GUEST_CODE_BASE. A module that crosses this range is read
+   through the module window, not through this alias. */
+#define GUEST_ALIAS_BYTES 0x400000ull
 #define GUEST_DATA_BASE 0x40100000ull
 #define GUEST_DATA_MAX 0x100000ull  /* 1 MiB */
 #define GUEST_STACK_BASE 0x40200000ull

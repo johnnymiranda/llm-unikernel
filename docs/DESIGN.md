@@ -55,16 +55,19 @@ ELF segments are split. Code is read-execute, rodata is read-only, data, page ta
 0x00000000  identity, supervisor. Real mode / firmware.
 0x00008000  reserved for the AP trampoline. Not used. Do not put data here.
 0x00100000  kernel link address. Linker asserts __image_end <= 16 MiB.
-0x00400000  still the identity map in phase 1.
+0x00400000  still the identity map.
 ...
-4 GiB       end of the unconditional identity map.
-0x40000000  future guest code (RX, user). Not mapped as a guest window yet.
-            Trampoline, data, and stack sit in the same gigabyte, user-only.
+0x40000000  guest code while a guest runs (RX, user). The sandbox replaces
+            the first 4 MiB of this identity gigabyte and puts it back after.
+            Do not store kernel objects here.
+4 GiB       end of the boot identity map. RAM above this, up to 64 GiB, is
+            mapped the same way once the page allocator exists.
+128 GiB     module window. Read-only supervisor alias of each boot module.
 ```
 
-`kernel/mem.c` is the page allocator: a sorted list of free physical ranges built from the usable regions of the boot map, clipped to `[1 MiB, 4 GiB)` (the identity map), minus every reserved range the boot path declares (the kernel image, the Multiboot info), every module, the framebuffer, and any non-usable region that overlaps a usable one. Allocation is contiguous first-fit with an optional alignment, freeing merges neighbours. A range list rather than a bitmap because this kernel allocates a few large blocks (weights, KV cache, guest windows), not many small ones. A boot self-test allocates, writes, checks for overlap with every reserved range, frees, and checks the list returned to its starting state; the boot test requires its `selftest ok`. `mem` in the shell prints the list.
+`kernel/mem.c` is the page allocator: a sorted list of free physical ranges built from the usable regions of the boot map. The part below 4 GiB is clipped to `[1 MiB, 4 GiB)` (the boot identity map). RAM above 4 GiB, up to 64 GiB, is identity-mapped and then added to the same list. Every reserved range the boot path declares (the kernel image, the Multiboot info), every module, the framebuffer, and any non-usable region that overlaps a usable one is carved out. Allocation is contiguous first-fit with an optional alignment, freeing merges neighbours. A range list rather than a bitmap because this kernel allocates a few large blocks (weights, KV cache, guest windows), not many small ones. A boot self-test allocates, writes, checks for overlap with every reserved range, frees, and checks the list returned to its starting state; the boot test requires its `selftest ok`. `mem` in the shell prints the list.
 
-The guest window is at 1 GiB so the kernel can keep living at 1 MiB. Splitting the 2 MiB pages that cover `0x40000000` is phase 5 work, in `arch/x86_64/paging.c`, which already edits the tables the stub built. Do not store kernel objects in that gigabyte.
+The guest window is at 1 GiB so the kernel can keep living at 1 MiB. The sandbox, in `arch/x86_64/paging.c` and `arch/x86_64/sandbox.c`, splits the 2 MiB pages that cover the first 4 MiB of `0x40000000` while a guest runs and restores the identity entries on the way out. Do not store kernel objects in that gigabyte. A boot module that crosses it is read through the module window at 128 GiB, not through those identity pages.
 
 Low memory stays identity-mapped and supervisor. User pages are a different set of frames, with `U/S` set and `W`/`X` chosen per window. The kernel's identity PTEs lose `U/S` before the first `iretq`. If that step is skipped, the guest can write the kernel through the identity alias. That is the bug that would force a rewrite, so the map is fixed now.
 
@@ -109,14 +112,14 @@ The controller is the whole story. On q35 the same CD-ROM or disk sits on an AHC
 
    GRUB on BIOS cannot load a module of 2 GiB or more. It fails as a short read, not as out of memory, which fits a signed 32-bit read size in the i386-pc build (not confirmed in GRUB's source). The EFI build loads 2048 MiB. A 1 GiB module was placed at `0x12a000` (BIOS) and `0x1780000` (UEFI), right after the kernel.
 
-   So the module path holds the 0.6B Q8_0 with room on both firmwares. Anything at or past 2 GiB needs UEFI, a native EFI stub, or the NVDIMM path. Two consequences for the phases that follow:
+   So the module path holds the 0.6B Q8_0 with room on both firmwares, and it holds a packed Qwen3-1.7B. The official Q8_0 file is 1.83 GB. The packer stores scales as f32, two bytes more per 32 weights than the GGUF, so the image is a little larger and still under the 2000 MiB BIOS edge in the table. Anything at or past 2 GiB needs UEFI, a native EFI stub, or the NVDIMM path. Two consequences:
 
-   - GRUB puts the module right after the kernel image, so anything past about 1 GiB of module crosses `0x40000000`. Today that is only the identity map. When phase 4 remaps that gigabyte for the guest window, the kernel loses its identity view of those module bytes. Either the guest window moves (it is virtual, it does not have to sit inside the identity map), or the module is mapped at its own virtual range before the window exists.
-   - The Multiboot2 memory map reports module bytes as usable RAM (3071 of 3072 MiB usable in the 1 GiB run). The phase-2 page allocator must carve out every module range, the kernel image, and the Multiboot info before it hands out a frame.
+   - GRUB and the EFI stub put the module right after the kernel image, so anything past about 1 GiB of module crosses `0x40000000`. While a guest runs, the first 4 MiB of the identity map there is replaced. The weights are not read through that alias. At boot, before any guest exists, each module is mapped read-only at `MODULE_WINDOW` (128 GiB, `include/mem.h`), above the identity map and inside the same PML4 entry. Covering the guest alias does not move that mapping. The guest window stays at `0x40000000`: labels in guest code are absolute disp32 addresses, which have to stay below 2 GiB, and a module of this size already fills that range. Moving the window would land it in the module or break the encoding.
+   - The Multiboot2 memory map reports module bytes as usable RAM (3071 of 3072 MiB usable in the 1 GiB run). The page allocator carves out every module range, the kernel image, and the Multiboot info before it hands out a frame.
 
    Do not pad the ISO with the weights. Sizes above 2048 MiB have not been measured on UEFI.
 
-2. **NVDIMM**, for a blob past that ceiling. This is how the inspiration maps a 2.5 GiB Q8_0 file: a read-only `memory-backend-file` plus an `nvdimm` device, with `maxmem` large enough to cover RAM plus the device. The guest discovers the range from ACPI NFIT. Do not hardcode a guest physical address. Proxmox can pass the same device through `qm set <vmid> --args` once this exists. Phase 1 has no NFIT parser and no NVDIMM.
+2. **NVDIMM**, for a blob past that ceiling. This is how the inspiration maps a 2.5 GiB Q8_0 file: a read-only `memory-backend-file` plus an `nvdimm` device, with `maxmem` large enough to cover RAM plus the device. The guest discovers the range from ACPI NFIT. Do not hardcode a guest physical address. Proxmox can pass the same device through `qm set <vmid> --args` once this exists. A packed 1.7B image does not use this path. It fits as a module, and an NVDIMM would not fix the guest-window alias. There is still no NFIT parser.
 
 3. **A GPT partition on USB or NVMe**, for the laptop, where there is no NVDIMM and a 610 MiB module may or may not survive GRUB. FAT32, so the file can be copied on from another OS. A tiny read-only FAT32 reader plus xHCI mass storage, then NVMe if the weights live on the internal drive. This is phase 12, and it is a lot of driver. It is not a reason to invent a RAM disk now.
 
@@ -126,17 +129,29 @@ The block family is Qwen3: RMSNorm, grouped-query attention, SwiGLU. Qwen3-0.6B 
 
 AVX2, FMA, and F16C are the fast path, turned on later: clear `CR0.EM` and `CR0.TS`, set `CR0.MP` and `CR0.NE`, set `CR4.OSFXSR`, `CR4.OSXMMEXCPT`, and `CR4.OSXSAVE`, then set `XCR0`. Phase 1 is compiled with `-mgeneral-regs-only` and does not touch XMM. One core first. SMP matmul is an optimization after the results match a host reference. The inspiration's ~37 tok/s decode is a hand-scheduled NASM kernel on a large EPYC. A C kernel on QEMU TCG will not post that number. On a host with AVX2, the same order of magnitude is the goal.
 
-RAM: the 0.6B Q8_0 weights are about 610 MiB. The context cap is the rope table, 4096, which holds a full Pong listing plus the chat prefix. A 2 GiB VM holds the weights. A 1.7B Q8_0 is around 2 GiB of weights and wants 4–8 GiB. A 7B model makes CPU decode in this kernel worse and does not fix a missing ABI. Don't plan one.
+RAM: the 0.6B Q8_0 weights are about 610 MiB packed. The context cap is the rope table, 4096, which holds a full Pong listing plus the chat prefix. A 2 GiB VM holds the 0.6B weights; 4 GiB gives that model a 4096-token context. A packed 1.7B image is about 1.8–2.0 GiB and is booted with 8 GiB. The module has to sit below 4 GiB, where GRUB and the EFI stub place it, and the KV cache wants a free range of its own beside it. A 7B model makes CPU decode in this kernel worse and does not fix a missing ABI. Don't plan one. This boots the official Q8_0 file and checks the kernel's first greedy tokens against the host build of the same engine. The model line should report 28 layers, dim 2048, 16/8 heads, and tied embeddings. The guest needs AVX2 and FMA, and a real decode wants KVM.
+
+```sh
+LLM_UNIKERNEL_MODEL_URL=https://huggingface.co/Qwen/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q8_0.gguf \
+LLM_UNIKERNEL_MODEL_PATH=models/Qwen3-1.7B-Q8_0.gguf \
+  scripts/fetch-model.sh
+make iso-model MODEL_GGUF=models/Qwen3-1.7B-Q8_0.gguf \
+  MODEL_BIN=build/qwen3-1.7b.bin MODEL_ISO=build/llm-unikernel-1.7b.iso
+python3 scripts/llm_test.py --bin build/qwen3-1.7b.bin \
+  --iso build/llm-unikernel-1.7b.iso --mem 8G --steps 8 --ids 1,2,3 \
+  --boot-timeout 600 --timeout 1800 \
+  --expect "dim 2048," --expect "heads 16/8" --expect "tied embeddings"
+```
 
 ## Inference
 
 `kernel/llm/` is the engine: `qwen3.c` (the forward pass and sampling) and `tokenizer.c`. It is the only code in the kernel built with vector instructions (`-march=x86-64-v3`: AVX2, FMA, F16C). Everything else stays `-mgeneral-regs-only`, so interrupt handlers never touch vector state and need not save it, and the API in `include/llm.h` takes no floats, so integer-only code can call it. `hal_fpu_init` turns on SSE and, through `XCR0`, AVX when the model is present; without AVX2 and FMA the model is not loaded and the shell says why (on Proxmox: CPU type `host`).
 
-- **Weights in place.** The image is a boot module; nothing is copied. Each matrix product quantizes the activations to Q8 per 32-block (scale rounded to fp16, as GGML does) and runs AVX2 integer dot products: `|x|` is computed once per activation, so a weight block costs one `sign`, one `maddubs`, one `madd`, a convert, and an FMA. Decode goes one weight row at a time with two accumulators, which keeps the hardware prefetcher on one sequential stream (16.4 GB/s of weights from one core; four rows per pass managed 11.8, and software prefetch made every variant slower).
+- **Weights in place.** The image is a boot module, mapped read-only at the module window; nothing is copied. Each matrix product quantizes the activations to Q8 per 32-block (scale rounded to fp16, as GGML does) and runs AVX2 integer dot products: `|x|` is computed once per activation, so a weight block costs one `sign`, one `maddubs`, one `madd`, a convert, and an FMA. Decode goes one weight row at a time with two accumulators, which keeps the hardware prefetcher on one sequential stream (16.4 GB/s of weights from one core; four rows per pass managed 11.8, and software prefetch made every variant slower).
 - **Batched prefill.** A prompt goes through in batches of 32 tokens, so each weight row is fetched from memory once per batch and reused from L1; four tokens share each weight-block load. Every token keeps decode's accumulation order, so a batch produces bit-identical logits to one token at a time (`llm_host prefillcheck`, also in `make test-llm`). SiLU and the softmax use an eight-lane `exp` that matches the scalar one bit for bit.
-- **The block.** RMSNorm, Q/K/V, per-head RMSNorm on Q and K (Qwen3's `q_norm`/`k_norm`), NeoX RoPE from the table, grouped-query attention (16 query heads over 8 KV heads) with an f16 KV cache, output projection, SwiGLU. Tied embeddings are the output head.
+- **The block.** RMSNorm, Q/K/V, per-head RMSNorm on Q and K (Qwen3's `q_norm`/`k_norm`), NeoX RoPE from the table, grouped-query attention, an f16 KV cache, output projection, SwiGLU. Layer count, dim, head counts, head dim, and the feed-forward width come from the packed header. Qwen3-0.6B is 28 layers, dim 1024, 16 query heads over 8 KV heads, head dim 128, feed-forward 3072, so the query projection is wider than the residual. Qwen3-1.7B is 28 layers, dim 2048, the same 16/8 heads and head dim, feed-forward 6144, so the query projection matches the residual. `output` in the header is the Q8 output head; 0 means it is tied to the embedding. Both of these checkpoints are tied.
 - **Tokenizer.** Qwen2's byte-level BPE: the pre-tokenizer regex done as hand-written rules (UTF-8 bytes count as letters), then merges by rank through a binary search of the merge table.
-- **Context.** Chosen at boot from free memory, up to the RoPE table (4096). The cache stores f16, so 4096 positions cost the 448 MiB that 2048 floats used to, and a 4 GiB VM gets the full 4096. The allocator only hands out memory below 4 GiB for now, so RAM above that is unused.
+- **Context.** Chosen at boot from free memory, up to the RoPE table (4096). The cache stores f16. Qwen3-0.6B and Qwen3-1.7B have the same KV shape (28 layers, 8 KV heads, head dim 128), so 4096 positions are 448 MiB for either. RAM above 4 GiB is identity-mapped up to 64 GiB and the allocator hands it out. That is where an 8 GiB guest puts the cache when the weights fill the memory below 4 GiB. A 4 GiB guest still gets the full 4096 for the 0.6B model.
 
 Checked three ways:
 
@@ -319,7 +334,7 @@ The corpus is original programs written against the ABI. It is not id's source a
 6. **CPU inference.** Done. Qwen3-0.6B Q8_0, one core, AVX2, the flat image from the packer, loaded as a module if GRUB can hold it. Token stream on the console. No games yet.
 7. **Fine-tune.** The corpus, the full Qwen3-0.6B trainer, the Q8_0 export, and the packer are in the tree (`scripts/flywheel.py`, `training/train_sft.py`, `training/export_q8.py`). The oracle is phase 3 plus phase 4, and the repair pairs are phase 5. Closing the phase means a CUDA checkpoint whose holdout `assemble_ok` and `run_ok` beat the base model. The first measured run did that. The numbers are in `docs/TRAINING.md`. Pong `smoke_ok` is still open.
 8. **Model-written Pong.** `scripts/eval_holdout.py` scores `smoke_ok` on the held-out prompts, which are frozen in `training/holdout.py` and rejected from the corpus by a 5-word gram check. The curriculum target for that predicate is `training/seeds/volley.s`, and the flywheel keeps a game only when the same judge passes. The milestone is not closed until a fine-tuned checkpoint, packed into the ISO, passes that bar. The hand-written guests are the judge's self-test (`--self-test`), not the model.
-9. **Flappy.** Same bar. Expect to need the fine-tune. If `smoke_ok` is still ~0 after a real data flywheel, that is the signal to full-fine-tune Qwen3-1.7B, not to jump to a 7B.
+9. **Flappy.** Same bar. Expect to need the fine-tune. If `smoke_ok` is still ~0 after a real data flywheel, that is the signal to full-fine-tune Qwen3-1.7B, not to jump to a 7B. The kernel loads that packed image as a module. It is the same inference engine; the header carries the shape.
 10. **Raycaster.** The map, the DDA column, one sprite, and a door that opens are in. `kernel/world.c` is the grid (empty, a wall color, a door bit), the player start, and the sprite. `guest/ray_column.s` casts one column per stripe with `fillrect` and moves with `w`/`s`/`a`/`d`. `guest/ray_door.s` answers `e` by clearing the door on the facing axis. `guest/ray_sprite.s` draws each sprite as a square billboard after the columns. `ray` links those three, in that order. A shot that changes the sprite is phase 11. A single prompt that emits the whole view is not the plan.
 11. **Doom-like.** Staged the same way: movement, a map, walls, one enemy, a hitscan weapon, a door. Original geometry. No IWAD loader. "Playable" means WASD, a wall you cannot walk through, something you can shoot, and a door that opens. It does not mean shareware Doom compatibility.
 12. **Bare metal: Framework Laptop 13.** Below.

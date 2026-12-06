@@ -4,9 +4,10 @@
    The window lives in the gigabyte at 0x40000000, which the boot tables
    identity-map with 2 MiB pages. While a guest runs, the first two of those
    PDEs (0x40000000-0x403FFFFF) point at 4 KiB page tables for the guest
-   instead; afterwards the identity entries come back, so the kernel keeps
-   its view of those physical frames (a large module can sit there) except
-   while a guest is on the CPU. Every kernel mapping stays supervisor-only:
+   instead; afterwards the identity entries come back. A module that sits
+   in those physical frames is not read through this alias: it has its own
+   virtual range (MODULE_WINDOW), mapped before any guest exists. Every
+   kernel mapping stays supervisor-only:
    U/S is set on the two upper-level entries that lead to the guest tables,
    but the kernel's 2 MiB PDEs never had it, so the guest cannot reach
    kernel memory through the identity map. */

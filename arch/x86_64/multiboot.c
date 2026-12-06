@@ -5,7 +5,7 @@
 #include "string.h"
 #include "x86.h"
 
-void kernel_main(const struct boot_info *info);
+void kernel_main(struct boot_info *info);
 
 static struct boot_info info;
 

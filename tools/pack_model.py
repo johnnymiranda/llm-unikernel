@@ -25,7 +25,7 @@ VERSION = 1
 HEADER_SIZE = 4096
 ALIGN = 64
 
-HEADER_FMT = ("<QIIQ" + "8I" + "ff" + "6I" + "5Q" + "4Q" + "II")
+HEADER_FMT = ("<QIIQ" + "8I" + "ff" + "6I" + "5Q" + "4Q" + "II" + "Q")
 LAYER_FIELDS = ["attn_norm", "wq", "wk", "wv", "q_norm", "k_norm", "wo",
                 "ffn_norm", "w_gate", "w_up", "w_down"]
 GGUF_LAYER = {"attn_norm": "attn_norm", "wq": "attn_q", "wk": "attn_k", "wv": "attn_v",
@@ -114,8 +114,6 @@ class GGUFSource(Source):
         self.cfg["vocab"] = len(self.tokens)
         self.types = list(m["tokenizer.ggml.token_type"])
         self.merges = list(m["tokenizer.ggml.merges"])
-        if "output.weight" in g.tensors:
-            raise SystemExit("separate output.weight: untied heads are not supported yet")
 
     def matrix(self, name):
         dims, ttype, b = self.g.raw(name)
@@ -136,6 +134,9 @@ class SyntheticSource(Source):
 
     def __init__(self, seed=1, dim=64, n_layers=2, n_heads=4, n_kv_heads=2, head_dim=32,
                  hidden_dim=128):
+        # The default is the 0.6B relationship: q_dim = n_heads * head_dim
+        # is twice dim. --shape 1.7b passes q_dim == dim, 16/8 heads, and
+        # a feed-forward of 3*dim, which is the 1.7B block.
         rng = np.random.default_rng(seed)
         b2u = bytes_to_unicode()
         tokens = [b2u[b] for b in range(256)]
@@ -221,6 +222,12 @@ def pack(src, out_path, rope_len):
     out_norm = w.put(src.vector("output_norm.weight" if real else "out_norm"))
     q, d = src.matrix("token_embd.weight" if real else "embed")
     embed = w.put_q8(q, d)
+    # 0 means the output head is the embedding. A GGUF with its own
+    # output.weight (untied, or a duplicated tied head) is stored here.
+    output = 0
+    if real and "output.weight" in src.g.tensors:
+        q, d = src.matrix("output.weight")
+        output = w.put_q8(q, d)
 
     layer_offs = []
     for i in range(c["n_layers"]):
@@ -246,11 +253,12 @@ def pack(src, out_path, rope_len):
         special("<|endoftext|>"), special("<|im_start|>"), special("<|im_end|>"),
         special("<think>"), special("</think>"), 0,
         embed, out_norm, rope_cos, rope_sin, layers,
-        tok_off, tok_bytes, merges_off, byte_tok_off, len(rows), 0)
+        tok_off, tok_bytes, merges_off, byte_tok_off, len(rows), 0, output)
     w.f.seek(0)
     w.f.write(hdr)
     w.f.close()
-    print(f"wrote    {out_path}  {total / 2**20:.1f} MiB  {len(rows)} merges  rope {rope_len}")
+    print(f"wrote    {out_path}  {total / 2**20:.1f} MiB  {len(rows)} merges  rope {rope_len}"
+          f"  {'untied head' if output else 'tied embeddings'}")
 
 
 def main():
@@ -258,10 +266,20 @@ def main():
     p.add_argument("gguf", nargs="?")
     p.add_argument("out")
     p.add_argument("--synthetic", action="store_true", help="pack a random tiny model instead")
+    p.add_argument("--shape", choices=("0.6b", "1.7b"), default="0.6b",
+                   help="synthetic geometry. 0.6b has q_dim = 2*dim. "
+                        "1.7b has q_dim = dim, 16/8 heads, feed-forward = 3*dim")
     p.add_argument("--rope-len", type=int, default=4096, help="longest context the image supports")
     a = p.parse_args()
     if a.synthetic:
-        pack(SyntheticSource(), a.out, min(a.rope_len, 512))
+        if a.shape == "1.7b":
+            # Shrunk Qwen3-1.7B: q_dim == dim, 16 query heads, 8 KV heads,
+            # feed-forward three times the residual. Still tiny enough for TCG.
+            src = SyntheticSource(dim=256, n_layers=2, n_heads=16, n_kv_heads=8,
+                                  head_dim=16, hidden_dim=768)
+        else:
+            src = SyntheticSource()
+        pack(src, a.out, min(a.rope_len, 512))
     else:
         if not a.gguf:
             p.error("a GGUF path is required unless --synthetic")

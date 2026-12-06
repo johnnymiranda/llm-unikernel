@@ -75,3 +75,72 @@ int arch_map_physical(uint64_t phys, uint64_t length) {
     }
     return 0;
 }
+
+int arch_map_window(uint64_t virt, uint64_t phys, uint64_t length) {
+    if (length == 0) {
+        return 0;
+    }
+    if ((virt | phys | length) & 0x1fffffull) {
+        return -1;
+    }
+    int changed = 0;
+    int rc = 0;
+    uint64_t pages = length >> 21;
+    for (uint64_t i = 0; i < pages; i++) {
+        uint64_t v = virt + (i << 21);
+        uint64_t p = phys + (i << 21);
+        uint64_t pml4_i = (v >> 39) & 0x1ffull;
+        uint64_t pdpt_i = (v >> 30) & 0x1ffull;
+        uint64_t pd_i = (v >> 21) & 0x1ffull;
+        if (pml4_i != 0) {
+            rc = -1;
+            break;
+        }
+        uint64_t *table = pd_for(pdpt_i);
+        if (!table) {
+            rc = -1;
+            break;
+        }
+        /* Present, 2 MiB, read-only, supervisor. Bits 0 and 7 sit below the
+           2 MiB alignment, so they do not alias the physical address. */
+        uint64_t want = p | 0x81ull;
+        if ((table[pd_i] & 1ull) && table[pd_i] != want) {
+            rc = -1;
+            break;
+        }
+        if (table[pd_i] != want) {
+            table[pd_i] = want;
+            changed = 1;
+        }
+    }
+    if (changed) {
+        reload_cr3();
+    }
+    return rc;
+}
+
+/* The two PDEs the sandbox swaps for a guest. Saved so a boot self-test can
+   cover them and put the identity entries back before any guest exists. */
+static uint64_t alias_save[2];
+static int alias_covered;
+
+void arch_cover_guest_alias(int cover) {
+    if (cover) {
+        if (alias_covered) {
+            return;
+        }
+        alias_save[0] = pd[1][0];
+        alias_save[1] = pd[1][1];
+        pd[1][0] = 0;
+        pd[1][1] = 0;
+        alias_covered = 1;
+    } else {
+        if (!alias_covered) {
+            return;
+        }
+        pd[1][0] = alias_save[0];
+        pd[1][1] = alias_save[1];
+        alias_covered = 0;
+    }
+    reload_cr3();
+}

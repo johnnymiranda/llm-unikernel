@@ -1,6 +1,7 @@
 #ifndef LLM_UNIKERNEL_BOOTINFO_H
 #define LLM_UNIKERNEL_BOOTINFO_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 /* Filled by whichever boot path reached the kernel. The console, the shell,
@@ -30,10 +31,13 @@ struct fb_info {
 };
 
 struct boot_module {
-    uint64_t start;
+    uint64_t start; /* physical */
     uint64_t end;
     char name[64];
+    uint64_t virt; /* kernel-filled: virtual address of start, or 0 */
 };
+
+_Static_assert(offsetof(struct boot_module, virt) == 80, "boot_module.virt");
 
 /* RAM the boot path still uses or that holds the kernel: the image, the
    Multiboot info, the stub's tables. Modules are listed separately. The page

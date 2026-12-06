@@ -85,3 +85,14 @@ int hal_map_ram(uint64_t base, uint64_t length) {
     }
     return arch_map_physical(base, length);
 }
+
+int hal_map_window(uint64_t virt, uint64_t phys, uint64_t length) {
+    if (virt < HAL_MAP_LIMIT) {
+        return -1; /* would cover the identity map */
+    }
+    return arch_map_window(virt, phys, length);
+}
+
+void hal_cover_guest_alias(int cover) {
+    arch_cover_guest_alias(cover);
+}
