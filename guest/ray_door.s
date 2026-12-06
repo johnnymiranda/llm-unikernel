@@ -3,9 +3,8 @@
 
 more_keys:
     cmp rax, 'e'
-    jne more_done
+    jne shot_key
     call open_facing
-more_done:
     jmp read_keys
 
 ; Walk the dominant axis, at most 8 cells. A wall stops the walk.

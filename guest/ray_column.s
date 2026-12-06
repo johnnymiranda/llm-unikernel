@@ -1,5 +1,5 @@
 ; DDA column. The kernel owns the map; this generation asks map_cell.
-; `ray` links ray_door.s and ray_sprite.s after this file. An unknown key
+; `ray` links ray_door.s, ray_shot.s, and ray_sprite.s after this file. An unknown key
 ; jumps to more_keys. draw_view calls draw_sprites once the columns are up.
 ; w/s move, a/d turn, q quits. Positions are 16.16 cell units.
 
