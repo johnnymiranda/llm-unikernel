@@ -26,7 +26,7 @@ TESTS = os.path.join(ROOT, "tests", "asm")
 ABI = ["putpixel", "fillrect", "getkey", "vsync", "ticks", "rand", "fb_width", "fb_height",
        "halt_guest", "map_w", "map_h", "map_cell", "spawn_x", "spawn_y", "spawn_ang",
        "door_open", "sprite_n", "sprite_x", "sprite_y", "sprite_rgb",
-       "sprite_hit"]
+       "sprite_hit", "player_at"]
 TRAMP_BASE = 0x40300000
 
 R64 = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
