@@ -37,6 +37,7 @@ enum abi_call {
     ABI_SPRITE_Y = 18,
     ABI_SPRITE_RGB = 19,
     ABI_SPRITE_HIT = 20,
+    ABI_PLAYER_AT = 21,
     ABI_COUNT
 };
 

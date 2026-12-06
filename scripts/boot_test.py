@@ -560,6 +560,18 @@ def view_at(rgb, w, x, y):
     return rgb[i:i + 3]
 
 
+def sprite_top(rgb, w, h):
+    """First view row that contains the sprite, or None when it is off screen."""
+    vw = view_w(w)
+    for y in range(h):
+        base = y * w * 3
+        for x in range(vw):
+            i = base + x * 3
+            if rgb[i:i + 3] == RAY_SPRITE:
+                return y
+    return None
+
+
 def deep_sprite(rgb, w, h, margin=80):
     """The middle row is sprite for `margin` pixels either side of the center.
 
@@ -794,6 +806,23 @@ def guest_checks(ser, mon, tag):
     if not opened:
         raise SystemExit(
             f"{tag}: ray open door {open_door} sprite {open_sprite} wall {open_wall}")
+    # Three steps north close the gap from 2 cells to 1.25. On the patrol the
+    # square's top stays at row 77. Closing in pulls that top to the ceiling.
+    for _ in range(3):
+        mon_cmd(mon, "sendkey w")
+        time.sleep(0.08)
+    chase_top = None
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        w, h, rgb = screendump(mon, ppm)
+        top = sprite_top(rgb, w, h)
+        if top is not None and (chase_top is None or top < chase_top):
+            chase_top = top
+            if top <= 30:
+                write_png(os.path.join(BUILD, f"guest-ray-chase-{tag}.png"), w, h, rgb)
+                break
+    if chase_top is None or chase_top > 30:
+        raise SystemExit(f"{tag}: ray chase top {chase_top}")
     aim_sprite = None
     deadline = time.time() + 12
     while time.time() < deadline:
@@ -833,7 +862,8 @@ def guest_checks(ser, mon, tag):
     return (f"  rect ok, pong {secs:.1f} s {vsyncs} frames, paddle {y0}->{y1},"
             f" ray east {east_wall:.2f} south {south_wall:.2f}"
             f" north door {north_door:.3f} sprite {north_sprite:.3f}"
-            f" travel {travel:.0f}px aim {aim_sprite:.3f} dead {dead_sprite:.3f},"
+            f" travel {travel:.0f}px chase {chase_top}px"
+            f" aim {aim_sprite:.3f} dead {dead_sprite:.3f},"
             f" {len(BAD_GUESTS)} sandbox violations caught")
 
 
