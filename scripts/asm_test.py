@@ -25,7 +25,8 @@ ASMC = os.path.join(ROOT, "build", "host", "asmc")
 TESTS = os.path.join(ROOT, "tests", "asm")
 ABI = ["putpixel", "fillrect", "getkey", "vsync", "ticks", "rand", "fb_width", "fb_height",
        "halt_guest", "map_w", "map_h", "map_cell", "spawn_x", "spawn_y", "spawn_ang",
-       "door_open", "sprite_n", "sprite_x", "sprite_y", "sprite_rgb"]
+       "door_open", "sprite_n", "sprite_x", "sprite_y", "sprite_rgb",
+       "sprite_hit"]
 TRAMP_BASE = 0x40300000
 
 R64 = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
@@ -257,7 +258,7 @@ def to_nasm_program(text):
 
 # guest/ray_*.s are generations. They assemble together, in this order,
 # which is the order kernel/guest.c links under the name `ray`.
-RAY_PARTS = ["ray_column", "ray_door", "ray_sprite"]
+RAY_PARTS = ["ray_column", "ray_door", "ray_shot", "ray_sprite"]
 
 
 def linked_ray_source():

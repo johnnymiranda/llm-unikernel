@@ -28,7 +28,7 @@ Numbers are BF16 weights, FP32 Adam moments, FP32 gradients, gradient checkpoint
 
 ## Dataset
 
-Everything the model emits is the dialect in `docs/DESIGN.md`: the mnemonic subset, the `start` label, and `call`s only to `putpixel`, `fillrect`, `getkey`, `vsync`, `ticks`, `rand`, `fb_width`, `fb_height`, `halt_guest`, `map_w`, `map_h`, `map_cell`, `spawn_x`, `spawn_y`, `spawn_ang`, `door_open`, `sprite_n`, `sprite_x`, `sprite_y`, `sprite_rgb`. Original programs. Do not scrape a game's source, and do not put an IWAD or any commercial asset in the set. The raycaster is linked from separate generations. Do not train one listing that is the whole view.
+Everything the model emits is the dialect in `docs/DESIGN.md`: the mnemonic subset, the `start` label, and `call`s only to `putpixel`, `fillrect`, `getkey`, `vsync`, `ticks`, `rand`, `fb_width`, `fb_height`, `halt_guest`, `map_w`, `map_h`, `map_cell`, `spawn_x`, `spawn_y`, `spawn_ang`, `door_open`, `sprite_n`, `sprite_x`, `sprite_y`, `sprite_rgb`, `sprite_hit`. Original programs. Do not scrape a game's source, and do not put an IWAD or any commercial asset in the set. The raycaster is linked from separate generations. Do not train one listing that is the whole view.
 
 Four sources, in the order they become available:
 

@@ -12,7 +12,8 @@
    a ray ends. door_open clears a door cell, after which map_cell returns
    0 there. Sprites are not cells: sprite_n and sprite_x/y/rgb describe
    them. The column draws a closed door's color. The door generation opens
-   one. The sprite generation draws the billboards. */
+   one. The sprite generation draws the billboards. sprite_hit clears a
+   sprite, after which sprite_rgb returns 0 and the billboard is not drawn. */
 
 #define WORLD_WALL 0x6A3A28u
 #define WORLD_DOOR_COLOR 0x8C5A32u
@@ -32,5 +33,7 @@ int world_sprite_n(void);
 int64_t world_sprite_x(int64_t index);
 int64_t world_sprite_y(int64_t index);
 uint32_t world_sprite_rgb(int64_t index);
+/* 1 if that sprite was visible and is now clear. */
+int world_sprite_hit(int64_t index);
 
 #endif
