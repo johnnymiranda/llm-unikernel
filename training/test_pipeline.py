@@ -371,6 +371,17 @@ def test_label_hygiene_and_reward():
         fail("assemble rate is wrong")
     if grpo.assemble_rate([]) != 0:
         fail("an empty gate is not a failure")
+    known = grpo.corpus_listings([
+        {"kind": "program", "program": "start:\n    call halt_guest\n", "source": "seed"},
+        {"kind": "repair", "program": "mov rax, 1"},
+    ])
+    if not grpo.all_training_copies(["start:\n    call halt_guest \n"], known):
+        fail("a training copy was treated as novel")
+    if grpo.all_training_copies(
+            ["start:\n    call halt_guest\n", "start:\n    call fillrect\n"], known):
+        fail("a novel listing was treated as a copy")
+    if grpo.all_training_copies([], known):
+        fail("an empty gate counted as memorized")
     if grpo.shaped_reward("im_end", False, False, False, body) != 0.5:
         fail("a drawing that failed to assemble scored the assemble reward")
     missing = "FIELD equ 1\nstart:\n    mov r8, FIELD\n    mov rax, [wide]\n    call fillrect\n"
@@ -482,6 +493,8 @@ def test_round6_gate_and_resume():
     rect = flywheel.load_seed(next(s for s in catalog.SEEDS if s["id"] == "rect"))
     if flywheel.record_copies(tap, 8) != 8 or flywheel.record_copies(rect, 8) != 1:
         fail("loop copies did not stay on the closed loops")
+    if flywheel.record_copies(tap, 1) != 1:
+        fail("one loop copy wrote the seed more than once")
     mut = flywheel.mutate(tap, __import__("random").Random(0), 1)[0]
     if flywheel.record_copies(mut, 8) != 1:
         fail("a loop mutation was repeated")
