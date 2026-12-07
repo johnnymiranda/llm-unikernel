@@ -150,6 +150,19 @@ def test_extract():
     bare = dialect.extract_listing("start\n    mov rax, 1\n")
     if not bare or not bare.startswith("start\n"):
         fail(f"bare start was rewritten or dropped: {bare!r}")
+    headed = (
+        "Here is a listing.\n"
+        "; constants\n"
+        "FIELD equ 0x181410\n"
+        "\n"
+        "start:\n"
+        "    mov r8, FIELD\n"
+        "wide: dq 0\n"
+    )
+    got = dialect.extract_listing(headed)
+    if (got is None or "Here is" in got or not got.startswith("; constants\nFIELD equ 0x181410\n")
+            or "start:" not in got or "wide: dq 0" not in got):
+        fail(f"equ header was dropped: {got!r}")
     line = dialect.extract_repair_line("12: mov rax, 19\n")
     if line != "mov rax, 19":
         fail(f"extract_repair_line: {line!r}")
@@ -358,8 +371,17 @@ def test_label_hygiene_and_reward():
         fail("assemble rate is wrong")
     if grpo.assemble_rate([]) != 0:
         fail("an empty gate is not a failure")
-    if grpo.shaped_reward("im_end", False, False, False, body) != 0.75:
+    if grpo.shaped_reward("im_end", False, False, False, body) != 0.5:
         fail("a drawing that failed to assemble scored the assemble reward")
+    missing = "FIELD equ 1\nstart:\n    mov r8, FIELD\n    mov rax, [wide]\n    call fillrect\n"
+    complete = missing + "wide: dq 0\n"
+    if not grpo.name_coverage(missing) < grpo.name_coverage(complete):
+        fail("a missing data label covered as much as a defined one")
+    if grpo.shaped_reward("im_end", False, False, False, missing) >= grpo.shaped_reward(
+            "im_end", False, False, False, complete):
+        fail("defining wide did not raise the incomplete-stop reward")
+    if grpo.shaped_reward("im_end", True, True, None, complete) <= 0.5:
+        fail("an assembled listing did not beat a complete-but-unassembled stop")
     if grpo.shaped_reward("im_end", True, True, None, body) != 2.0:
         fail("a closed loop with no judge took the smoke point")
     if grpo.shaped_reward("im_end", True, True, None, body, 0.5) != 2.5:

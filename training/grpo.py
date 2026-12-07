@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """GRPO on the flywheel prompts, scored by the QEMU oracle.
 
-A cap scores 0, and so does a stopped halt. Assemble pays only after a
-`call fillrect` or `call putpixel`. A drawing program then scores 1 plus
+A cap scores 0, and so does a stopped halt. A stopped listing that draws
+or jumps but does not assemble scores `0.5 * name coverage`: the fraction
+of referenced names that are defined as a label or an `equ`. Assemble pays
+only after a `call fillrect` or `call putpixel`, and that score is at least
+1, so it beats any incomplete listing. A drawing program then scores 1 plus
 smoke progress, 2 plus progress when it also jumps back to `frame`, and 4
 when `smoke_ok` is true. `--min-assemble` samples the loop prompts before
 any update and stops when too few assemble.
@@ -108,8 +111,64 @@ def clip01(value):
     return value
 
 
+# Names that are not labels. A `call fillrect` does not define `fillrect`.
+_NOT_A_NAME = {
+    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+    "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi",
+    "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d",
+    "al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil",
+    "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b", "r15b",
+    "ax", "bx", "cx", "dx", "si", "di", "sp", "bp", "ah", "bh", "ch", "dh",
+    "r8w", "r9w", "r10w", "r11w", "r12w", "r13w", "r14w", "r15w", "rip",
+    "byte", "word", "dword", "qword", "ptr",
+    "equ", "db", "dw", "dd", "dq", "resb", "resq",
+    "putpixel", "fillrect", "getkey", "vsync", "ticks", "rand",
+    "fb_width", "fb_height", "halt_guest", "map_w", "map_h", "map_cell",
+    "spawn_x", "spawn_y", "spawn_ang", "door_open", "sprite_n",
+    "sprite_x", "sprite_y", "sprite_rgb",
+}
+_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_LABEL = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*:")
+
+
+def name_coverage(listing):
+    """Share of referenced names that a label or an equ defines.
+
+    A listing with no references scores 1. `mov rax, [wide]` with no
+    `wide:` scores below 1, and so does `mov r8, FIELD` with no `FIELD equ`.
+    """
+    defined = set()
+    used = []
+    for raw in (listing or "").splitlines():
+        code = raw.split(";", 1)[0].strip()
+        if not code:
+            continue
+        while True:
+            label = _LABEL.match(code)
+            if not label:
+                break
+            defined.add(label.group(1).lower())
+            code = code[label.end():].strip()
+        if not code:
+            continue
+        parts = _NAME.findall(code)
+        if not parts:
+            continue
+        if len(parts) > 1 and parts[1].lower() == "equ":
+            defined.add(parts[0].lower())
+            continue
+        for name in parts[1:]:
+            key = name.lower()
+            if key not in _NOT_A_NAME:
+                used.append(key)
+    if not used:
+        return 1.0
+    return sum(1 for name in used if name in defined) / len(used)
+
+
 def shaped_reward(stop, assemble_ok, back_edge, smoke, listing="", progress=0.0):
-    """Assemble pays only after a draw. A bare halt scores 0.25.
+    """Assemble pays only after a draw. An incomplete stop scores at most 0.5.
 
     `smoke` is True, False, or None when the prompt has no judge. None does
     not add the smoke point: a bounce can jump back to `frame` with no ball
@@ -127,7 +186,7 @@ def shaped_reward(stop, assemble_ok, back_edge, smoke, listing="", progress=0.0)
     if not painted and not jumped:
         return 0.0
     if not assemble_ok:
-        return 0.75
+        return 0.5 * name_coverage(listing)
     if not painted:
         return 0.5
     if smoke is True:
