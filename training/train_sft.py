@@ -32,6 +32,15 @@ import dialect  # noqa: E402
 ASSISTANT_OPEN = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 
 
+def train_rows(rows):
+    """Rows the optimizer sees. Held-back `split=val` rows are the GRPO prompts."""
+    return [row for row in rows if row.get("split") != "val"]
+
+
+def val_rows(rows):
+    return [row for row in rows if row.get("split") == "val"]
+
+
 def rows_of(path):
     out = []
     for part in path.split(","):
@@ -174,7 +183,12 @@ def main():
     rows = rows_of(a.data)
     if not rows:
         raise SystemExit(f"no rows in {a.data}")
+    held = val_rows(rows)
+    rows = train_rows(rows)
+    if not rows:
+        raise SystemExit(f"no train rows in {a.data}")
     random.Random(0).shuffle(rows)
+    random.Random(1).shuffle(held)
     if a.limit:
         rows = rows[:a.limit]
 
@@ -208,6 +222,7 @@ def main():
         model.gradient_checkpointing_enable()
         model.config.use_cache = False
         data, clipped = window(rows, tok, a.max_len)
+        val_data, val_clipped = window(held, tok, a.max_len) if held else ([], 0)
         lr = a.lr
         pad_id = tok_hf.pad_token_id
         if pad_id is None:
@@ -221,9 +236,11 @@ def main():
         micro, opt_n, epochs = 1, 1, 1.0
         batch, accum, pad_id = 1, 1, 0
         lr = 1e-4
+        val_data, val_clipped = [], 0
     trained = sum(sum(1 for x in lab if x != -100) for _, lab in data)
     warm = max(1, int(round(opt_n * 0.05)))
-    print(f"{len(rows)} records, {len(data)} fit in the window, {clipped} clipped, "
+    print(f"{len(rows)} train records, {len(held)} held back, "
+          f"{len(data)} fit in the window, {clipped} clipped, "
           f"{sum(len(i) for i, _ in data)} tokens, {trained} trained, {dev}",
           flush=True)
     print(f"optimizer steps {opt_n}  warmup {warm}  epochs {epochs:.2f}  "
@@ -265,6 +282,20 @@ def main():
             print(f"opt {opt_i}/{opt_n}  lr {cur:.3e}  loss {running:.4f}  "
                   f"{el / opt_i:.2f} s/opt", flush=True)
             running = 0.0
+
+    if val_data and not a.smoke:
+        model.eval()
+        total = 0.0
+        with torch.no_grad():
+            for ids, lab in val_data:
+                x = torch.tensor([ids], device=dev)
+                y = torch.tensor([lab], device=dev)
+                with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                    vloss = model(input_ids=x, labels=y).loss
+                total += float(vloss.detach())
+        model.train()
+        print(f"val loss {total / len(val_data):.4f} on {len(val_data)} rows, "
+              f"{val_clipped} clipped", flush=True)
 
     if not a.smoke:
         model = model.to(dtype=torch.bfloat16)

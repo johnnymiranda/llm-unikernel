@@ -230,6 +230,13 @@ def dialect_error_rows():
         (22, "add [dot_x], [vx]", "two memory operands", "mov rax, [vx]", "twomem"),
         (4, "mov rax, fb_width", f"{abi} 'fb_width'", "call fb_width", "abicall"),
         (5, "mov rdx, fb_height", f"{abi} 'fb_height'", "call fb_height", "abicall"),
+        (30, "cmp rax, 'up'", "bad character constant", "cmp rax, 'a'", "char"),
+        (31, "cmp rax, 'down'", "bad character constant", "cmp rax, 'z'", "char"),
+        (32, "cmp rax, ''", "bad character constant", "cmp rax, 'o'", "char"),
+        (33, 'cmp rax, "w"', "bad character constant", "cmp rax, 'e'", "char"),
+        (34, "cmp rax, 'quit'", "bad character constant", "cmp rax, 'p'", "char"),
+        (35, "jne not_cross", "unknown label 'not_cross'", "jne draw", "nolabel"),
+        (36, "jmp not_cross", "unknown label 'not_cross'", "jmp keys", "nolabel"),
     ]
     rows = []
     seen = set()

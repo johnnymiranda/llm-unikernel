@@ -674,3 +674,67 @@ python3 scripts/eval_holdout.py \
 
 If GRPO exits 2 or 3, pack `training/out/qwen3-0.6b-r11-sft` and score it into `training/out/holdout-r11-sft.json`. Resume passes `--resume training/out/qwen3-0.6b-r11-ckpt` and skips the gate. `scripts/gpu_train.sh` selects round 11 once a round-10 SFT directory and `training/out/qwen3-0.6b-r4/` both exist. `TAG=r10` still runs round 10.
 
+Measured from that run. Every stage exited 0. It is not promoted. The sandbox kept 1025 records (912 programs, 844 generated) and dropped 3. Supervised training was 257 steps in 3.4 minutes, and the loss fell from 0.61 to 0.0008. GRPO took about 4.9 hours. 7 of 32 steps updated. The other 25 stayed flat. Rectangle reward sat at 4.0 and loop reward sat between 2.0 and 4.0, with nearly every sample assembling.
+
+Holdout, both the SFT checkpoint and the GRPO checkpoint: assemble 3/5, run 3/5, smoke 2/5, patch 2/2, cap hits 0/7. Both rectangles pass smoke. `pong-a` stopped on an undefined label, `not_cross`. `pong-b` assembled a 17-line still frame and did not move. `flappy-a` used a bad character constant. Both repairs were fixed on the first patch. The training reward never saw those failures, because the samples were copies of games the supervised fit had memorized.
+
+## Round 12
+
+Stay on the 0.6B checkpoint and start again from `training/out/qwen3-0.6b-r4`. Round 11 moved assemble from 2/5 to 3/5, then GRPO could not move the holdout any further because every sample already sat on the reward ceiling. The wider model, on a small set, wrote generic x86. The failure this round is an overfit 0.6B and a reward with no spread, so the same width is the one that can show whether the new reward works. One epoch at learning rate 1e-5, not two epochs at 2e-5. The supervised fit prints a held-back loss at the end.
+
+One fifth of the generated games is `split=val` and is left out of the optimizer. Those prompts are what GRPO samples, and each one asks for a picture that changes between frames. Seeds, mutations, and repairs stay in the supervised fit. The assembler keeps 1044 records: 866 supervised, 178 held back. One epoch is 109 optimizer steps.
+
+An undefined label or a character constant that is not one byte lowers the score of a listing that did not assemble. A frame loop whose picture does not change scores 1.25. A loop whose picture does change scores 2.5 to 3.0. Smoke still scores 4, and only when the judge passes. Rectangle steps are 4, then 28 loop steps, so a flat rectangle reward does not take a quarter of the run. The other GRPO settings match round 11.
+
+The filter is about an hour and a half, the same shape as round 11. Supervised training is a few minutes at the round-11 rate of 3.4 minutes for 257 steps. GRPO is about six hours: round 11 was 4.9 hours, and each loop sample now compares two frames.
+
+A finished stage is left in place. An existing JSONL, supervised directory, GRPO directory, packed image, or holdout report is not rebuilt.
+
+Promote when a holdout game passes `smoke_ok`, both rectangles pass smoke, and `assemble_ok` and `run_ok` are at least 4/5.
+
+```sh
+make iso
+make build/host/asmc build/host/llm_host
+python3 scripts/flywheel.py --out training/out/sft-r12.jsonl \
+    --max-mutations 16 --loop-copies 1 --seed 1 --run-timeout 180
+( cd training && uv sync )
+uv run --project training python training/train_sft.py \
+    --base training/out/qwen3-0.6b-r4 \
+    --data training/out/sft-r12.jsonl \
+    --out training/out/qwen3-0.6b-r12-sft \
+    --epochs 1 --lr 1e-5 --max-len 4096 --min-opt-steps 0
+uv run --project training python training/grpo.py \
+    --base training/out/qwen3-0.6b-r12-sft \
+    --ref training/out/qwen3-0.6b-r12-sft \
+    --data training/out/sft-r12.jsonl \
+    --out training/out/qwen3-0.6b-r12 \
+    --dump training/out/grpo-samples-r12.jsonl \
+    --steps 32 \
+    --group 8 \
+    --prompts 2 \
+    --temperature 1.0 \
+    --lr 1e-6 \
+    --kl 0.05 \
+    --game-tokens 1024 \
+    --rect-steps 4 \
+    --rect-tokens 192 \
+    --resample 3 \
+    --seed 1 \
+    --min-assemble 0.5 \
+    --ckpt training/out/qwen3-0.6b-r12-ckpt \
+    --ckpt-every 4
+uv run --project training python training/export_q8.py \
+    --hf training/out/qwen3-0.6b-r12 \
+    --out training/out/qwen3-0.6b-r12-q8.gguf --vocab hf
+python3 tools/pack_model.py \
+    training/out/qwen3-0.6b-r12-q8.gguf training/out/qwen3-0.6b-r12.bin
+python3 scripts/eval_holdout.py \
+    --model-bin training/out/qwen3-0.6b-r12.bin \
+    --out training/out/holdout-r12.json \
+    --tokens 160 --game-tokens 3072 \
+    --task-timeout 300 --send-timeout 30 \
+    --corpus training/out/sft-r12.jsonl
+```
+
+If GRPO exits 2 or 3, pack `training/out/qwen3-0.6b-r12-sft` and score it into `training/out/holdout-r12-sft.json`. Resume passes `--resume training/out/qwen3-0.6b-r12-ckpt` and skips the gate. `scripts/gpu_train.sh` selects round 12 once `training/out/qwen3-0.6b-r11-sft/` and `training/out/qwen3-0.6b-r4/` both exist. `TAG=r11` still runs round 11.
+

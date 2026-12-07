@@ -15,6 +15,7 @@ held-out color or key lands in the corpus.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -53,6 +54,30 @@ def record_copies(prog, loop_copies=0):
     if grpo.has_back_edge(prog.get("source") or ""):
         return int(loop_copies)
     return copies
+
+
+def record_split(prog):
+    """Hold back one fifth of the generated games. Seeds and repairs stay in SFT.
+
+    The held-back rows are GRPO prompts. Supervised training does not see
+    them, so a group is not eight copies of a memorized listing.
+    """
+    if prog.get("origin") != "bulk":
+        return "train"
+    bucket = int(hashlib.sha256(prog["id"].encode()).hexdigest()[:2], 16)
+    return "val" if bucket % 5 == 0 else "train"
+
+
+def harder_prompt(prompt, prog):
+    """Ask the held-back game for a changing picture, not a still frame."""
+    kind = prog.get("kind") or ""
+    if kind == "rect":
+        tail = " Halt after the block. Every name you use must be defined."
+    elif kind == "halt":
+        tail = " Change the picture across frames, then halt. One still draw is not finished."
+    else:
+        tail = " Jump back to frame after vsync. The picture must change between frames."
+    return prompt + tail
 
 
 def trainable_seed(spec):
@@ -447,16 +472,19 @@ def main():
     for prog in kept:
         # Copies apply to the hand-written seed only. Mutations stay once.
         copies = record_copies(prog, a.loop_copies)
+        split = record_split(prog)
         for _ in range(copies):
             for prompt in prog["prompts"]:
+                shown = harder_prompt(prompt, prog) if split == "val" else prompt
                 records.append({
                     "kind": "program",
-                    "prompt": prompt,
+                    "prompt": shown,
                     "program": prog["source"],
                     "source": prog["origin"],
                     "id": prog["id"],
                     "task_kind": prog["kind"],
                     "spec": prog.get("spec") or {},
+                    "split": split,
                 })
 
     sample_kept = sample_drop = cap_hits = 0
@@ -542,6 +570,8 @@ def main():
         "label_dropped": label_dropped,
         "oracle_fail": run_fail,
         "program_rows": sum(1 for r in records if r["kind"] == "program" and r["source"] != "sample"),
+        "train_rows": sum(1 for r in records if r.get("split") != "val"),
+        "val_rows": sum(1 for r in records if r.get("split") == "val"),
         "programs": len({r["id"] for r in records if r["kind"] == "program" and r["source"] != "sample"}),
         "sample_note": sample_note,
         "sample_kept": sample_kept,

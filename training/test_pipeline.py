@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
 import bulk  # noqa: E402
 import catalog  # noqa: E402
+import train_sft  # noqa: E402
 import dialect  # noqa: E402
 import grpo  # noqa: E402
 import holdout  # noqa: E402
@@ -625,7 +626,7 @@ def test_round11_scale():
             fail(f"{prog['id']} stores data after start")
     rows = repair_pairs.dialect_error_rows()
     kinds = {row["mutation"] for row in rows}
-    need = {"reg16", "size", "badnum", "nolabel", "regval", "twomem", "abicall"}
+    need = {"reg16", "size", "badnum", "nolabel", "regval", "twomem", "abicall", "char"}
     if kinds != need:
         fail(f"dialect repairs: {kinds}")
     blob = "\n".join(row["repair"] for row in rows)
@@ -651,6 +652,53 @@ def test_round11_scale():
     print("round 11 scale ok")
 
 
+def test_round12_reward():
+    body = "start:\n    call fillrect\nframe:\n    jmp frame\n"
+    still = grpo.shaped_reward("im_end", True, False, None, "start:\n    call fillrect\n")
+    dead = grpo.shaped_reward("im_end", True, True, None, body, 0.0, False, 0.0)
+    moving = grpo.shaped_reward("im_end", True, True, None, body, 0.0, True, 0.4)
+    if not (still < dead < moving < 4.0):
+        fail(f"motion ladder {still} {dead} {moving}")
+    bad = "start:\n    cmp rax, 'up'\n    call fillrect\n"
+    good = "start:\n    cmp rax, 'a'\n    call fillrect\n"
+    if not grpo.char_validity(bad) < grpo.char_validity(good):
+        fail("a multi-byte quote scored as one byte")
+    if grpo.shaped_reward("im_end", False, False, False, bad) >= grpo.shaped_reward(
+            "im_end", False, False, False, good):
+        fail("a bad character constant was not cheaper than a byte")
+    same = (2, 1, bytes([1, 2, 3, 4, 5, 6]))
+    changed = (2, 1, bytes([1, 2, 3, 9, 5, 6]))
+    if grpo.pixel_delta(same, changed) != 1:
+        fail(f"frame delta {grpo.pixel_delta(same, changed)}")
+    if grpo.pixel_delta(same, (1, 1, bytes([0, 0, 0]))) is not None:
+        fail("mismatched dumps were compared")
+    rows = [
+        {"kind": "program", "source": "bulk", "task_kind": "loop", "id": "bulk-rally-1",
+         "prompt": "train game", "split": "train"},
+        {"kind": "program", "source": "bulk", "task_kind": "loop", "id": "bulk-rally-2",
+         "prompt": "val game", "split": "val"},
+    ]
+    picked = grpo.prompts_for_phase(rows, "loop", 2, __import__("random").Random(0))
+    if [row["prompt"] for row in picked] != ["val game"]:
+        fail(f"GRPO sampled a trained prompt: {picked}")
+    kept = train_sft.train_rows(rows)
+    if len(kept) != 1 or kept[0]["split"] != "train":
+        fail(f"val rows entered SFT: {kept}")
+    progs = bulk.programs()
+    vals = [prog for prog in progs if flywheel.record_split(prog) == "val"]
+    frac = len(vals) / len(progs)
+    if not 0.15 <= frac <= 0.25:
+        fail(f"val fraction {len(vals)}/{len(progs)}")
+    parts = [flywheel.harder_prompt(prog["prompts"][0], prog) for prog in vals]
+    parts.append(dialect.PREFIX)
+    report = dialect.leak_report(holdout.leak_texts(), parts)
+    if not report["clean"]:
+        fail(f"harder prompts leaked: {report}")
+    if not any(row["mutation"] == "char" for row in repair_pairs.dialect_error_rows()):
+        fail("no character-constant repair")
+    print("round 12 reward ok")
+
+
 def main():
     test_added_tokens_round_trip()
     test_key_mutations_not_starved()
@@ -670,6 +718,7 @@ def main():
     test_flywheel_no_qemu_leak()
     test_round10_coverage()
     test_round11_scale()
+    test_round12_reward()
     print("pipeline tests ok")
 
 
