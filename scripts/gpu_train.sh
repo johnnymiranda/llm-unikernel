@@ -59,15 +59,21 @@
 # The round-7 SFT checkpoint is re-scored first into
 # training/out/holdout-r8-sft.json.
 #
+# Round 9, once that SFT directory and the round-4 checkpoint are both
+# present: SFT again from round 4, for 2 epochs, on one row per variant.
+# Rectangle steps use 192 tokens. A zero-reward step is counted and the
+# run continues. It does not train 1.7B. Outputs are
+# training/out/qwen3-0.6b-r9.bin and training/out/holdout-r9.json.
+#
 # TAG=r1 forces a fresh round 1. TAG=r2 forces round 2. TAG=r3 forces
 # round 3 even when round-3 weights are present. TAG=r4 forces round 4
 # even when the round-4 SFT directory is present. TAG=r5 forces round 5
 # even when the round-5 directory is present. TAG=r6 forces round 6
 # even when the round-6 directory is present. TAG=r7 forces round 7
-# even when the round-7 SFT directory is present. BASE overrides the 0.6B
-# starting weights on rounds 1-4. BASE_17 overrides the 1.7B starting
-# weights. WHICH=0.6b or WHICH=1.7b runs one of the two. Rounds 3 through
-# 8 default to WHICH=0.6b. 1.7B is only on the round-2 path.
+# even when the round-7 SFT directory is present. TAG=r8 forces round 8.
+# BASE overrides the 0.6B starting weights on rounds 1-4. BASE_17 overrides
+# the 1.7B starting weights. WHICH=0.6b or WHICH=1.7b runs one of the two.
+# Rounds 3 through 9 default to WHICH=0.6b. 1.7B is only on the round-2 path.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -84,7 +90,9 @@ R6_HF=$OUT/qwen3-0.6b-r6
 R7_SFT=$OUT/qwen3-0.6b-r7-sft
 GAME_TOKENS=${GAME_TOKENS:-3072}
 
-if [ -z "${TAG:-}" ] && [ -d "$R7_SFT" ]; then
+if [ -z "${TAG:-}" ] && [ -d "$R7_SFT" ] && [ -d "$R4_HF" ]; then
+    TAG=r9
+elif [ -z "${TAG:-}" ] && [ -d "$R7_SFT" ]; then
     TAG=r8
 elif [ -z "${TAG:-}" ] && [ -d "$R6_HF" ] && [ -d "$R4_HF" ]; then
     TAG=r7
@@ -100,12 +108,12 @@ elif [ -z "${TAG:-}" ] && [ -f "$PREV_BIN" ] && [ -d "$PREV_HF" ]; then
     TAG=r2
 fi
 TAG=${TAG:-r1}
-if [ "$TAG" = r3 ] || [ "$TAG" = r4 ] || [ "$TAG" = r5 ] || [ "$TAG" = r6 ] || [ "$TAG" = r7 ] || [ "$TAG" = r8 ]; then
+if [ "$TAG" = r3 ] || [ "$TAG" = r4 ] || [ "$TAG" = r5 ] || [ "$TAG" = r6 ] || [ "$TAG" = r7 ] || [ "$TAG" = r8 ] || [ "$TAG" = r9 ]; then
     WHICH=${WHICH:-0.6b}
 else
     WHICH=${WHICH:-both}
 fi
-if [ "$TAG" = r5 ] || [ "$TAG" = r6 ] || [ "$TAG" = r7 ] || [ "$TAG" = r8 ]; then
+if [ "$TAG" = r5 ] || [ "$TAG" = r6 ] || [ "$TAG" = r7 ] || [ "$TAG" = r8 ] || [ "$TAG" = r9 ]; then
     if [ "$WHICH" != 0.6b ]; then
         echo "round $TAG trains the 0.6B checkpoint only" >&2
         exit 1
@@ -124,6 +132,21 @@ if [ "$TAG" = r1 ]; then
     EVAL_TOKENS=${EVAL_TOKENS:-160}
     MIN_OPT=${MIN_OPT:-0}
     SAMPLE_BIN=
+elif [ "$TAG" = r9 ]; then
+    if [ ! -d "$R4_HF" ]; then
+        echo "round 9 needs $R4_HF, the round-4 SFT checkpoint" >&2
+        exit 1
+    fi
+    DATA=$OUT/sft-r9.jsonl
+    SFT_OUT=$OUT/qwen3-0.6b-r9-sft
+    SFT_GGUF=$OUT/qwen3-0.6b-r9-sft-q8.gguf
+    SFT_BIN=$OUT/qwen3-0.6b-r9-sft.bin
+    GRPO_OUT=$OUT/qwen3-0.6b-r9
+    GGUF_OUT=$OUT/qwen3-0.6b-r9-q8.gguf
+    BIN_OUT=$OUT/qwen3-0.6b-r9.bin
+    REPORT=$OUT/holdout-r9.json
+    TRAIN_BASE=$R4_HF
+    CKPT=$OUT/qwen3-0.6b-r9-ckpt
 elif [ "$TAG" = r8 ]; then
     if [ ! -d "$R7_SFT" ]; then
         echo "round 8 needs $R7_SFT, the round-7 SFT checkpoint" >&2
@@ -246,6 +269,12 @@ fi
 
 if [ "$TAG" = r1 ]; then
     python3 scripts/flywheel.py --out "$DATA"
+elif [ "$TAG" = r9 ]; then
+    python3 scripts/flywheel.py --out "$DATA" \
+        --max-mutations 16 \
+        --loop-copies 1 \
+        --seed 1 \
+        --run-timeout 180
 elif [ "$TAG" = r8 ]; then
     if [ ! -f "$DATA" ]; then
         python3 scripts/flywheel.py --out "$DATA" \
@@ -296,7 +325,72 @@ train_eval() {
     echo "holdout report: $report"
 }
 
-if [ "$TAG" = r8 ]; then
+if [ "$TAG" = r9 ]; then
+    if [ ! -f "$CKPT/grpo_step.json" ]; then
+        uv run --project training python training/train_sft.py \
+            --base "$TRAIN_BASE" \
+            --data "$DATA" \
+            --out "$SFT_OUT" \
+            --epochs 2 \
+            --lr 2e-5 \
+            --max-len 4096 \
+            --min-opt-steps 0
+    else
+        echo "resuming GRPO; leaving $SFT_OUT"
+    fi
+    resume=
+    if [ -f "$CKPT/grpo_step.json" ]; then
+        resume="--resume $CKPT"
+    fi
+    set +e
+    # shellcheck disable=SC2086
+    uv run --project training python training/grpo.py \
+        --base "$SFT_OUT" \
+        --ref "$SFT_OUT" \
+        --data "$DATA" \
+        --out "$GRPO_OUT" \
+        --dump "$OUT/grpo-samples-r9.jsonl" \
+        --steps 32 \
+        --group 8 \
+        --prompts 2 \
+        --temperature 1.0 \
+        --lr 1e-6 \
+        --kl 0.05 \
+        --game-tokens 1024 \
+        --rect-steps 8 \
+        --rect-tokens 192 \
+        --resample 3 \
+        --seed 1 \
+        --min-assemble 0.5 \
+        --ckpt "$CKPT" \
+        --ckpt-every 4 \
+        $resume
+    grpo_status=$?
+    set -e
+    if [ "$grpo_status" -eq 3 ] || [ "$grpo_status" -eq 2 ]; then
+        echo "no grpo weights. scoring $SFT_OUT" >&2
+        uv run --project training python training/export_q8.py \
+            --hf "$SFT_OUT" --out "$SFT_GGUF" --vocab hf
+        python3 tools/pack_model.py "$SFT_GGUF" "$SFT_BIN"
+        python3 scripts/eval_holdout.py --model-bin "$SFT_BIN" \
+            --out "$OUT/holdout-r9-sft.json" \
+            --tokens 160 --game-tokens 3072 \
+            --task-timeout 300 --send-timeout 30 \
+            --corpus "$DATA"
+        exit "$grpo_status"
+    fi
+    if [ "$grpo_status" -ne 0 ]; then
+        exit "$grpo_status"
+    fi
+    uv run --project training python training/export_q8.py \
+        --hf "$GRPO_OUT" --out "$GGUF_OUT" --vocab hf
+    python3 tools/pack_model.py "$GGUF_OUT" "$BIN_OUT"
+    python3 scripts/eval_holdout.py --model-bin "$BIN_OUT" --out "$REPORT" \
+        --tokens 160 --game-tokens 3072 \
+        --task-timeout 300 --send-timeout 30 \
+        --corpus "$DATA"
+    echo "holdout report: $REPORT"
+elif [ "$TAG" = r8 ]; then
     if [ ! -f "$CKPT/grpo_step.json" ]; then
         if [ ! -f "$SFT_BIN" ]; then
             uv run --project training python training/export_q8.py \

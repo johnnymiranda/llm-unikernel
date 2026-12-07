@@ -494,3 +494,59 @@ python3 scripts/eval_holdout.py \
 
 If GRPO exits 3, the corrected SFT report is already `training/out/holdout-r8-sft.json`. Resume passes `--resume training/out/qwen3-0.6b-r8-ckpt` and skips that re-score. `scripts/gpu_train.sh` selects round 8 once `training/out/qwen3-0.6b-r7-sft/` exists. `TAG=r7` still runs round 7. Rebuild `training/out/sft-r7.jsonl` with the round-7 flywheel command only when that file is missing.
 
+Measured from that run. No GRPO checkpoint was written. The re-scored round-7 SFT matches the round-7 holdout: assemble 2/5, run 2/5, smoke 2/5, patch 2/2, cap hits 2/7. Both rectangles pass smoke. `pong-a` leaves `wide` undefined, `pong-b` hits the cap with a duplicate label, and `flappy-a` hits the cap on a bad number. The assemble gate was 16/16, every sample scoring 4, and those 16 samples were 2 listings, both copied from `sft-r7.jsonl`. Rectangle step 1 then scored 0 on all 64 samples. Each one hit the 128-token cap on the two-block listing, including the one-block prompt, and that listing is 131 tokens, so it is cut before `halt_guest`. Temperature 1.0 produced no variance, and the run exited 2.
+
+## Round 9
+
+Stay on the 0.6B checkpoint. A larger model on the round-7 recipe would memorize the same set. SFT again from `training/out/qwen3-0.6b-r4`, not from the round-7 SFT checkpoint. That run was 4 epochs of eight identical copies and the loss ended at 0.0009. Round 9 writes each variant once (`--loop-copies 1 --max-mutations 16`) and trains for 2 epochs at learning rate 2e-5, about 14 optimizer steps. The KL reference is this new checkpoint, `training/out/qwen3-0.6b-r9-sft`.
+
+Rectangle steps use 192 tokens, so a still picture of the two-block length can reach `halt_guest`. A step whose rewards are all 0 is counted and skipped. The run saves weights only when an update happened. Before any update, the loop samples must assemble at least half the time, and at least one assembled sample must not be a training listing. Otherwise the script packs the new SFT checkpoint into `training/out/holdout-r9-sft.json` and exits. The other GRPO settings match round 8: 32 steps, group 8, 2 prompts, temperature 1.0, learning rate 1e-6, KL 0.05, rectangles for steps 1-8, then loops at 1024, checkpoint every 4 steps. Holdout generation stays at 3072.
+
+Promote when a holdout game passes `smoke_ok`, both rectangles pass smoke, and `assemble_ok` and `run_ok` are at least 4/5.
+
+```sh
+make iso
+make build/host/asmc build/host/llm_host
+python3 scripts/flywheel.py --out training/out/sft-r9.jsonl \
+    --max-mutations 16 --loop-copies 1 --seed 1 --run-timeout 180
+( cd training && uv sync )
+uv run --project training python training/train_sft.py \
+    --base training/out/qwen3-0.6b-r4 \
+    --data training/out/sft-r9.jsonl \
+    --out training/out/qwen3-0.6b-r9-sft \
+    --epochs 2 --lr 2e-5 --max-len 4096 --min-opt-steps 0
+uv run --project training python training/grpo.py \
+    --base training/out/qwen3-0.6b-r9-sft \
+    --ref training/out/qwen3-0.6b-r9-sft \
+    --data training/out/sft-r9.jsonl \
+    --out training/out/qwen3-0.6b-r9 \
+    --dump training/out/grpo-samples-r9.jsonl \
+    --steps 32 \
+    --group 8 \
+    --prompts 2 \
+    --temperature 1.0 \
+    --lr 1e-6 \
+    --kl 0.05 \
+    --game-tokens 1024 \
+    --rect-steps 8 \
+    --rect-tokens 192 \
+    --resample 3 \
+    --seed 1 \
+    --min-assemble 0.5 \
+    --ckpt training/out/qwen3-0.6b-r9-ckpt \
+    --ckpt-every 4
+uv run --project training python training/export_q8.py \
+    --hf training/out/qwen3-0.6b-r9 \
+    --out training/out/qwen3-0.6b-r9-q8.gguf --vocab hf
+python3 tools/pack_model.py \
+    training/out/qwen3-0.6b-r9-q8.gguf training/out/qwen3-0.6b-r9.bin
+python3 scripts/eval_holdout.py \
+    --model-bin training/out/qwen3-0.6b-r9.bin \
+    --out training/out/holdout-r9.json \
+    --tokens 160 --game-tokens 3072 \
+    --task-timeout 300 --send-timeout 30 \
+    --corpus training/out/sft-r9.jsonl
+```
+
+If GRPO exits 2 or 3, pack `training/out/qwen3-0.6b-r9-sft` and score it into `training/out/holdout-r9-sft.json`. Resume passes `--resume training/out/qwen3-0.6b-r9-ckpt` and skips the gate. `scripts/gpu_train.sh` selects round 9 once `training/out/qwen3-0.6b-r7-sft/` and `training/out/qwen3-0.6b-r4/` both exist. `TAG=r8` still runs round 8.
+

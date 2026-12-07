@@ -8,10 +8,12 @@ only after a `call fillrect` or `call putpixel`, and that score is at least
 1, so it beats any incomplete listing. A drawing program then scores 1 plus
 smoke progress, 2 plus progress when it also jumps back to `frame`, and 4
 when `smoke_ok` is true. `--min-assemble` samples the loop prompts before
-any update and stops when too few assemble.
+any update and stops when too few assemble. It also stops when every
+assembled sample is a training listing.
 
-A batch whose every reward is 0 is written out and the run stops before
-any update. A flat step is redrawn up to `--resample` times and then
+A batch whose every reward is 0 is written out, counted, and skipped.
+The run stops after the last step without saving weights when nothing
+was updated. A flat step is redrawn up to `--resample` times and then
 counted. `--ckpt-every` writes a rolling checkpoint so a stopped run
 resumes with `--resume`.
 
@@ -201,6 +203,32 @@ def assemble_rate(flags):
     if not flags:
         return 0.0
     return sum(1 for flag in flags if flag) / len(flags)
+
+
+def norm_listing(src):
+    """Listing identity, ignoring trailing space and a final newline."""
+    return "\n".join(line.rstrip() for line in (src or "").strip().splitlines())
+
+
+def corpus_listings(rows):
+    """Training programs. Repairs and model samples are not programs."""
+    found = set()
+    for row in rows or []:
+        if row.get("kind") != "program" or row.get("source") == "sample":
+            continue
+        text = norm_listing(row.get("program") or "")
+        if text:
+            found.add(text)
+    return found
+
+
+def all_training_copies(listings, known):
+    """True when every listing is one of `known`. An empty draw is false."""
+    norms = [norm_listing(item) for item in listings]
+    norms = [item for item in norms if item]
+    if not norms:
+        return False
+    return all(item in known for item in norms)
 
 
 def batch_is_zero(rewards):
@@ -598,9 +626,15 @@ def run(a):
             rate = assemble_rate(flags)
             dump_samples(a.dump, flat, append=False)
             gate_ran = True
-            print(f"grpo assemble gate {rate:.2f} want {a.min_assemble}", flush=True)
+            assembled = [row["listing"] for row in flat if row["assemble_ok"]]
+            distinct = len({norm_listing(item) for item in assembled})
+            print(f"grpo assemble gate {rate:.2f} want {a.min_assemble} "
+                  f"distinct {distinct}", flush=True)
             if rate + 1e-9 < a.min_assemble:
                 print("grpo assemble gate failed; no update", flush=True)
+                return 3
+            if all_training_copies(assembled, corpus_listings(rows)):
+                print("grpo assemble gate memorized; no update", flush=True)
                 return 3
         for step in range(start, a.steps):
             if a.rect_steps > 0:
@@ -653,11 +687,9 @@ def run(a):
             print(f"grpo step {step + 1} attempts {attempts}", flush=True)
             dump_samples(a.dump, flat, append=step > 0 or gate_ran)
             if zero:
-                print(f"grpo batch scored 0. samples: {a.dump}", flush=True)
-                if a.ckpt and a.ckpt_every:
-                    _checkpoint(policy, tok, a.ckpt, step, updates)
-                return 2
-            if step_is_flat(rewards, a.group):
+                print(f"grpo step {step + 1} scored 0 after {attempts} draws; counting it",
+                      flush=True)
+            elif step_is_flat(rewards, a.group):
                 print(f"grpo step {step + 1} flat after {attempts} draws; counting it",
                       flush=True)
             else:
@@ -670,6 +702,9 @@ def run(a):
         if vm_holder[0] is not None:
             vm_holder[0].close()
     print(f"grpo updates {updates} of {a.steps}", flush=True)
+    if updates == 0:
+        print("grpo made no updates; weights not saved", flush=True)
+        return 2
     os.makedirs(a.out, exist_ok=True)
     policy = policy.to(dtype=torch.bfloat16)
     policy.save_pretrained(a.out, safe_serialization=True)
