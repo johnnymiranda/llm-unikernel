@@ -177,6 +177,84 @@ def game_error_rows():
     return rows
 
 
+def dialect_error_rows():
+    """One-line repairs for the dialect faults from the round-10 gate.
+
+    The broken line is what the assembler rejected. The repair is one
+    instruction in the dialect. `mov r13, 9` is the held-out divisor and
+    is not a target. Each repair text is unique.
+    """
+    reg16 = "register not in the dialect (64-, 32-, and 8-bit general registers only):"
+    size = "operand size is unknown; write byte, dword, or qword before '['"
+    regval = "register or keyword where a value was expected:"
+    abi = "ABI name can only be the target of call:"
+    faults = [
+        (4, "mov dx, 40", f"{reg16} 'dx'", "mov edx, 40", "reg16"),
+        (5, "mov DX, 18", f"{reg16} 'DX'", "mov edx, 18", "reg16"),
+        (6, "mov Dx, 7", f"{reg16} 'Dx'", "mov rdx, 7", "reg16"),
+        (7, "mov ax, 64", f"{reg16} 'ax'", "mov eax, 64", "reg16"),
+        (8, "mov bx, 12", f"{reg16} 'bx'", "mov ebx, 12", "reg16"),
+        (9, "mov cx, 90", f"{reg16} 'cx'", "mov ecx, 90", "reg16"),
+        (10, "mov si, 16", f"{reg16} 'si'", "mov esi, 16", "reg16"),
+        (11, "mov di, 24", f"{reg16} 'di'", "mov edi, 24", "reg16"),
+        (12, "mov r8w, 4", f"{reg16} 'r8w'", "mov r8d, 4", "reg16"),
+        (13, "mov r13w, 6", f"{reg16} 'r13w'", "mov r13d, 6", "reg16"),
+        (14, "add dx, 2", f"{reg16} 'dx'", "add edx, 2", "reg16"),
+        (15, "add word [span], 1", "16-bit operands are not in the dialect",
+         "add qword [span], 1", "reg16"),
+        (8, "mov [span], 4", size, "mov qword [span], 4", "size"),
+        (9, "mov [bat_y], 280", size, "mov qword [bat_y], 280", "size"),
+        (10, "add [dot_x], 6", size, "add qword [dot_x], 6", "size"),
+        (11, "sub [tile_y], 2", size, "sub qword [tile_y], 2", "size"),
+        (12, "cmp [pips], 1", size, "cmp qword [pips], 1", "size"),
+        (13, "inc [pips]", size, "inc qword [pips]", "size"),
+        (6, "mov rax, 3.5", "bad number", "mov rax, 3", "badnum"),
+        (7, "mov rax, 2.0", "bad number", "mov rax, 2", "badnum"),
+        (8, "mov rdi, 12px", "bad number", "mov rdi, 12", "badnum"),
+        (9, "mov rsi, 8.25", "bad number", "mov rsi, 8", "badnum"),
+        (10, "mov r8, 0xGG", "bad number", "mov r8, 0x101218", "badnum"),
+        (11, "mov rcx, 1e2", "bad number", "mov rcx, 100", "badnum"),
+        (20, "jmp quit", "unknown label 'quit'", "jmp frame", "nolabel"),
+        (21, "jmp field", "unknown label 'field'", "jmp frame_end", "nolabel"),
+        (14, "mov r8, field", "unknown label 'field'", "mov r8, 0x181410", "nolabel"),
+        (15, "mov rdx, [quit]", "unknown label 'quit'", "mov rbx, [span]", "nolabel"),
+        (16, "mov rax, quit", "unknown label 'quit'", "mov rax, 0", "nolabel"),
+        (9, "mov rax, 4+r13", f"{regval} 'r13'", "mov rax, r13", "regval"),
+        (10, "mov rdi, r13+8", f"{regval} 'r13'", "mov rdi, r13", "regval"),
+        (11, "add rsi, 2+r13", f"{regval} 'r13'", "add rsi, r13", "regval"),
+        (12, "mov qword [span], 1+r13", f"{regval} 'r13'", "mov qword [span], 1", "regval"),
+        (18, "mov [left], [right]", "mov cannot take two memory operands",
+         "mov rax, [right]", "twomem"),
+        (19, "mov [bat_y], [dot_y]", "mov cannot take two memory operands",
+         "mov rax, [dot_y]", "twomem"),
+        (22, "add [dot_x], [vx]", "two memory operands", "mov rax, [vx]", "twomem"),
+        (4, "mov rax, fb_width", f"{abi} 'fb_width'", "call fb_width", "abicall"),
+        (5, "mov rdx, fb_height", f"{abi} 'fb_height'", "call fb_height", "abicall"),
+    ]
+    rows = []
+    seen = set()
+    for line_no, broken, why, repair, kind in faults:
+        if repair in seen:
+            raise RuntimeError(f"duplicate dialect repair {repair}")
+        seen.add(repair)
+        prompt = (
+            "program did not assemble.\n"
+            f"line {line_no}: {broken}\n"
+            f"{why}\n"
+            f"emit a replacement for line {line_no}, nothing else."
+        )
+        rows.append({
+            "kind": "repair",
+            "prompt": prompt,
+            "repair": repair,
+            "source": "repair",
+            "seed": "dialect",
+            "mutation": kind,
+            "copies": 2,
+        })
+    return rows
+
+
 def mutants(name, text, per_seed):
     del name
     lines = text.split("\n")

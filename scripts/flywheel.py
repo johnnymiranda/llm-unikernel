@@ -27,6 +27,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "training"))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
+import bulk  # noqa: E402
 import catalog  # noqa: E402
 import dialect  # noqa: E402
 import holdout  # noqa: E402
@@ -401,7 +402,10 @@ def main():
     mutants = []
     for prog in programs:
         mutants.extend(mutate(prog, rng, a.max_mutations))
-    candidates = programs + mutants
+    # Generated games are already a grid of speeds, colors, and keys.
+    # Mutating them again would repeat the same listing under a new color.
+    generated = bulk.programs()
+    candidates = programs + mutants + generated
 
     kept = []
     asm_fail = 0
@@ -514,6 +518,7 @@ def main():
         with open(os.path.join(ROOT, spec["path"])) as f:
             hygiene.extend(repair_pairs.hygiene_rows(spec["id"], f.read()))
     hygiene.extend(repair_pairs.game_error_rows())
+    hygiene.extend(repair_pairs.dialect_error_rows())
     if not a.no_qemu:
         raw_repairs = repair_records()
         repairs_fixed = len(raw_repairs)
@@ -531,6 +536,7 @@ def main():
             f.write(json.dumps(rec) + "\n")
     summary = {
         "seeds": len(programs),
+        "generated": len(generated),
         "mutations": len(mutants),
         "assemble_fail": asm_fail,
         "label_dropped": label_dropped,
