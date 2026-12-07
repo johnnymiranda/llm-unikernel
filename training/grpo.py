@@ -135,6 +135,32 @@ _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _LABEL = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*:")
 
 
+_CHAR = re.compile(r"'([^']*)'")
+
+
+def char_validity(listing):
+    """Share of character constants that are one byte. None scores 1.
+
+    `'a'` is valid. `'up'`, an empty pair, and a double quote are not.
+    The assembler rejects those as a bad character constant.
+    """
+    flags = []
+    for raw in (listing or "").splitlines():
+        code = raw.split(";", 1)[0]
+        if '"' in code:
+            flags.append(False)
+        for match in _CHAR.finditer(code):
+            flags.append(len(match.group(1)) == 1)
+    if not flags:
+        return 1.0
+    return sum(1 for ok in flags if ok) / len(flags)
+
+
+def form_score(listing):
+    """Label coverage and character constants, each half of the pre-assemble score."""
+    return 0.5 * name_coverage(listing) + 0.5 * char_validity(listing)
+
+
 def name_coverage(listing):
     """Share of referenced names that a label or an equ defines.
 
@@ -170,33 +196,97 @@ def name_coverage(listing):
     return sum(1 for name in used if name in defined) / len(used)
 
 
-def shaped_reward(stop, assemble_ok, back_edge, smoke, listing="", progress=0.0):
+def shaped_reward(stop, assemble_ok, back_edge, smoke, listing="", progress=0.0,
+                  motion=None, motion_gain=0.0):
     """Assemble pays only after a draw. An incomplete stop scores at most 0.5.
 
     `smoke` is True, False, or None when the prompt has no judge. None does
-    not add the smoke point: a bounce can jump back to `frame` with no ball
-    for the rally judge to watch. `progress` is 0..1 from that judge.
-    `back_edge` is the assembled back-edge; the listing text is used when
-    it is non-empty.
+    not add the smoke point. `progress` is 0..1 from that judge.
+    `motion` is True when a later frame differs, False when a loop was
+    measured and the picture stayed still, and None when it was not measured.
+    A still loop scores below a moving one, and both stay below smoke.
     """
     jumped = has_back_edge(listing) if listing else bool(back_edge)
     painted = draws(listing)
     gained = clip01(progress)
-    # A cap scores 0, including one that draws. Fewer duplicate labels is
-    # not a goal. A stopped halt scores 0 too, so the stub does not beat a cap.
+    # A cap scores 0, including one that draws. A stopped halt scores 0 too.
     if stop not in ("im_end", "eot"):
         return 0.0
     if not painted and not jumped:
         return 0.0
     if not assemble_ok:
-        return 0.5 * name_coverage(listing)
+        return 0.5 * form_score(listing)
     if not painted:
         return 0.5
     if smoke is True:
         return 4.0
+    if jumped and motion is True:
+        return 2.5 + 0.5 * clip01(motion_gain)
+    if jumped and motion is False:
+        return 1.25
     if jumped:
         return 2.0 + gained
     return 1.0 + gained
+
+
+def pixel_delta(shot0, shot1):
+    """Pixels that differ between two screendumps. None if the sizes disagree."""
+    if not shot0 or not shot1:
+        return None
+    w0, h0, raw0 = shot0
+    w1, h1, raw1 = shot1
+    if w0 != w1 or h0 != h1 or len(raw0) != len(raw1) or len(raw0) < 3:
+        return None
+    a = memoryview(raw0)
+    b = memoryview(raw1)
+    changed = 0
+    for i in range(0, len(a) - 2, 3):
+        if a[i] != b[i] or a[i + 1] != b[i + 1] or a[i + 2] != b[i + 2]:
+            changed += 1
+    return changed
+
+
+# A moved block of a few hundred pixels. A full-screen clear is far above this.
+MOTION_PIXELS = 200
+
+
+def measure_motion(vm, listing):
+    """Whether the picture changes while the guest is still in the frame loop.
+
+    A program that halts before a second frame is not motion: the shell
+    redraws the top of the screen after exit. Returns (moved, gain).
+    `moved` is None when the dumps could not be compared.
+    """
+    loaded = vm.load(listing)
+    if "loaded" not in loaded:
+        return None, 0.0
+    vm.start_run()
+    pending = vm.pump(0.2)
+    if b"guest-exit" in pending or (b"asm " in pending and b"guest-exit" not in pending):
+        vm.release(pending)
+        return False, 0.0
+    try:
+        shot0 = vm.screendump()
+    except (OSError, TimeoutError, EOFError):
+        vm.release(pending)
+        return None, 0.0
+    pending += vm.pump(0.35)
+    if b"guest-exit" in pending or b"llm-unikernel> " in pending:
+        vm.release(pending)
+        return False, 0.0
+    try:
+        shot1 = vm.screendump()
+    except (OSError, TimeoutError, EOFError):
+        vm.release(pending)
+        return None, 0.0
+    if b"guest-exit" not in pending and b"llm-unikernel> " not in pending:
+        vm.sendkey("esc")
+        pending += vm.pump(1.0)
+    vm.release(pending)
+    delta = pixel_delta(shot0, shot1)
+    if delta is None:
+        return None, 0.0
+    return delta >= MOTION_PIXELS, clip01(delta / 4000.0)
 
 
 def assemble_rate(flags):
@@ -344,10 +434,17 @@ def weighted_sample(pairs, n, rng):
 
 
 def prompts_for_phase(rows, phase, n, rng):
-    """One row per prompt. Copies do not multiply the weight."""
+    """One row per prompt. Copies do not multiply the weight.
+
+    When the phase has held-back rows, those are the only prompts. The
+    supervised fit never saw them, so a group is not eight copies of one
+    memorized listing.
+    """
     pool = {}
-    for row in rows:
-        if row_phase(row) != phase:
+    phase_rows = [row for row in rows if row_phase(row) == phase]
+    use_val = any(row.get("split") == "val" for row in phase_rows)
+    for row in phase_rows:
+        if use_val and row.get("split") != "val":
             continue
         prompt = row.get("prompt")
         if not prompt or prompt in pool:
@@ -387,24 +484,32 @@ def score_listing(listing, stop, parent, vm):
     back = has_back_edge(listing) if assemble_ok else False
     smoke = None
     progress = 0.0
+    motion = None
+    motion_gain = 0.0
+    kind = (parent or {}).get("kind") or ""
+    # Rectangles are a still picture. Motion is for a frame loop.
+    if assemble_ok and back and draws(listing) and vm is not None and kind != "rect":
+        motion, motion_gain = measure_motion(vm, listing)
     spec = smoke_spec((parent or {}).get("spec"))
     # A rectangle has no jmp frame. Score its pixels once it draws.
     if smoke_ready(assemble_ok, listing, spec) and vm is not None:
         prog = {
             "source": listing,
-            "kind": (parent or {}).get("kind") or "loop",
+            "kind": kind or "loop",
             "spec": spec,
         }
         live = flywheel.smoke_report(vm, prog)
         if live is not None:
             smoke = bool(live.get("smoke_ok"))
             progress = live.get("progress") or 0.0
-    reward = shaped_reward(stop, assemble_ok, back, smoke, listing or "", progress)
+    reward = shaped_reward(
+        stop, assemble_ok, back, smoke, listing or "", progress, motion, motion_gain)
     return {
         "assemble_ok": assemble_ok,
         "back_edge": back,
         "smoke_ok": smoke,
         "progress": progress,
+        "motion": motion,
         "reward": reward,
     }
 
@@ -644,12 +749,13 @@ def run(a):
                         "back_edge": scored["back_edge"],
                         "smoke_ok": scored["smoke_ok"],
                         "progress": scored["progress"],
+                        "motion": scored["motion"],
                         "step": -1,
                         "phase": "gate",
                         "tokens": a.game_tokens,
                     })
                     print(f"gate assemble {scored['assemble_ok']} stop {stop} "
-                          f"reward {scored['reward']}", flush=True)
+                          f"reward {scored['reward']} motion {scored['motion']}", flush=True)
             rate = assemble_rate(flags)
             dump_samples(a.dump, flat, append=False)
             gate_ran = True
@@ -697,6 +803,7 @@ def run(a):
                             "back_edge": scored["back_edge"],
                             "smoke_ok": scored["smoke_ok"],
                             "progress": scored["progress"],
+                            "motion": scored["motion"],
                             "step": step,
                             "phase": phase,
                             "tokens": budget,
@@ -707,7 +814,7 @@ def run(a):
                         })
                         print(f"sample reward {scored['reward']} stop {stop} "
                               f"assemble {scored['assemble_ok']} back {scored['back_edge']} "
-                              f"smoke {scored['smoke_ok']}", flush=True)
+                              f"smoke {scored['smoke_ok']} motion {scored['motion']}", flush=True)
                 return samples, rewards, flat
 
             samples, rewards, flat, attempts, zero = collect_step(draw, a.group, a.resample)

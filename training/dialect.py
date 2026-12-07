@@ -25,6 +25,8 @@ PREFIX = (
     "sprite_x, sprite_y, and sprite_rgb take an index. "
     "Use rax through r15, their 32-bit halves, and their low bytes. "
     "No 16-bit registers, no rip, no privileged opcodes. "
+    "A character constant is one byte between single quotes. "
+    "Define every label before a jump uses it. "
     "Colors are 0xRRGGBB. A game calls vsync once per frame. "
     "A game jumps back to its frame label. "
     "The reply ends after the data section. "
