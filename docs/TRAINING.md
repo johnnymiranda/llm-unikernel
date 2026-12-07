@@ -420,3 +420,77 @@ python3 scripts/eval_holdout.py \
 
 If GRPO prints `grpo assemble gate failed`, pack `training/out/qwen3-0.6b-r7-sft` and score that bin into `training/out/holdout-r7-sft.json`. Resume passes `--resume training/out/qwen3-0.6b-r7-ckpt` and skips the gate. `scripts/gpu_train.sh` runs this once `training/out/qwen3-0.6b-r6/` exists, and it reruns SFT only when that checkpoint sidecar is absent. `TAG=r6` still runs round 6.
 
+Measured from that run. The checkpoint is not promoted. The flywheel wrote 98 records, 89 of them programs, with no cap hits. SFT ran 4 epochs and 49 optimizer steps, and the loss ended at 0.0009. The GRPO gate assembled 0 of 16 samples. All 16 stopped on `im_end` and scored 0.75, so the run exited 3 with no update. The holdout below is that SFT checkpoint.
+
+| Metric | Round 4 SFT | Round 5 | Round 6 | Round 7 SFT |
+| --- | --- | --- | --- | --- |
+| `assemble_ok` | 3/5 | 4/5 | 3/5 | 2/5 |
+| `run_ok` | 3/5 | 4/5 | 3/5 | 2/5 |
+| `smoke_ok` | 2/5 | 1/5 | 2/5 | 2/5 |
+| `patch_at_1` | 1/2 | 1/2 | 1/2 | 2/2 |
+| `cap_hits` | 2/7 | 0/7 | 2/7 | 2/7 |
+
+Both rectangles pass smoke. No game does. SFT emits closed loops, and both repairs are fixed. Every gate sample failed with `unknown label 'FIELD'` or `unknown label 'BIRD_W'`. The training programs write those `equ` lines before `start:`, and `extract_listing` was dropping that header before the assembler, the reward, and the holdout ever saw it.
+
+Keeping the header does not make the holdout games assemble. `pong-a` stops with the data label `wide` undefined. `pong-b` hits the cap with `mark_row` defined twice. `flappy-a` hits the cap on `mov qword [bpf], 3.5`.
+
+## Round 8
+
+Do not SFT again. The round-7 SFT checkpoint already emits closed loops and the `equ` header. GRPO continues from `training/out/qwen3-0.6b-r7-sft` on `training/out/sft-r7.jsonl`. The KL reference is that same directory.
+
+Re-score that checkpoint first. The round-7 holdout was measured with the header stripped. The corrected report is `training/out/holdout-r8-sft.json`.
+
+A cap still scores 0, and a stopped halt still scores 0. A stopped listing that draws or jumps but does not assemble scores `0.5 * name coverage`. Coverage is the fraction of referenced names that are defined as a label or an `equ`, so a missing `wide:` or `FIELD equ` scores below a listing that defines them. The score is at most 0.5, and an assembled draw scores at least 1. The GRPO flags otherwise match round 7, including the 0.5 assemble gate, 1024-token loop steps, and a checkpoint every 4 steps at `training/out/qwen3-0.6b-r8-ckpt`. Holdout generation stays at 3072.
+
+Promote when a holdout game passes `smoke_ok`, both rectangles pass smoke, and `assemble_ok` and `run_ok` are at least 4/5.
+
+```sh
+make iso
+make build/host/asmc build/host/llm_host
+( cd training && uv sync )
+uv run --project training python training/export_q8.py \
+    --hf training/out/qwen3-0.6b-r7-sft \
+    --out training/out/qwen3-0.6b-r7-sft-q8.gguf --vocab hf
+python3 tools/pack_model.py \
+    training/out/qwen3-0.6b-r7-sft-q8.gguf training/out/qwen3-0.6b-r7-sft.bin
+python3 scripts/eval_holdout.py \
+    --model-bin training/out/qwen3-0.6b-r7-sft.bin \
+    --out training/out/holdout-r8-sft.json \
+    --tokens 160 --game-tokens 3072 \
+    --task-timeout 300 --send-timeout 30 \
+    --corpus training/out/sft-r7.jsonl
+uv run --project training python training/grpo.py \
+    --base training/out/qwen3-0.6b-r7-sft \
+    --ref training/out/qwen3-0.6b-r7-sft \
+    --data training/out/sft-r7.jsonl \
+    --out training/out/qwen3-0.6b-r8 \
+    --dump training/out/grpo-samples-r8.jsonl \
+    --steps 32 \
+    --group 8 \
+    --prompts 2 \
+    --temperature 1.0 \
+    --lr 1e-6 \
+    --kl 0.05 \
+    --game-tokens 1024 \
+    --rect-steps 8 \
+    --rect-tokens 128 \
+    --resample 3 \
+    --seed 1 \
+    --min-assemble 0.5 \
+    --ckpt training/out/qwen3-0.6b-r8-ckpt \
+    --ckpt-every 4
+uv run --project training python training/export_q8.py \
+    --hf training/out/qwen3-0.6b-r8 \
+    --out training/out/qwen3-0.6b-r8-q8.gguf --vocab hf
+python3 tools/pack_model.py \
+    training/out/qwen3-0.6b-r8-q8.gguf training/out/qwen3-0.6b-r8.bin
+python3 scripts/eval_holdout.py \
+    --model-bin training/out/qwen3-0.6b-r8.bin \
+    --out training/out/holdout-r8.json \
+    --tokens 160 --game-tokens 3072 \
+    --task-timeout 300 --send-timeout 30 \
+    --corpus training/out/sft-r7.jsonl
+```
+
+If GRPO exits 3, the corrected SFT report is already `training/out/holdout-r8-sft.json`. Resume passes `--resume training/out/qwen3-0.6b-r8-ckpt` and skips that re-score. `scripts/gpu_train.sh` selects round 8 once `training/out/qwen3-0.6b-r7-sft/` exists. `TAG=r7` still runs round 7. Rebuild `training/out/sft-r7.jsonl` with the round-7 flywheel command only when that file is missing.
+

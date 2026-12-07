@@ -33,10 +33,23 @@ PREFIX = (
 )
 
 WORD = re.compile(r"[A-Za-z0-9_]+")
+EQU_LINE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\s+equ\b", re.I)
+
+
+def _header_line(line):
+    """A constant, a comment, or a blank line that may sit before `start:`."""
+    s = line.strip()
+    if not s or s.startswith(";"):
+        return True
+    return EQU_LINE.match(s.split(";", 1)[0].strip()) is not None
 
 
 def extract_listing(text):
-    """Pull an assembly listing out of a model reply. None if there is no start label."""
+    """Pull an assembly listing out of a model reply. None if there is no start label.
+
+    Constants are written before `start:`. Those lines, and comment lines
+    among them, stay in the listing. Prose before that header is dropped.
+    """
     if not text:
         return None
     lines = []
@@ -54,8 +67,11 @@ def extract_listing(text):
             break
     if start is None:
         return None
+    begin = start
+    while begin > 0 and _header_line(lines[begin - 1]):
+        begin -= 1
     body = []
-    for line in lines[start:]:
+    for line in lines[begin:]:
         s = line.strip().lower()
         if s.startswith("prefill ") or s.startswith("prompt "):
             break
