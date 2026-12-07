@@ -117,8 +117,63 @@ def hygiene_rows(name, text):
             "source": "repair",
             "seed": name,
             "mutation": "divzero",
+            "copies": 4,
         })
         break
+    return rows
+
+
+def game_error_rows():
+    """One-line repairs for the assemble faults holdout games keep hitting.
+
+    Each repair text is unique. `mov r13, 9` is the held-out divisor and
+    is not a target. `wide` is the screen slot in the older seeds; the
+    replacement names a label that the listing defined.
+    """
+    faults = [
+        (4, "mov 40, rax", "cannot move into an immediate", "mov rax, 40", "immov"),
+        (6, "mov 12, rdi", "cannot move into an immediate", "mov rdi, 12", "immov"),
+        (8, "mov [span], rax",
+         "operand size is unknown; write byte, dword, or qword before '['",
+         "mov qword [span], rax", "size"),
+        (9, "add [ball_y], rax",
+         "operand size is unknown; write byte, dword, or qword before '['",
+         "add qword [ball_y], rax", "size"),
+        (11, "call fillrect, rax", "too many operands", "call fillrect", "calln"),
+        (12, "call getkey, rdi", "too many operands", "call getkey", "calln"),
+        (7, "mov rax, [missing]", "unknown label 'missing'", "mov rax, [span]", "nolabel"),
+        (14, "mov rdx, [wide]", "unknown label 'wide'", "mov rdx, [span]", "nolabel"),
+        (4, "div r13", "the divisor is zero, or the quotient does not fit.",
+         "mov r13, 3", "divzero"),
+        (5, "div r13", "the divisor is zero, or the quotient does not fit.",
+         "mov r13, 11", "divzero"),
+    ]
+    rows = []
+    for line_no, broken, why, repair, kind in faults:
+        if kind == "divzero":
+            prompt = (
+                "program failed.\n"
+                f"line {line_no}: {broken}\n"
+                "vector DE\n"
+                f"{why}\n"
+                f"emit a replacement for line {line_no}, nothing else."
+            )
+        else:
+            prompt = (
+                "program did not assemble.\n"
+                f"line {line_no}: {broken}\n"
+                f"{why}\n"
+                f"emit a replacement for line {line_no}, nothing else."
+            )
+        rows.append({
+            "kind": "repair",
+            "prompt": prompt,
+            "repair": repair,
+            "source": "repair",
+            "seed": "game",
+            "mutation": kind,
+            "copies": 3,
+        })
     return rows
 
 

@@ -513,13 +513,17 @@ def main():
             continue
         with open(os.path.join(ROOT, spec["path"])) as f:
             hygiene.extend(repair_pairs.hygiene_rows(spec["id"], f.read()))
+    hygiene.extend(repair_pairs.game_error_rows())
     if not a.no_qemu:
         raw_repairs = repair_records()
         repairs_fixed = len(raw_repairs)
         repairs = unique_repairs(raw_repairs + hygiene)
     else:
         repairs = unique_repairs(hygiene)
-    records.extend(repairs)
+    for rec in repairs:
+        copies = max(1, int(rec.get("copies") or 1))
+        body = {key: value for key, value in rec.items() if key != "copies"}
+        records.extend(body for _ in range(copies))
 
     report = dialect.leak_report(holdout.leak_texts(), corpus_parts(records))
     with open(a.out, "w") as f:

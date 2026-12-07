@@ -163,6 +163,10 @@ def test_extract():
     if (got is None or "Here is" in got or not got.startswith("; constants\nFIELD equ 0x181410\n")
             or "start:" not in got or "wide: dq 0" not in got):
         fail(f"equ header was dropped: {got!r}")
+    stored = "Note.\nspan: dq 0\nball_x: dq 0\nstart:\n    mov rax, [span]\n"
+    got = dialect.extract_listing(stored)
+    if got is None or not got.startswith("span: dq 0\n") or "Note." in got or "ball_x: dq 0" not in got:
+        fail(f"storage header was dropped: {got!r}")
     line = dialect.extract_repair_line("12: mov rax, 19\n")
     if line != "mov rax, 19":
         fail(f"extract_repair_line: {line!r}")
@@ -576,6 +580,37 @@ def test_flywheel_no_qemu_leak():
     print("flywheel --no-qemu ok")
 
 
+def test_round10_coverage():
+    tap = open(os.path.join(ROOT, "training/seeds/tap.s")).read().splitlines()
+    if tap.index("wide: dq 0") > tap.index("start:"):
+        fail("wide is still defined after start")
+    for name in ("slide.s", "drop.s"):
+        text = open(os.path.join(ROOT, "training/seeds", name)).read()
+        if text.find(": dq ") > text.find("\nstart:"):
+            fail(f"{name} stores its data after start")
+        r = subprocess.run([os.path.join(ROOT, "build/host/asmc"), "--scan",
+                            os.path.join(ROOT, "training/seeds", name)],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            fail(f"{name} did not assemble\n{r.stderr}")
+    rows = repair_pairs.game_error_rows()
+    kinds = {row["mutation"] for row in rows}
+    if kinds != {"immov", "size", "calln", "nolabel", "divzero"}:
+        fail(f"game repairs: {kinds}")
+    blob = "\n".join(row["repair"] for row in rows)
+    if "mov r13, 9" in blob or "wide: dq" in blob:
+        fail("a game repair collided with the holdout or restated wide")
+    prompts = []
+    for spec in catalog.SEEDS:
+        if spec["id"] in ("slide", "drop"):
+            prompts.extend(spec["prompts"])
+    prompts.extend(row["prompt"] for row in rows)
+    report = dialect.leak_report(holdout.leak_texts(), prompts)
+    if not report["clean"]:
+        fail(f"new coverage leaked: {report}")
+    print("round 10 coverage ok")
+
+
 def main():
     test_added_tokens_round_trip()
     test_key_mutations_not_starved()
@@ -593,6 +628,7 @@ def main():
     test_assemble_and_mutate()
     test_export_and_pack()
     test_flywheel_no_qemu_leak()
+    test_round10_coverage()
     print("pipeline tests ok")
 
 

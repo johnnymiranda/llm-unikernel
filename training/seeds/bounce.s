@@ -3,6 +3,13 @@ FIELD equ 0x181410
 DOT   equ 0x44AAFF
 SIDE  equ 16
 
+wide: dq 0
+tall: dq 0
+x: dq 0
+y: dq 0
+vx: dq 0
+vy: dq 0
+
 start:
     call fb_width
     mov [wide], rax
@@ -56,10 +63,3 @@ y_hi:
     call fillrect
     call vsync
     jmp frame
-
-wide: dq 0
-tall: dq 0
-x: dq 0
-y: dq 0
-vx: dq 0
-vy: dq 0
