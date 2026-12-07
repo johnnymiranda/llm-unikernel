@@ -176,6 +176,35 @@ SEEDS = [
         ],
         "spec": {"bird": 0xC0A030, "key": "c"},
     },
+    {
+        "id": "slide",
+        "path": "training/seeds/slide.s",
+        "kind": "loop",
+        "curriculum": True,
+        "copies": 1,
+        "weight": 4,
+        "prompts": [
+            "The left bat moves up on w and down on s. q leaves. Ball 0xF0A202 travels on a diagonal over field 0x101218, the bat is 0x7DCEA0, and a 0xE6E1D4 mark is drawn when the ball reaches the left side.",
+            "Diagonal ball, left bat, q quits. w raises the bat and s lowers it. Colors 0xF0A202, 0x7DCEA0, 0xE6E1D4, and field 0x101218.",
+        ],
+        "spec": {
+            "ball": 0xF0A202, "paddle": 0x7DCEA0, "score": 0xE6E1D4,
+            "up": "w", "down": "s", "quit": "q",
+        },
+    },
+    {
+        "id": "drop",
+        "path": "training/seeds/drop.s",
+        "kind": "halt",
+        "curriculum": True,
+        "copies": 1,
+        "weight": 4,
+        "prompts": [
+            "An 18 by 18 square of color 0x8040C0 falls. b sets its upward speed. A column of color 0x20C0A0 approaches from the right. Touching that column or the bottom edge stops the program.",
+            "Square 0x8040C0 drops until b lifts it. Column 0x20C0A0 comes from the right. A collision or the bottom edge halts.",
+        ],
+        "spec": {"bird": 0x8040C0, "key": "b"},
+    },
 ]
 
 # Colors the mutator may write. Held-out colors are not in this list.

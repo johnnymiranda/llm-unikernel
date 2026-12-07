@@ -550,3 +550,65 @@ python3 scripts/eval_holdout.py \
 
 If GRPO exits 2 or 3, pack `training/out/qwen3-0.6b-r9-sft` and score it into `training/out/holdout-r9-sft.json`. Resume passes `--resume training/out/qwen3-0.6b-r9-ckpt` and skips the gate. `scripts/gpu_train.sh` selects round 9 once `training/out/qwen3-0.6b-r7-sft/` and `training/out/qwen3-0.6b-r4/` both exist. `TAG=r8` still runs round 8.
 
+Measured from that run. GRPO exited 0 with 24 of 32 updates. It is not promoted. The holdout of the SFT checkpoint and of the GRPO checkpoint match: assemble 2/5, run 2/5, smoke 2/5, patch 1/2, cap hits 0/7. Both rectangles pass smoke. No game does. The fresh SFT was 56 records and lost the divide repair that round 7 had fixed.
+
+The assemble gate was 0.56, with 15 distinct listings and 1 training copy. Rectangle steps 1-8 were flat at reward 4, so they did not update. Loop steps 9-32 made every update. Mean reward climbed from 0.96 into the 3.3-3.75 range, and the last two steps smoked 15/16 and 14/16. Across the loop phase, 384 samples, 275 distinct, 10 training copies, 191 smokes. That gain stayed inside the training games.
+
+`wide` is the framebuffer-width slot. `tap.s`, `swing.s`, and `bounce.s` store `call fb_width` into `[wide]` and used to define `wide: dq 0` after the code. `rally.s` and `volley.s` use the same name and are not in the loss. The model copies the load and stops before the data block. Round 9's games failed that way: `pong-a` on the GRPO checkpoint was `cannot move into an immediate`, and `pong-b` and `flappy-a` were `unknown label 'wide'`.
+
+## Round 10
+
+Train Qwen3-1.7B on a wider set of short games, then GRPO from that SFT checkpoint. The 0.6B holdout has stayed at 2/5 to 4/5 assemble since round 4, and the round-9 loop reward did not move it. A 1.7B supervised run at context 4096 already filled the card (the measured peak in the round-2 note). Round 10 uses context 2048 for that SFT, and the GRPO reference is moved off the device before Adam and the backward pass. `WHICH=0.6b` is the same corpus, supervised from `training/out/qwen3-0.6b-r4` at context 4096, if the 1.7B step cannot allocate.
+
+Storage labels now sit before `start:`, and `extract_listing` keeps a `name: dq` line in that header. `slide.s` is a diagonal ball and a left bat. `drop.s` is a falling square lifted by `b`, with a column. Both use colors and keys that are already in the training palette. Repair rows cover a move into an immediate, a memory operand with no size, a call with an extra operand, an unknown label, and two more nonzero divisors. `mov r13, 9` stays out. The divide repairs are repeated so two epochs do not drop them. One row per variant, 2 epochs, learning rate 2e-5. The other GRPO settings match round 9, including 192-token rectangles and the assemble gate.
+
+The assembler keeps 112 records at these flags, 72 of them programs. The sandbox drops a variant that fails its judge. Two epochs of that set is 28 optimizer steps before any drop. The 1.7B supervised step measured about 12× the 0.6B step (1085 s against 89 s for 100 steps), so the supervised part is short. The 0.6B GRPO round took about two and a half hours. Budget most of a day for the 1.7B GRPO. `WHICH=0.6b` is one GRPO round.
+
+Promote when a holdout game passes `smoke_ok`, both rectangles pass smoke, and `assemble_ok` and `run_ok` are at least 4/5.
+
+```sh
+make iso
+make build/host/asmc build/host/llm_host
+python3 scripts/flywheel.py --out training/out/sft-r10.jsonl \
+    --max-mutations 16 --loop-copies 1 --seed 1 --run-timeout 180
+( cd training && uv sync )
+uv run --project training python training/train_sft.py \
+    --base Qwen/Qwen3-1.7B \
+    --data training/out/sft-r10.jsonl \
+    --out training/out/qwen3-1.7b-r10-sft \
+    --epochs 2 --lr 2e-5 --max-len 2048 --min-opt-steps 0
+uv run --project training python training/grpo.py \
+    --base training/out/qwen3-1.7b-r10-sft \
+    --ref training/out/qwen3-1.7b-r10-sft \
+    --data training/out/sft-r10.jsonl \
+    --out training/out/qwen3-1.7b-r10 \
+    --dump training/out/grpo-samples-r10.jsonl \
+    --steps 32 \
+    --group 8 \
+    --prompts 2 \
+    --temperature 1.0 \
+    --lr 1e-6 \
+    --kl 0.05 \
+    --game-tokens 1024 \
+    --rect-steps 8 \
+    --rect-tokens 192 \
+    --resample 3 \
+    --seed 1 \
+    --min-assemble 0.5 \
+    --ckpt training/out/qwen3-1.7b-r10-ckpt \
+    --ckpt-every 4
+uv run --project training python training/export_q8.py \
+    --hf training/out/qwen3-1.7b-r10 \
+    --out training/out/qwen3-1.7b-r10-q8.gguf --vocab hf
+python3 tools/pack_model.py \
+    training/out/qwen3-1.7b-r10-q8.gguf training/out/qwen3-1.7b-r10.bin
+python3 scripts/eval_holdout.py \
+    --model-bin training/out/qwen3-1.7b-r10.bin \
+    --out training/out/holdout-r10.json \
+    --tokens 160 --game-tokens 3072 \
+    --task-timeout 300 --send-timeout 30 \
+    --corpus training/out/sft-r10.jsonl
+```
+
+If the 1.7B step cannot allocate, rerun the same commands with `--base training/out/qwen3-0.6b-r4`, `--max-len 4096`, and the `qwen3-0.6b-r10` output names. `WHICH=0.6b scripts/gpu_train.sh` is that path. If GRPO exits 2 or 3, pack the SFT directory and score it into `training/out/holdout-r10-sft.json`. Resume passes `--resume` of the checkpoint directory and skips the gate. `scripts/gpu_train.sh` selects round 10 once `training/out/qwen3-0.6b-r9-sft/` exists. `TAG=r9` still runs round 9.
+

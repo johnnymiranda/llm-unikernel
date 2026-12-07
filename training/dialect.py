@@ -34,21 +34,27 @@ PREFIX = (
 
 WORD = re.compile(r"[A-Za-z0-9_]+")
 EQU_LINE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\s+equ\b", re.I)
+DATA_LINE = re.compile(
+    r"[A-Za-z_][A-Za-z0-9_]*\s*:\s*(db|dw|dd|dq|resb|resq)\b",
+    re.I,
+)
 
 
 def _header_line(line):
-    """A constant, a comment, or a blank line that may sit before `start:`."""
+    """A constant, a storage label, a comment, or a blank before `start:`."""
     s = line.strip()
     if not s or s.startswith(";"):
         return True
-    return EQU_LINE.match(s.split(";", 1)[0].strip()) is not None
+    code = s.split(";", 1)[0].strip()
+    return EQU_LINE.match(code) is not None or DATA_LINE.match(code) is not None
 
 
 def extract_listing(text):
     """Pull an assembly listing out of a model reply. None if there is no start label.
 
-    Constants are written before `start:`. Those lines, and comment lines
-    among them, stay in the listing. Prose before that header is dropped.
+    Constants and storage labels are written before `start:`. Those lines,
+    and comment lines among them, stay in the listing. Prose before that
+    header is dropped.
     """
     if not text:
         return None

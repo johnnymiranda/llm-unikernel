@@ -8,6 +8,12 @@ COLUMN_W equ 28
 OPENING equ 160
 OPEN_Y equ 180
 
+screen_h: dq 0
+block_x: dq 0
+block_y: dq 0
+rise: dq 0
+column_x: dq 0
+
 start:
     call fb_height
     mov [screen_h], rax
@@ -88,9 +94,3 @@ nohit:
     jmp frame
 dead:
     call halt_guest
-
-screen_h: dq 0
-block_x: dq 0
-block_y: dq 0
-rise: dq 0
-column_x: dq 0

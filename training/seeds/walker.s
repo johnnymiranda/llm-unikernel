@@ -1,6 +1,8 @@
 ; a block that walks right and wraps
 BG equ 0x181410
 FG equ 0xE07020
+x: dq 0
+
 start:
     mov qword [x], 20
 frame:
@@ -24,4 +26,3 @@ draw:
     call fillrect
     call vsync
     jmp frame
-x: dq 0

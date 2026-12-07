@@ -4,6 +4,14 @@ BAT equ 0x20C0A0
 BALLC equ 0x8040C0
 MARK equ 0xFFFFFF
 STEP equ 10
+wide: dq 0
+lx: dq 0
+ly: dq 0
+ball_x: dq 0
+ball_y: dq 0
+bdx: dq 0
+marks: dq 0
+
 start:
     call fb_width
     mov [wide], rax
@@ -82,10 +90,3 @@ frame_end:
     jmp frame
 quit:
     call halt_guest
-wide: dq 0
-lx: dq 0
-ly: dq 0
-ball_x: dq 0
-ball_y: dq 0
-bdx: dq 0
-marks: dq 0

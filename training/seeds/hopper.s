@@ -8,6 +8,12 @@ PIPE_W equ 24
 GAP  equ 140
 GAPY equ 200
 
+screen_h: dq 0
+bird_x: dq 0
+bird_y: dq 0
+rise: dq 0
+pipe_x: dq 0
+
 start:
     call fb_height
     mov [screen_h], rax
@@ -88,9 +94,3 @@ nohit:
     jmp frame
 dead:
     call halt_guest
-
-screen_h: dq 0
-bird_x: dq 0
-bird_y: dq 0
-rise: dq 0
-pipe_x: dq 0

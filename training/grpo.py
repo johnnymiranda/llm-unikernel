@@ -9,7 +9,8 @@ only after a `call fillrect` or `call putpixel`, and that score is at least
 smoke progress, 2 plus progress when it also jumps back to `frame`, and 4
 when `smoke_ok` is true. `--min-assemble` samples the loop prompts before
 any update and stops when too few assemble. It also stops when every
-assembled sample is a training listing.
+assembled sample is a training listing. The frozen reference is moved
+off the device before the policy step.
 
 A batch whose every reward is 0 is written out, counted, and skipped.
 The run stops after the last step without saving weights when nothing
@@ -48,7 +49,7 @@ JUMP = re.compile(
 FRAME = re.compile(r"^[ \t]*frame:", re.M)
 DRAW = re.compile(r"^[ \t]*call[ \t]+(fillrect|putpixel)\b", re.I | re.M)
 DROPPED = {"pong", "rally", "volley"}
-UPWEIGHT = {"tap", "swing", "bounce", "walker", "hopper"}
+UPWEIGHT = {"tap", "swing", "bounce", "walker", "hopper", "slide", "drop"}
 
 
 def program_base(ident):
@@ -469,36 +470,55 @@ def _parent_for(row, parents):
 
 
 def _update(policy, ref, samples, advantages, dev, lr, kl_coef, step):
+    """One optimizer step. The reference is not on the device during it.
+
+    A 1.7B supervised run at context 4096 already fills the card. The
+    reference log-probabilities are taken first, then that copy is moved
+    off the device before Adam and the backward pass allocate.
+    """
     import torch
-    params = [p for p in policy.parameters() if p.requires_grad]
-    opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
-    policy.gradient_checkpointing_enable()
-    policy.config.use_cache = False
-    policy.train()
-    opt.zero_grad()
-    saw = False
-    for sample, adv in zip(samples, advantages):
-        if abs(adv) < 1e-8 or not sample["gen_ids"]:
-            continue
-        ids = sample["prompt_ids"] + sample["gen_ids"]
-        prompt_len = len(sample["prompt_ids"])
-        if prompt_len < 1 or prompt_len >= len(ids):
-            continue
-        pol = _token_logprobs(policy, ids, prompt_len, dev)
-        with torch.no_grad():
-            base = _token_logprobs(ref, ids, prompt_len, dev)
-        mean_pol = pol.mean()
-        kl = (pol - base).mean()
-        loss = -float(adv) * mean_pol + kl_coef * kl
-        loss.backward()
-        saw = True
-    if not saw:
-        print("grpo advantages are flat; no update", flush=True)
-        return False
-    torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
-    opt.step()
-    print(f"grpo optimizer step {step + 1}", flush=True)
-    return True
+    staged = []
+    with torch.no_grad():
+        for sample, adv in zip(samples, advantages):
+            if abs(adv) < 1e-8 or not sample["gen_ids"]:
+                continue
+            ids = sample["prompt_ids"] + sample["gen_ids"]
+            prompt_len = len(sample["prompt_ids"])
+            if prompt_len < 1 or prompt_len >= len(ids):
+                continue
+            base = _token_logprobs(ref, ids, prompt_len, dev).detach().to("cpu")
+            staged.append((ids, prompt_len, adv, base))
+    moved = False
+    if staged and dev == "cuda" and next(ref.parameters()).device.type == "cuda":
+        ref.to("cpu")
+        torch.cuda.empty_cache()
+        moved = True
+    try:
+        params = [p for p in policy.parameters() if p.requires_grad]
+        opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
+        policy.gradient_checkpointing_enable()
+        policy.config.use_cache = False
+        policy.train()
+        opt.zero_grad()
+        saw = False
+        for ids, prompt_len, adv, base in staged:
+            pol = _token_logprobs(policy, ids, prompt_len, dev)
+            base = base.to(dev)
+            mean_pol = pol.mean()
+            kl = (pol - base).mean()
+            loss = -float(adv) * mean_pol + kl_coef * kl
+            loss.backward()
+            saw = True
+        if not saw:
+            print("grpo advantages are flat; no update", flush=True)
+            return False
+        torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
+        opt.step()
+        print(f"grpo optimizer step {step + 1}", flush=True)
+        return True
+    finally:
+        if moved:
+            ref.to(dev)
 
 
 def read_resume(path):
