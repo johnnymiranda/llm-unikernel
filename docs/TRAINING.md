@@ -612,3 +612,65 @@ python3 scripts/eval_holdout.py \
 
 If the 1.7B step cannot allocate, rerun the same commands with `--base training/out/qwen3-0.6b-r4`, `--max-len 4096`, and the `qwen3-0.6b-r10` output names. `WHICH=0.6b scripts/gpu_train.sh` is that path. If GRPO exits 2 or 3, pack the SFT directory and score it into `training/out/holdout-r10-sft.json`. Resume passes `--resume` of the checkpoint directory and skips the gate. `scripts/gpu_train.sh` selects round 10 once `training/out/qwen3-0.6b-r9-sft/` exists. `TAG=r9` still runs round 9.
 
+Measured from that run. The wider model allocated. Supervised training took 278 s on 107 records. GRPO exited 3. The gate assembled 1 of 16 (0.06). All 16 listings were distinct, none was a training copy, and the mean reward was 0.383. There are no GRPO weights.
+
+The SFT holdout is assemble 2/5, run 2/5, smoke 2/5, patch 2/2, cap hits 2/7. Both rectangles pass smoke. `pong-a` and `pong-b` hit the 3072-token cap. `flappy-a` failed at line 40 with the operand size unknown before `[`. The gate samples were generic register names (`dx`), missing sizes, bad numbers, the unknown labels `quit` and `field`, `r13` used where a value was expected, two memory operands, and `fb_width` as a non-call operand. One sample assembled. Four of the 16 hit the 1024-token cap.
+
+## Round 11
+
+Stay on the 0.6B checkpoint. Round 9 is the run where GRPO updated and the loop samples smoked. Round 10 showed that a wider model, trained on about 100 rows, writes generic x86 and fails the assemble gate. The lever this round is the number of dialect-correct games, so the base is the round-4 checkpoint that already speaks the dialect. The same JSONL can move to the wider model in a later round if this gate passes and the holdout is still short.
+
+`training/bulk.py` emits 844 programs: 200 still blocks, 40 pairs, 180 rallies, 48 rallies with a mid-court block, 36 rallies with a second dot, 80 falling squares, 120 edge bounces, 80 walking blocks, and 60 pixel wraps. Storage labels lead the listing. Memory operands say `qword`. ABI names are only `call` targets. Colors and keys stay off the holdout. Repair rows cover a 16-bit register, a missing size, a bad number, an unknown label, a register used as a value, two memory operands, and `fb_width` used as a non-call operand. `mov r13, 9` stays out.
+
+With the existing seeds and one mutation budget of 16, the assembler keeps 1030 records, 916 of them programs. Two epochs is 258 optimizer steps. The sandbox drops a program that fails its judge. Corner listings from each family passed that judge, including a rally, a collision, a second dot, and a fall.
+
+The published 0.6B supervised rate is 89 s for 100 steps, so these 258 steps are a few minutes. Building the JSONL is the new cost: a rally pays a 300-frame run plus the live judge, about ten seconds each, and there are a few hundred of them. Budget about an hour and a half for the filter. GRPO matches round 9 (32 steps, group 8, two prompts, temperature 1.0, rectangles at 192 tokens, then loops at 1024). That part is about two and a half hours.
+
+Promote when a holdout game passes `smoke_ok`, both rectangles pass smoke, and `assemble_ok` and `run_ok` are at least 4/5.
+
+```sh
+make iso
+make build/host/asmc build/host/llm_host
+python3 scripts/flywheel.py --out training/out/sft-r11.jsonl \
+    --max-mutations 16 --loop-copies 1 --seed 1 --run-timeout 180
+( cd training && uv sync )
+uv run --project training python training/train_sft.py \
+    --base training/out/qwen3-0.6b-r4 \
+    --data training/out/sft-r11.jsonl \
+    --out training/out/qwen3-0.6b-r11-sft \
+    --epochs 2 --lr 2e-5 --max-len 4096 --min-opt-steps 0
+uv run --project training python training/grpo.py \
+    --base training/out/qwen3-0.6b-r11-sft \
+    --ref training/out/qwen3-0.6b-r11-sft \
+    --data training/out/sft-r11.jsonl \
+    --out training/out/qwen3-0.6b-r11 \
+    --dump training/out/grpo-samples-r11.jsonl \
+    --steps 32 \
+    --group 8 \
+    --prompts 2 \
+    --temperature 1.0 \
+    --lr 1e-6 \
+    --kl 0.05 \
+    --game-tokens 1024 \
+    --rect-steps 8 \
+    --rect-tokens 192 \
+    --resample 3 \
+    --seed 1 \
+    --min-assemble 0.5 \
+    --ckpt training/out/qwen3-0.6b-r11-ckpt \
+    --ckpt-every 4
+uv run --project training python training/export_q8.py \
+    --hf training/out/qwen3-0.6b-r11 \
+    --out training/out/qwen3-0.6b-r11-q8.gguf --vocab hf
+python3 tools/pack_model.py \
+    training/out/qwen3-0.6b-r11-q8.gguf training/out/qwen3-0.6b-r11.bin
+python3 scripts/eval_holdout.py \
+    --model-bin training/out/qwen3-0.6b-r11.bin \
+    --out training/out/holdout-r11.json \
+    --tokens 160 --game-tokens 3072 \
+    --task-timeout 300 --send-timeout 30 \
+    --corpus training/out/sft-r11.jsonl
+```
+
+If GRPO exits 2 or 3, pack `training/out/qwen3-0.6b-r11-sft` and score it into `training/out/holdout-r11-sft.json`. Resume passes `--resume training/out/qwen3-0.6b-r11-ckpt` and skips the gate. `scripts/gpu_train.sh` selects round 11 once a round-10 SFT directory and `training/out/qwen3-0.6b-r4/` both exist. `TAG=r10` still runs round 10.
+

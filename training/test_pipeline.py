@@ -14,6 +14,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "training"))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
+import bulk  # noqa: E402
 import catalog  # noqa: E402
 import dialect  # noqa: E402
 import grpo  # noqa: E402
@@ -611,6 +612,45 @@ def test_round10_coverage():
     print("round 10 coverage ok")
 
 
+def test_round11_scale():
+    progs = bulk.programs()
+    if len(progs) < 800:
+        fail(f"bulk programs {len(progs)}")
+    families = {}
+    for prog in progs:
+        families[prog["id"].rsplit("-", 1)[0]] = prog
+        if "mov r13, 9" in prog["source"]:
+            fail(f"{prog['id']} uses the held-out divisor")
+        if ": dq " in prog["source"] and prog["source"].find(": dq ") > prog["source"].find("\nstart:"):
+            fail(f"{prog['id']} stores data after start")
+    rows = repair_pairs.dialect_error_rows()
+    kinds = {row["mutation"] for row in rows}
+    need = {"reg16", "size", "badnum", "nolabel", "regval", "twomem", "abicall"}
+    if kinds != need:
+        fail(f"dialect repairs: {kinds}")
+    blob = "\n".join(row["repair"] for row in rows)
+    if "mov r13, 9" in blob:
+        fail("dialect repair used the held-out divisor")
+    parts = []
+    for prog in progs:
+        parts.append(prog["prompts"][0])
+        parts.append(prog["source"])
+    parts.extend(row["prompt"] for row in rows)
+    parts.extend(row["repair"] for row in rows)
+    report = dialect.leak_report(holdout.leak_texts(), parts)
+    if not report["clean"]:
+        fail(f"bulk leaked: {report}")
+    loop = {"kind": "program", "source": "bulk", "task_kind": "loop", "id": "bulk-rally-000"}
+    rect = {"kind": "program", "source": "bulk", "task_kind": "rect", "id": "bulk-rect-000"}
+    if grpo.row_phase(loop) != "loop" or grpo.row_phase(rect) != "rect":
+        fail(f"bulk phase loop={grpo.row_phase(loop)} rect={grpo.row_phase(rect)}")
+    for prog in families.values():
+        ok, err = flywheel.assemble(prog["source"])
+        if not ok:
+            fail(f"{prog['id']} did not assemble\n{err}")
+    print("round 11 scale ok")
+
+
 def main():
     test_added_tokens_round_trip()
     test_key_mutations_not_starved()
@@ -629,6 +669,7 @@ def main():
     test_export_and_pack()
     test_flywheel_no_qemu_leak()
     test_round10_coverage()
+    test_round11_scale()
     print("pipeline tests ok")
 
 

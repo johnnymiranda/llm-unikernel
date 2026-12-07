@@ -301,6 +301,13 @@ def prompt_weight(row):
 def row_phase(row):
     if row.get("kind") != "program" or row.get("source") == "sample":
         return None
+    if row.get("source") == "bulk":
+        kind = row.get("task_kind") or ""
+        if kind == "rect":
+            return "rect"
+        if kind in ("loop", "halt"):
+            return "loop"
+        return None
     spec = seed_by_id(row.get("id"))
     if spec is None or spec.get("loss") is False or spec.get("long"):
         return None
