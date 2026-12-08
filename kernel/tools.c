@@ -14,6 +14,8 @@
 
 #include "tools.h"
 
+#include <stddef.h>
+
 #include "console.h"
 #include "guest.h"
 #include "json.h"
@@ -37,14 +39,84 @@ struct tool {
 static struct tool tools[MAX_TOOLS];
 static int ntools;
 
-/* The model's own instructions and notes: they go into its system prompt
-   at the next /reset. They live in RAM; there is no disk. */
+/* The model's own instructions and notes. The working copy is RAM, so it
+   survives /reset. A mirror lives in the pages mem_init reserved outside the
+   image: a reboot clears .bss and reloads the ELF, then tools_restore copies
+   the mirror back. A power cycle finds the page empty. Magic is written last
+   so a torn write does not load. */
 #define MAX_NOTES 16
 #define NOTE_CAP 200
 #define INSTR_CAP 1024
+#define NOTE_MAGIC 0x3145544f4e4d4c4cull /* "LMNOTE1" little-endian */
 static char notes[MAX_NOTES][NOTE_CAP];
 static int nnotes;
 static char instructions[INSTR_CAP];
+static int notes_ready;
+
+struct note_store {
+    uint64_t magic;
+    uint32_t sum;
+    int32_t count;
+    char notes[MAX_NOTES][NOTE_CAP];
+    char instructions[INSTR_CAP];
+};
+
+_Static_assert(sizeof(struct note_store) <= NOTE_STORE_BYTES, "note store fits in the reserved pages");
+
+static uint32_t notes_sum(const struct note_store *s) {
+    const uint8_t *p = (const uint8_t *)&s->count;
+    size_t n = sizeof(*s) - offsetof(struct note_store, count);
+    uint32_t sum = 0;
+    for (size_t i = 0; i < n; i++) {
+        sum = sum * 131u + p[i];
+    }
+    return sum;
+}
+
+static void notes_load(int announce) {
+    if (notes_ready) {
+        return;
+    }
+    notes_ready = 1;
+    if (!mem_note_store()) {
+        return;
+    }
+    struct note_store *s = (struct note_store *)(uintptr_t)NOTE_STORE_PHYS;
+    uint64_t magic = *(volatile uint64_t *)&s->magic;
+    if (magic == 0) {
+        return;
+    }
+    if (magic != NOTE_MAGIC || s->count < 0 || s->count > MAX_NOTES || s->sum != notes_sum(s)) {
+        if (announce) {
+            kprintf("notes      store 0x%llx\n", (unsigned long long)magic);
+        }
+        return;
+    }
+    nnotes = s->count;
+    memcpy(notes, s->notes, sizeof notes);
+    memcpy(instructions, s->instructions, sizeof instructions);
+    for (int i = 0; i < nnotes; i++) {
+        notes[i][NOTE_CAP - 1] = 0;
+    }
+    instructions[INSTR_CAP - 1] = 0;
+    if (announce) {
+        kprintf("notes      restored %d\n", nnotes);
+    }
+}
+
+static void notes_commit(void) {
+    if (!mem_note_store()) {
+        return;
+    }
+    struct note_store *s = (struct note_store *)(uintptr_t)NOTE_STORE_PHYS;
+    memset(s, 0, sizeof *s);
+    s->count = nnotes;
+    memcpy(s->notes, notes, sizeof notes);
+    memcpy(s->instructions, instructions, sizeof instructions);
+    s->sum = notes_sum(s);
+    __asm__ volatile("" ::: "memory");
+    *(volatile uint64_t *)&s->magic = NOTE_MAGIC;
+}
 
 static const struct {
     const char *name, *desc, *params;
@@ -557,12 +629,14 @@ int tools_call(const char *json, uint32_t len, char *result, uint32_t cap, char 
             put(&o, target);
         }
     } else if (strcmp(name, "remember") == 0) {
+        notes_load(0);
         if (nnotes >= MAX_NOTES) {
             put(&o, "error: 16 notes already; forget one first");
         } else if (arg_string(&args, "note", notes[nnotes], NOTE_CAP) <= 0) {
             put(&o, "error: note must be a non-empty string under 200 characters");
         } else {
             nnotes++;
+            notes_commit();
             put(&o, "saved as note ");
             put_i(&o, nnotes);
             put(&o, "; you will see it from the next conversation on");
@@ -570,6 +644,7 @@ int tools_call(const char *json, uint32_t len, char *result, uint32_t cap, char 
     } else if (strcmp(name, "forget") == 0) {
         struct json_val v;
         int64_t k = 0;
+        notes_load(0);
         if (json_get(&args, "n", &v) != 0 || json_int(&v, &k) != 0 || k < 1 || k > nnotes) {
             put(&o, "error: n must be a note number from 1");
         } else {
@@ -577,13 +652,17 @@ int tools_call(const char *json, uint32_t len, char *result, uint32_t cap, char 
                 copy(notes[i], notes[i + 1], NOTE_CAP);
             }
             nnotes--;
+            memset(notes[nnotes], 0, NOTE_CAP);
+            notes_commit();
             put(&o, "forgot note ");
             put_i(&o, k);
         }
     } else if (strcmp(name, "set_instructions") == 0) {
+        notes_load(0);
         if (arg_string(&args, "text", instructions, INSTR_CAP) < 0) {
             put(&o, "error: text must be a string under 1024 characters");
         } else {
+            notes_commit();
             put(&o, "instructions replaced; they apply from the next conversation (/reset)");
         }
     } else if (strcmp(name, "list_source") == 0) {
@@ -644,7 +723,32 @@ void tools_print(void) {
     }
 }
 
+void tools_restore(void) {
+    notes_load(1);
+}
+
+void tools_notes(void) {
+    notes_load(0);
+    if (!mem_note_store()) {
+        console_write("store      not reserved\n");
+    } else {
+        uint64_t magic = *(volatile uint64_t *)(uintptr_t)NOTE_STORE_PHYS;
+        kprintf("store      0x%llx\n", (unsigned long long)magic);
+    }
+    if (instructions[0]) {
+        kprintf("instructions %s\n", instructions);
+    }
+    if (!nnotes) {
+        console_write("notes      none\n");
+        return;
+    }
+    for (int i = 0; i < nnotes; i++) {
+        kprintf("note %d     %s\n", i + 1, notes[i]);
+    }
+}
+
 void tools_self(char *buf, uint32_t cap) {
+    notes_load(0);
     struct out o = {buf, 0, cap};
     buf[0] = 0;
     if (instructions[0]) {

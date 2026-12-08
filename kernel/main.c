@@ -4,6 +4,7 @@
 #include "mem.h"
 #include "model.h"
 #include "string.h"
+#include "tools.h"
 
 const struct boot_info *g_boot;
 
@@ -109,6 +110,7 @@ void kernel_main(const struct boot_info *info) {
     module_report(info);
     mem_init(info);
     mem_selftest();
+    tools_restore();
     console_write("keyboard   ps/2 irq 1, scancode set 1; serial on com1\n");
     model_init(info);
     model_line();

@@ -7,6 +7,13 @@
 
 #define PAGE_SIZE 4096ull
 
+/* Notes mirror. Two pages outside the image (the image ends at or before
+   16 MiB), inside the identity map. A reboot reloads the image and clears
+   .bss; this page is not in either, so the bytes can still be there.
+   mem_init keeps it out of the free list when nothing else already owns it. */
+#define NOTE_STORE_PHYS 0x04000000ull
+#define NOTE_STORE_BYTES (2 * PAGE_SIZE)
+
 /* Physical page allocator over the boot memory map. Frames are handed out
    from usable RAM inside the kernel's identity map (below 4 GiB), never from
    the first MiB, the kernel image, the boot path's reserved ranges, a module,
@@ -26,5 +33,7 @@ void mem_dump(void);
 /* Allocate, write, check, and free, and check nothing landed on a reserved
    range. Returns 0 and prints one line on success. */
 int mem_selftest(void);
+/* 1 when this boot reserved NOTE_STORE_PHYS for the notes mirror. */
+int mem_note_store(void);
 
 #endif
