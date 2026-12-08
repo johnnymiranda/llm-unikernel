@@ -1,4 +1,6 @@
-; DDA column. The kernel owns the map; this generation asks map_cell.
+; DDA column. The kernel owns the map. load_grid copies it once per run and the
+; cast reads the copy, so a step is not a syscall. door_open clears the kernel
+; cell and the copy. A cell outside the copy still calls map_cell.
 ; `ray` links ray_door.s, ray_shot.s, and ray_sprite.s after this file. An unknown key
 ; jumps to more_keys. draw_view calls draw_sprites once the columns are up.
 ; w/s move, a/d turn, q quits. Positions are 16.16 cell units.
@@ -23,6 +25,7 @@ start:
     mov [pos_y], rax
     call spawn_ang
     mov [ang], rax
+    call load_grid
 
 frame:
     call draw_view
@@ -100,7 +103,7 @@ try_move:
     sar rcx, 16
     mov rdi, rax
     mov rsi, rcx
-    call map_cell
+    call cell_at
     test rax, rax
     jnz try_stop
     mov rax, [try_x]
@@ -231,7 +234,7 @@ dda_step_y:
 dda_look:
     mov rdi, [map_x]
     mov rsi, [map_y]
-    call map_cell
+    call cell_at
     test rax, rax
     jnz dda_hit
     inc rbx
@@ -329,6 +332,63 @@ delta_pos:
     idiv rcx
     ret
 
+; rdi, rsi are a cell. The copy covers map_w by map_h, up to 256 cells.
+load_grid:
+    call map_w
+    mov [grid_w], rax
+    call map_h
+    mov [grid_h], rax
+    imul rax, [grid_w]
+    cmp rax, 256
+    jg load_off
+    mov qword [grid_on], 1
+    xor r12, r12
+load_y:
+    cmp r12, [grid_h]
+    jge load_done
+    xor r13, r13
+load_x:
+    cmp r13, [grid_w]
+    jge load_ny
+    mov rdi, r13
+    mov rsi, r12
+    call map_cell
+    mov rcx, r12
+    imul rcx, [grid_w]
+    add rcx, r13
+    mov [grid+rcx*8], rax
+    inc r13
+    jmp load_x
+load_ny:
+    inc r12
+    jmp load_y
+load_off:
+    mov qword [grid_on], 0
+load_done:
+    ret
+
+; Preserves every register except rax. Out of range goes to the kernel.
+cell_at:
+    mov rax, [grid_on]
+    test rax, rax
+    jz cell_kern
+    cmp rdi, 0
+    jl cell_kern
+    cmp rsi, 0
+    jl cell_kern
+    cmp rdi, [grid_w]
+    jge cell_kern
+    cmp rsi, [grid_h]
+    jge cell_kern
+    mov rax, rsi
+    imul rax, [grid_w]
+    add rax, rdi
+    mov rax, [grid+rax*8]
+    ret
+cell_kern:
+    call map_cell
+    ret
+
 cos_at:
     add rax, 64
 sin_at:
@@ -363,6 +423,10 @@ line_h:   dq 0
 draw_y:   dq 0
 try_x:    dq 0
 try_y:    dq 0
+grid_w:   dq 0
+grid_h:   dq 0
+grid_on:  dq 0
+grid:     resq 256
 sintab:
     dq 0, 1608, 3216, 4821, 6424, 8022, 9616, 11204
     dq 12785, 14359, 15924, 17479, 19024, 20557, 22078, 23586
