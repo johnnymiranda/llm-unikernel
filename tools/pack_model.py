@@ -259,9 +259,20 @@ def main():
     p.add_argument("out")
     p.add_argument("--synthetic", action="store_true", help="pack a random tiny model instead")
     p.add_argument("--rope-len", type=int, default=4096, help="longest context the image supports")
+    p.add_argument("--dim", type=int, default=64)
+    p.add_argument("--layers", type=int, default=2)
+    p.add_argument("--heads", type=int, default=4)
+    p.add_argument("--kv-heads", type=int, default=2)
+    p.add_argument("--head-dim", type=int, default=32)
+    p.add_argument("--hidden", type=int, default=128)
     a = p.parse_args()
     if a.synthetic:
-        pack(SyntheticSource(), a.out, min(a.rope_len, 512))
+        if a.dim % 32 or a.hidden % 32 or a.head_dim % 16 or a.kv_heads == 0:
+            p.error("dim and hidden must be multiples of 32, head-dim of 16")
+        if a.heads % a.kv_heads or (a.heads * a.head_dim) % 32:
+            p.error("heads must be a multiple of kv-heads, and heads*head-dim of 32")
+        pack(SyntheticSource(dim=a.dim, n_layers=a.layers, n_heads=a.heads, n_kv_heads=a.kv_heads,
+                             head_dim=a.head_dim, hidden_dim=a.hidden), a.out, min(a.rope_len, 512))
     else:
         if not a.gguf:
             p.error("a GGUF path is required unless --synthetic")

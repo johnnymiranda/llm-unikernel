@@ -42,6 +42,7 @@ static const char *const abi_names[ABI_COUNT] = {
     "rand", "fb_width", "fb_height", "halt_guest",
     "map_w", "map_h", "map_cell", "spawn_x", "spawn_y", "spawn_ang",
     "door_open", "sprite_n", "sprite_x", "sprite_y", "sprite_rgb",
+    "sprite_hit",
 };
 
 /* ---------------------------------------------------------------- text */

@@ -70,12 +70,13 @@ static void help(void) {
     console_write("run X    assemble program X and run it; the listing stays on the right\n");
     console_write("runframes N X   run X, stopping after N vsyncs\n");
     console_write("pong     run pong (w/s move, q quits, esc stops any guest)\n");
-    console_write("ray      linked raycaster (w/s move, a/d turn, e opens, q quits)\n");
+    console_write("ray      doom-like (w/s move, a/d turn, f shoots, e opens, q quits)\n");
     console_write("repair X run X through the repair loop with its scripted patches\n");
     console_write("load     read a listing until a line .end; it becomes program user\n");
     console_write("ask X    one question to the model, answer streamed (esc stops)\n");
     console_write("chat     talk to the model; /reset clears it, esc on an empty line leaves\n");
     console_write("model    model shape, context, sampling; temp N sets temperature x1000\n");
+    console_write("quant 4|8  reload weights; 8 is the packed path, 4 is the opt-in\n");
     console_write("agent    the model with tools, and it can write its own in assembly\n");
     console_write("tools    list the tools; toolcall JSON runs one without the model\n");
     console_write("notes    saved notes and standing instructions\n");
@@ -169,6 +170,10 @@ static void run_command(char *line) {
         model_set_temp(arg);
     } else if (strcmp(cmd, "llmtest") == 0) {
         model_test(arg);
+    } else if (strcmp(cmd, "quant") == 0) {
+        model_quant(arg);
+    } else if (strcmp(cmd, "llbench") == 0) {
+        model_bench();
     } else if (strcmp(cmd, "load") == 0) {
         int n = guest_load_user();
         kprintf("loaded     %d lines as program user\n", n);
@@ -245,6 +250,7 @@ int shell_readline(char *line, int cap) {
 
 void shell(void) {
     static char line[1024];
+    model_mark_prompt();
     for (;;) {
         prompt();
         top_level = 1;

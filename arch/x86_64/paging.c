@@ -43,7 +43,7 @@ static uint64_t *pd_for(uint64_t gb_index) {
     return page;
 }
 
-int arch_map_physical(uint64_t phys, uint64_t length) {
+static int map_physical(uint64_t phys, uint64_t length, uint64_t extra) {
     if (length == 0) {
         return 0;
     }
@@ -61,7 +61,7 @@ int arch_map_physical(uint64_t phys, uint64_t length) {
         if (!table) {
             return -1;
         }
-        uint64_t want = addr | 0x83ull;
+        uint64_t want = addr | 0x83ull | extra;
         if (table[pd_i] != want) {
             table[pd_i] = want;
             changed = 1;
@@ -74,4 +74,13 @@ int arch_map_physical(uint64_t phys, uint64_t length) {
         reload_cr3();
     }
     return 0;
+}
+
+int arch_map_physical(uint64_t phys, uint64_t length) {
+    return map_physical(phys, length, 0);
+}
+
+int arch_map_uncached(uint64_t phys, uint64_t length) {
+    /* PCD|PWT: device registers must not sit in a write-back cache. */
+    return map_physical(phys, length, 0x18ull);
 }

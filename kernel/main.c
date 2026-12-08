@@ -79,6 +79,7 @@ static void cpu_proof(void) {
 }
 
 void kernel_main(const struct boot_info *info) {
+    model_mark_entry();
     g_boot = info;
     console_init(info);
 
@@ -112,6 +113,8 @@ void kernel_main(const struct boot_info *info) {
     mem_selftest();
     tools_restore();
     console_write("keyboard   ps/2 irq 1, scancode set 1; serial on com1\n");
+    hal_load_model((struct boot_info *)info);
+    hal_smp_init();
     model_init(info);
     model_line();
     console_putc('\n');

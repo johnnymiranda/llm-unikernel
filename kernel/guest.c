@@ -18,6 +18,7 @@
 #define LINE_PAGES 64 /* 21,845 instructions */
 
 static struct guest_result *current;
+static uint64_t fill_rects;
 
 static uint64_t service(uint64_t id, const uint64_t a[5], int *stop) {
     switch (id) {
@@ -25,6 +26,7 @@ static uint64_t service(uint64_t id, const uint64_t a[5], int *stop) {
         console_fill_px((int64_t)a[0], (int64_t)a[1], 1, 1, (uint32_t)a[2]);
         return 0;
     case ABI_FILLRECT:
+        fill_rects++;
         console_fill_px((int64_t)a[0], (int64_t)a[1], (int64_t)a[2], (int64_t)a[3], (uint32_t)a[4]);
         return 0;
     case ABI_GETKEY: {
@@ -68,6 +70,8 @@ static uint64_t service(uint64_t id, const uint64_t a[5], int *stop) {
         return (uint64_t)world_sprite_y((int64_t)a[0]);
     case ABI_SPRITE_RGB:
         return world_sprite_rgb((int64_t)a[0]);
+    case ABI_SPRITE_HIT:
+        return (uint64_t)world_sprite_hit((int64_t)a[0]);
     default:
         return (uint64_t)-1;
     }
@@ -106,6 +110,7 @@ int guest_run_limited(const char *src, uint64_t frames, struct guest_report *rep
 int guest_run_args(const char *src, const uint64_t args[3], uint64_t frames,
                    struct guest_report *rep) {
     memset(rep, 0, sizeof *rep);
+    fill_rects = 0;
     uint8_t *code = page_alloc(CODE_PAGES);
     uint8_t *data = page_alloc(DATA_PAGES);
     struct asm_line *lines = page_alloc(LINE_PAGES);
@@ -189,9 +194,9 @@ void guest_print_report(const char *name, const char *src, const struct guest_re
     const struct guest_result *r = &rep->result;
     unsigned long long cs = (unsigned long long)r->ticks; /* hundredths */
     console_set_color(r->exit == GUEST_HALT ? COL_GOOD : COL_RED);
-    kprintf("guest      %s: %s after %llu vsyncs, %llu.%02llu s, %u code bytes\n", name,
-            exit_name(r->exit), (unsigned long long)r->vsyncs, cs / 100, cs % 100,
-            rep->code_len);
+    kprintf("guest      %s: %s after %llu vsyncs, %llu.%02llu s, %u code bytes, %llu fills\n",
+            name, exit_name(r->exit), (unsigned long long)r->vsyncs, cs / 100, cs % 100,
+            rep->code_len, (unsigned long long)fill_rects);
     if (r->exit == GUEST_FAULT) {
         kprintf("           vector %s  err 0x%llx  rip 0x%llx", sandbox_vector_name(r->vector),
                 (unsigned long long)r->err, (unsigned long long)r->rip);
@@ -295,10 +300,11 @@ const struct guest_prog *guest_find(const char *name) {
     return 0;
 }
 
-/* Phase 10 generations, in link order. The first owns `start` and calls
-   more_keys and draw_sprites, which the later files define. The map and
-   the sprites are not listings; the kernel owns them. */
-static const char *const ray_parts[] = {"ray_column", "ray_door", "ray_sprite"};
+/* Phase 10 and 11 generations, in link order. The column owns `start`
+   and calls more_keys and draw_sprites. The door owns more_keys and
+   jumps to shot_key. The shot owns that. The map and the sprites are
+   not listings; the kernel owns them. */
+static const char *const ray_parts[] = {"ray_column", "ray_door", "ray_sprite", "ray_shot"};
 #define RAY_PAGES 16
 
 static char *link_parts(const char *const *names, int n, uint64_t pages) {
@@ -339,6 +345,8 @@ static void guest_command_capped(const char *name, uint64_t frames) {
     char *linked = 0;
     const char *src;
     if (strcmp(name, "ray") == 0) {
+        /* Each run starts the level over: doors shut, the enemy up. */
+        world_reset();
         linked = link_parts(ray_parts, (int)(sizeof ray_parts / sizeof ray_parts[0]), RAY_PAGES);
         if (!linked) {
             console_set_color(COL_RED);
@@ -414,5 +422,5 @@ void guest_list(void) {
         }
         kprintf(" %s\n", guest_progs[i].about);
     }
-    kprintf("ray        linked column, door, and sprite\n");
+    kprintf("ray        linked column, door, sprite, and shot\n");
 }

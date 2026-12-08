@@ -2,6 +2,7 @@
      llm_host MODEL.bin tokenize "text"         ids, one line
      llm_host MODEL.bin generate "prompt" N     greedy, chat template, ids and text
      llm_host MODEL.bin raw ID,ID,... N         greedy from given ids
+     llm_host MODEL.bin llbench                 greedy tokens for the kernel's llbench
    Prints per-token argmax logits too, for comparing against a reference. */
 
 #include <fcntl.h>
@@ -15,6 +16,10 @@
 
 #include "llm.h"
 #include "llm_internal.h"
+
+void llm_parallel(uint32_t rows, void (*fn)(void *, uint32_t, uint32_t), void *ctx) {
+    fn(ctx, 0, rows);
+}
 
 static void *xalloc(uint64_t n) {
     void *p = aligned_alloc(64, (n + 63) & ~63ull);
@@ -35,10 +40,53 @@ static double now(void) {
     return t.tv_sec + t.tv_nsec / 1e9;
 }
 
+#define HOST_CTX 4096
+
+/* Chat template shared with the kernel's llbench. Keep the two in step:
+   im_start, "user\n", prompt, im_end, "\n", im_start, "assistant\n",
+   think, "\n\n", think_end, "\n\n". */
+static int chat_ids(struct llm *m, const struct llm_header *h, const char *prompt, uint32_t *ids) {
+    int n = 0;
+    ids[n++] = h->tok_im_start;
+    n += llm_encode(m, "user\n", ids + n, HOST_CTX - n);
+    n += llm_encode(m, prompt, ids + n, HOST_CTX - n);
+    if (n >= HOST_CTX) {
+        return -1;
+    }
+    ids[n++] = h->tok_im_end;
+    n += llm_encode(m, "\n", ids + n, HOST_CTX - n);
+    if (n >= HOST_CTX) {
+        return -1;
+    }
+    ids[n++] = h->tok_im_start;
+    n += llm_encode(m, "assistant\n", ids + n, HOST_CTX - n);
+    if (n >= HOST_CTX) {
+        return -1;
+    }
+    ids[n++] = h->tok_think;
+    n += llm_encode(m, "\n\n", ids + n, HOST_CTX - n);
+    if (n >= HOST_CTX) {
+        return -1;
+    }
+    ids[n++] = h->tok_think_end;
+    n += llm_encode(m, "\n\n", ids + n, HOST_CTX - n);
+    if (n >= HOST_CTX) {
+        return -1;
+    }
+    return n;
+}
+
 int main(int argc, char **argv) {
-    if (argc < 4) {
+    /* q4llbench / q4llmtest run the same command on the opt-in 4-bit weights. */
+    if (argc >= 3 && strncmp(argv[2], "q4", 2) == 0) {
+        llm_set_quant(4);
+        argv[2] += 2;
+    }
+    int llbench = argc >= 3 && strcmp(argv[2], "llbench") == 0;
+    int quantcheck = argc >= 3 && strcmp(argv[2], "quantcheck") == 0;
+    if (argc < 4 && !llbench && !quantcheck) {
         fprintf(stderr, "usage: llm_host MODEL tokenize TEXT | generate PROMPT N | "
-                        "sample PROMPT N TEMP_MILLI | raw IDS N\n");
+                        "sample PROMPT N TEMP_MILLI | raw IDS N | llbench | quantcheck\n");
         return 2;
     }
     int fd = open(argv[1], O_RDONLY);
@@ -66,7 +114,6 @@ int main(int argc, char **argv) {
     const char *why;
     /* Clamped to the rope table. 4096 is what a 4 GiB guest keeps: the KV
        cache is f16, so that context costs what 2048 floats used to. */
-#define HOST_CTX 4096
     if (llm_open(&m, img, st.st_size, HOST_CTX, 0, &a, &why) != 0) {
         fprintf(stderr, "llm_open: %s\n", why);
         return 1;
@@ -176,42 +223,141 @@ int main(int argc, char **argv) {
         printf("\n");
         return 0;
     }
+    if (quantcheck) {
+        /* The packed image is already Q8. This compares an opt-in 4-bit
+           requantization against that path on the fixed llmtest ids and the
+           llbench prompt. Logits are teacher-forced along the Q8 tokens.
+           Greedy counts are each path choosing its own next token. */
+        struct llm *q4;
+        llm_set_quant(4);
+        if (llm_open(&q4, img, st.st_size, HOST_CTX, 0, &a, &why) != 0) {
+            fprintf(stderr, "llm_open q4: %s\n", why);
+            return 1;
+        }
+        float maxd = 0.0f;
+        int bad = 0, mis = 0, tot = 0;
+        /* A Q4 batch has to land on the same logits as Q4 one token at a time.
+           The two loops accumulate in the same order, so this is a tight bound. */
+        {
+            uint32_t p[8];
+            for (int i = 0; i < 8; i++) {
+                p[i] = 10 + 3 * i;
+            }
+            llm_prefill(q4, p, 8, 0);
+            float *saved = malloc((size_t)h->vocab * 4);
+            memcpy(saved, q4->logits, (size_t)h->vocab * 4);
+            for (int i = 0; i < 8; i++) {
+                llm_forward(q4, p[i], (uint32_t)i);
+            }
+            for (uint32_t v = 0; v < h->vocab; v++) {
+                float d = saved[v] - q4->logits[v];
+                if (d < 0.0f) {
+                    d = -d;
+                }
+                if (d > 0.002f) {
+                    bad = 1;
+                }
+            }
+            free(saved);
+        }
+        uint32_t fixed[8] = {1, 2, 3, 256, 257, 40, 41, 42};
+        uint32_t prompt[HOST_CTX];
+        int np = chat_ids(m, h, "The capital of France is", prompt);
+        if (np < 0) {
+            fprintf(stderr, "prompt does not fit\n");
+            return 1;
+        }
+        struct {
+            const uint32_t *ids;
+            int n, steps;
+        } runs[2] = {{fixed, 8, 24}, {prompt, np, 65}};
+        for (int r = 0; r < 2; r++) {
+            llm_prefill(m, runs[r].ids, (uint32_t)runs[r].n, 0);
+            llm_prefill(q4, runs[r].ids, (uint32_t)runs[r].n, 0);
+            int pos = runs[r].n;
+            for (int s = 0; s < runs[r].steps; s++) {
+                uint32_t ta = llm_argmax(m, 0);
+                uint32_t tb = llm_argmax(q4, 0);
+                tot++;
+                mis += ta != tb;
+                if (s + 1 == runs[r].steps || pos >= (int)llm_ctx_len(m)) {
+                    break;
+                }
+                llm_forward(m, ta, (uint32_t)pos);
+                llm_forward(q4, tb, (uint32_t)pos);
+                pos++;
+            }
+            llm_prefill(m, runs[r].ids, (uint32_t)runs[r].n, 0);
+            llm_prefill(q4, runs[r].ids, (uint32_t)runs[r].n, 0);
+            pos = runs[r].n;
+            for (int s = 0; s < runs[r].steps; s++) {
+                for (uint32_t v = 0; v < h->vocab; v++) {
+                    float x = m->logits[v], y = q4->logits[v];
+                    if (x != x || y != y) {
+                        bad = 1;
+                    }
+                    float d = x - y;
+                    if (d < 0.0f) {
+                        d = -d;
+                    }
+                    if (d > maxd) {
+                        maxd = d;
+                    }
+                }
+                if (s + 1 == runs[r].steps || pos >= (int)llm_ctx_len(m)) {
+                    break;
+                }
+                uint32_t ta = llm_argmax(m, 0);
+                llm_forward(m, ta, (uint32_t)pos);
+                llm_forward(q4, ta, (uint32_t)pos);
+                pos++;
+            }
+        }
+        int milli = (int)(maxd * 1000.0f + 0.5f);
+        printf("quantcheck max_abs_milli %d greedy_mismatch %d/%d\n", milli, mis, tot);
+        llm_close(q4);
+        llm_close(m);
+        /* NaN, or a Q4 batch that drifted from Q4 one token at a time. The
+           size of the gap against the default path is printed, not capped:
+           the tiny model locks its own line in make test-llm. */
+        return bad ? 1 : 0;
+    }
+    if (llbench) {
+        /* Same prompt, seed, and step count as the kernel's llbench. The
+           kernel prints the timings; this prints the greedy token ids. */
+        n = chat_ids(m, h, "The capital of France is", ids);
+        if (n < 0) {
+            fprintf(stderr, "prompt does not fit in %d tokens\n", HOST_CTX);
+            return 1;
+        }
+        llm_prefill(m, ids, (uint32_t)n, 0);
+        enum { DECODE = 64 };
+        uint32_t out[1 + DECODE];
+        int k = 0;
+        int pos = n;
+        out[k++] = llm_argmax(m, 0);
+        for (int s = 0; s < DECODE && pos < (int)llm_ctx_len(m); s++) {
+            llm_forward(m, out[k - 1], (uint32_t)pos++);
+            out[k++] = llm_argmax(m, 0);
+        }
+        printf("llbench tokens");
+        for (int i = 0; i < k; i++) {
+            printf(" %u", out[i]);
+        }
+        printf("\n");
+        llm_close(m);
+        return 0;
+    }
     int steps = argc > 4 ? atoi(argv[4]) : 16;
     int sample = strcmp(argv[2], "sample") == 0;
     uint32_t temp_milli = sample && argc > 5 ? (uint32_t)atoi(argv[5]) : 0;
     uint64_t rng = (uint64_t)time(0) ^ (uint64_t)getpid() << 17;
     if (strcmp(argv[2], "generate") == 0 || sample) {
-        if (n >= HOST_CTX) {
+        n = chat_ids(m, h, argv[3], ids);
+        if (n < 0) {
             fprintf(stderr, "prompt does not fit in %d tokens\n", HOST_CTX);
             return 1;
         }
-        ids[n++] = h->tok_im_start;
-        n += llm_encode(m, "user\n", ids + n, HOST_CTX - n);
-        n += llm_encode(m, argv[3], ids + n, HOST_CTX - n);
-        if (n >= HOST_CTX) {
-            fprintf(stderr, "prompt does not fit in %d tokens\n", HOST_CTX);
-            return 1;
-        }
-        ids[n++] = h->tok_im_end;
-        n += llm_encode(m, "\n", ids + n, HOST_CTX - n);
-        if (n >= HOST_CTX) {
-            fprintf(stderr, "prompt does not fit in %d tokens\n", HOST_CTX);
-            return 1;
-        }
-        ids[n++] = h->tok_im_start;
-        n += llm_encode(m, "assistant\n", ids + n, HOST_CTX - n);
-        if (n >= HOST_CTX) {
-            fprintf(stderr, "prompt does not fit in %d tokens\n", HOST_CTX);
-            return 1;
-        }
-        ids[n++] = h->tok_think;
-        n += llm_encode(m, "\n\n", ids + n, HOST_CTX - n);
-        if (n >= HOST_CTX) {
-            fprintf(stderr, "prompt does not fit in %d tokens\n", HOST_CTX);
-            return 1;
-        }
-        ids[n++] = h->tok_think_end;
-        n += llm_encode(m, "\n\n", ids + n, HOST_CTX - n);
     } else {
         for (char *p = argv[3]; *p;) {
             if (n >= HOST_CTX) {

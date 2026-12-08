@@ -230,13 +230,14 @@ RECT = bytes((0xF0, 0xA2, 0x02))
 PANEL_W = 384
 PANEL_RED = bytes((0xB4, 0x32, 0x28))
 PANEL_FG = bytes((0xC4, 0xB4, 0x9A))
-# kernel/world.h WORLD_WALL / WORLD_DOOR_COLOR, guest/ray_column.s CEIL and FLOOR,
-# and the sprite in kernel/world.c.
+# kernel/world.h WORLD_WALL / WORLD_DOOR_COLOR / WORLD_SPRITE / WORLD_DOWN,
+# guest/ray_column.s CEIL and FLOOR.
 RAY_WALL = bytes((0x6A, 0x3A, 0x28))
 RAY_CEIL = bytes((0x16, 0x12, 0x10))
 RAY_FLOOR = bytes((0x3C, 0x2A, 0x22))
 RAY_DOOR = bytes((0x8C, 0x5A, 0x32))
 RAY_SPRITE = bytes((0xA8, 0x48, 0x38))
+RAY_DOWN = bytes((0x6E, 0x8C, 0x74))
 
 
 def cursor_bars(w, h, rgb):
@@ -364,6 +365,13 @@ def color_count(rgb, color):
         if rgb[i:i + 3] == color:
             n += 1
     return n
+
+
+def tap_keys(mon, key, n=1, gap=0.04):
+    for _ in range(n):
+        mon_cmd(mon, f"sendkey {key}")
+        if gap:
+            time.sleep(gap)
 
 
 def fullest_shot(mon, ppm, color, tries=6):
@@ -646,6 +654,21 @@ def guest_checks(ser, mon, tag):
     if secs < PONG_SECONDS * 0.8 or vsyncs < secs * 20:
         raise SystemExit(f"{tag}: pong ran {secs:.2f} s with {vsyncs} vsyncs")
 
+    # One east frame is the ceiling, the flat wall, and the floor. A fill
+    # per column would be hundreds. The sprite is off this view.
+    ser.sendall(b"runframes 1 ray\r")
+    wait_for(ser, "guest-exit: press a key", 15)
+    w, h, rgb = screendump(mon, ppm)
+    one_wall = color_frac_view(rgb, w, h, RAY_WALL)
+    if not 0.60 < one_wall < 0.75:
+        raise SystemExit(f"{tag}: ray one-frame wall {one_wall:.3f}")
+    mon_cmd(mon, "sendkey spc")
+    out = wait_for(ser, "llm-unikernel> ", 10).decode(errors="replace")
+    m = re.search(r"ray: ran its frames after 1 vsyncs, .* (\d+) fills", out)
+    ray_fills = int(m.group(1)) if m else -1
+    if ray_fills != 3:
+        raise SystemExit(f"{tag}: ray one frame should be 3 fills:\n{out}")
+
     # Phase 10: the linked column, facing +x into a wall 1.5 cells away, then
     # turned 90 degrees with sixteen `d` keys (4 angle units each). The east
     # view is a wall band; the south view's band starts lower, so row h/5 is
@@ -666,6 +689,47 @@ def guest_checks(ser, mon, tag):
         raise SystemExit(
             f"{tag}: ray east band {east_band:.3f} top {east_top:.3f} "
             f"bot {east_bot:.3f} wall {east_wall:.3f}")
+    # Movement. One step is 0.25 cells. Three steps back put the east wall
+    # at 2.25 cells, so the band is about 1/2.25 of the view instead of 1/1.5.
+    # Three steps forward land on the spawn again.
+    tap_keys(mon, "s", 3)
+    time.sleep(0.8)
+    w, h, rgb = screendump(mon, ppm)
+    moved_wall = color_frac_view(rgb, w, h, RAY_WALL)
+    moved_top = row_frac_view(rgb, w, 0, RAY_CEIL)
+    write_png(os.path.join(BUILD, f"guest-ray-move-{tag}.png"), w, h, rgb)
+    if not 0.32 < moved_wall < 0.55 or moved_top < 0.98:
+        raise SystemExit(f"{tag}: ray move wall {moved_wall:.3f} top {moved_top:.3f}")
+    tap_keys(mon, "w", 3)
+    time.sleep(0.8)
+    w, h, rgb = screendump(mon, ppm)
+    back_wall = color_frac_view(rgb, w, h, RAY_WALL)
+    if abs(back_wall - east_wall) > 0.03:
+        raise SystemExit(f"{tag}: ray move did not return: {east_wall:.3f} -> {back_wall:.3f}")
+    # Walls. Five steps reach x=14.75, the last open cell before the east
+    # wall, and the wall fills the view. Eight more forward steps must not
+    # stick. Five steps back restore the spawn, which a guest that walked
+    # through the wall cannot do.
+    tap_keys(mon, "w", 5)
+    time.sleep(0.8)
+    w, h, rgb = screendump(mon, ppm)
+    near_wall = color_frac_view(rgb, w, h, RAY_WALL)
+    write_png(os.path.join(BUILD, f"guest-ray-wall-{tag}.png"), w, h, rgb)
+    if near_wall < 0.95:
+        raise SystemExit(f"{tag}: ray against the wall {near_wall:.3f}")
+    tap_keys(mon, "w", 8)
+    time.sleep(0.5)
+    w, h, rgb = screendump(mon, ppm)
+    stuck_wall = color_frac_view(rgb, w, h, RAY_WALL)
+    if stuck_wall < 0.95 or abs(stuck_wall - near_wall) > 0.03:
+        raise SystemExit(
+            f"{tag}: ray walked through the wall: near {near_wall:.3f} stuck {stuck_wall:.3f}")
+    tap_keys(mon, "s", 5)
+    time.sleep(0.8)
+    w, h, rgb = screendump(mon, ppm)
+    restored = color_frac_view(rgb, w, h, RAY_WALL)
+    if abs(restored - east_wall) > 0.03:
+        raise SystemExit(f"{tag}: ray wall restore {east_wall:.3f} -> {restored:.3f}")
     for _ in range(16):
         mon_cmd(mon, "sendkey d")
         time.sleep(0.04)
@@ -710,12 +774,69 @@ def guest_checks(ser, mon, tag):
         raise SystemExit(
             f"{tag}: ray open door {open_door:.3f} sprite {open_sprite:.3f} "
             f"wall {open_wall:.3f} center {center.hex()}")
+    # Hitscan. Still facing the door, the enemy is a full cell off the ray,
+    # outside the quarter-cell radius. f must leave it up. Five d taps are
+    # 20 angle units and put the enemy under the shot; the billboard changes.
+    tap_keys(mon, "f")
+    time.sleep(0.8)
+    w, h, rgb = fullest_shot(mon, ppm, RAY_SPRITE)
+    miss_sprite = color_frac_view(rgb, w, h, RAY_SPRITE)
+    miss_down = color_frac_view(rgb, w, h, RAY_DOWN)
+    cx = view_w(w) // 2
+    miss_center = rgb[((h // 2) * w + cx) * 3:((h // 2) * w + cx) * 3 + 3]
+    write_png(os.path.join(BUILD, f"guest-ray-miss-{tag}.png"), w, h, rgb)
+    if miss_center != RAY_WALL or not 0.15 < miss_sprite < 0.28 or miss_down > 0.002:
+        raise SystemExit(
+            f"{tag}: ray miss sprite {miss_sprite:.3f} down {miss_down:.3f} "
+            f"center {miss_center.hex()}")
+    tap_keys(mon, "d", 5)
+    tap_keys(mon, "f")
+    time.sleep(0.8)
+    w, h, rgb = fullest_shot(mon, ppm, RAY_DOWN)
+    hit_sprite = color_frac_view(rgb, w, h, RAY_SPRITE)
+    hit_down = color_frac_view(rgb, w, h, RAY_DOWN)
+    cx = view_w(w) // 2
+    hit_center = rgb[((h // 2) * w + cx) * 3:((h // 2) * w + cx) * 3 + 3]
+    write_png(os.path.join(BUILD, f"guest-ray-hit-{tag}.png"), w, h, rgb)
+    if hit_center != RAY_DOWN or hit_sprite > 0.02 or not 0.08 < hit_down < 0.45:
+        raise SystemExit(
+            f"{tag}: ray hit sprite {hit_sprite:.3f} down {hit_down:.3f} "
+            f"center {hit_center.hex()}")
     mon_cmd(mon, "sendkey q")
     wait_for(ser, "guest-exit: press a key", 10)
     mon_cmd(mon, "sendkey spc")
     out = wait_for(ser, "llm-unikernel> ", 10).decode(errors="replace")
     if "ray: halted after" not in out:
         raise SystemExit(f"{tag}: ray did not halt cleanly:\n{out}")
+
+    # Diagonal slide. Eight `d` is 45 degrees. Twenty steps into the east
+    # wall must keep moving on y; a combined-cell test stops both axes.
+    # Eight more `d` faces south. The center column then hits the south
+    # wall at about 3.0 cells, or about 5.1 if y was blocked with x.
+    # Row 36% is wall only for the closer one. The center row is wall
+    # either way, and the enemy is behind the player.
+    ser.sendall(b"ray\r")
+    time.sleep(0.4)
+    tap_keys(mon, "d", 8)
+    tap_keys(mon, "w", 20)
+    tap_keys(mon, "d", 8)
+    time.sleep(0.8)
+    w, h, rgb = screendump(mon, ppm)
+    cx = view_w(w) // 2
+    def view_pix(y):
+        return bytes(rgb[(y * w + cx) * 3:(y * w + cx) * 3 + 3])
+    slide_mid = view_pix(h // 2)
+    slide_row = view_pix(h * 36 // 100)
+    write_png(os.path.join(BUILD, f"guest-ray-slide-{tag}.png"), w, h, rgb)
+    if slide_mid != RAY_WALL or slide_row != RAY_WALL:
+        raise SystemExit(
+            f"{tag}: ray slide mid {slide_mid.hex()} row {slide_row.hex()}")
+    mon_cmd(mon, "sendkey q")
+    wait_for(ser, "guest-exit: press a key", 10)
+    mon_cmd(mon, "sendkey spc")
+    out = wait_for(ser, "llm-unikernel> ", 10).decode(errors="replace")
+    if "ray: halted after" not in out:
+        raise SystemExit(f"{tag}: ray slide did not halt cleanly:\n{out}")
 
     for name, exit_kind, patterns in BAD_GUESTS:
         ser.sendall(f"run {name}\r".encode())
@@ -728,8 +849,10 @@ def guest_checks(ser, mon, tag):
             if not re.search(pat, out):
                 raise SystemExit(f"{tag}: {name} report does not match {pat!r}:\n{out}")
     return (f"  rect ok, pong {secs:.1f} s {vsyncs} frames, paddle {y0}->{y1},"
-            f" ray east {east_wall:.2f} south {south_wall:.2f}"
-            f" north door {north_door:.3f} sprite {north_sprite:.3f},"
+            f" ray east {east_wall:.2f} moved {moved_wall:.2f} wall {near_wall:.2f}"
+            f" south {south_wall:.2f}"
+            f" north door {north_door:.3f} sprite {north_sprite:.3f} hit {hit_down:.2f}"
+            f" fills {ray_fills} slide ok,"
             f" {len(BAD_GUESTS)} sandbox violations caught")
 
 

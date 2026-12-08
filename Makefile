@@ -27,7 +27,7 @@ CFLAGS := -std=c11 -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
 	-fno-asynchronous-unwind-tables -fno-builtin -mno-red-zone \
 	-mgeneral-regs-only -m64 -march=x86-64 -mtune=generic \
 	-Wall -Wextra -Werror -O2 \
-	-I include -I arch/$(ARCH) -MMD -MP
+	-I include -I arch/$(ARCH) -I $(BUILD) -MMD -MP
 
 LDFLAGS := -nostdlib -static -z max-page-size=0x1000 \
 	-T arch/$(ARCH)/linker.ld
@@ -55,7 +55,9 @@ C_SRCS := \
 	arch/$(ARCH)/apic.c \
 	arch/$(ARCH)/sandbox.c \
 	arch/$(ARCH)/idt.c \
-	arch/$(ARCH)/ps2.c
+	arch/$(ARCH)/ps2.c \
+	arch/$(ARCH)/modeldisk.c \
+	arch/$(ARCH)/smp.c
 
 # The model engine is the one part built with vector instructions (AVX2,
 # FMA, F16C: x86-64-v3). Nothing else may use SSE: interrupt handlers do not
@@ -150,6 +152,7 @@ $(BUILD)/host/llm_host: $(LLM_SRCS) tools/llm_host.c include/llm.h kernel/llm/ll
 test-llm: $(BUILD)/host/llm_host $(ELF)
 	python3 tools/pack_model.py --synthetic $(BUILD)/tiny.bin
 	$(BUILD)/host/llm_host $(BUILD)/tiny.bin prefillcheck 70
+	$(BUILD)/host/llm_host $(BUILD)/tiny.bin quantcheck | grep -qx 'quantcheck max_abs_milli 1306 greedy_mismatch 87/89'
 	$(MAKE) iso-model MODEL_BIN=$(BUILD)/tiny.bin MODEL_GGUF= MODEL_ISO=$(BUILD)/llm-unikernel-tiny.iso
 	python3 scripts/llm_test.py
 
@@ -170,6 +173,13 @@ $(EFI_IMG): $(EFI) $(ELF) scripts/mkefiimg.sh
 $(ELF): $(OBJS) arch/$(ARCH)/linker.ld
 	ld $(LDFLAGS) -o $@ $(OBJS)
 	grub-file --is-x86-multiboot2 $@
+
+$(BUILD)/ap_blob.h: arch/$(ARCH)/ap.asm
+	@mkdir -p $(dir $@)
+	$(NASM) -f bin -o $(BUILD)/ap.bin $<
+	python3 -c 'import pathlib,sys; b=pathlib.Path(sys.argv[1]).read_bytes(); pathlib.Path(sys.argv[2]).write_text("static const unsigned char ap_blob[] = {" + ",".join(str(x) for x in b) + "};\nstatic const unsigned ap_blob_len = %d;\n" % len(b))' $(BUILD)/ap.bin $@
+
+$(BUILD)/arch/$(ARCH)/smp.o: $(BUILD)/ap_blob.h
 
 $(BUILD)/arch/$(ARCH)/boot.o: arch/$(ARCH)/boot.asm
 	@mkdir -p $(dir $@)

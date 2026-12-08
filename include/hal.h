@@ -24,10 +24,19 @@ void hal_reboot(void);
 #define HAL_FPU_SSE 1
 #define HAL_FPU_AVX2_FMA 2
 int hal_fpu_init(void);
+/* Start application processors. One CPU if the firmware lists no others or
+   one of them does not answer. hal_ncpus is 1 before this runs. */
+void hal_smp_init(void);
+int hal_ncpus(void);
 /* Identity-map RAM above the boot map (4 GiB), up to HAL_MAP_LIMIT. 0 on
    success. */
 #define HAL_MAP_LIMIT 0x1000000000ull /* 64 GiB */
 int hal_map_ram(uint64_t base, uint64_t length);
+struct boot_info;
+/* If the boot already supplied a module named "model", do nothing. Otherwise
+   look for a disk whose first sector is the load header and read that payload
+   into one RAM range, listed as the module. Returns 1 when it added one. */
+int hal_load_model(struct boot_info *info);
 void hal_halt(void) __attribute__((noreturn));
 
 #endif
