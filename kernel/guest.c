@@ -32,6 +32,7 @@ static uint64_t service(uint64_t id, const uint64_t a[5], int *stop) {
         return c < 0 ? 0 : (uint64_t)c;
     }
     case ABI_VSYNC:
+        world_tick();
         sandbox_vsync();
         return 0;
     case ABI_TICKS:
@@ -140,6 +141,7 @@ int guest_run_args(const char *src, const uint64_t args[3], uint64_t frames,
         struct guest_image img = {code, out.code_len, data, out.data_len, out.entry,
                                   {args[0], args[1], args[2]}};
         current = &rep->result;
+        world_reset_actors();
         sandbox_run(&img, service, frames, &rep->result);
         if (rep->result.exit == GUEST_FAULT || rep->result.exit == GUEST_TIMEOUT ||
             rep->result.exit == GUEST_STOPPED) {
