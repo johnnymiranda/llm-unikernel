@@ -36,6 +36,9 @@ int64_t world_sprite_y(int64_t index);
 uint32_t world_sprite_rgb(int64_t index);
 /* 1 if that sprite was visible and is now clear. */
 int world_sprite_hit(int64_t index);
+/* The column reports the player each frame. Within 1.25 cells the enemy
+   leaves the patrol and walks up to the player. */
+void world_player_at(int64_t x, int64_t y);
 /* Each guest starts the patrol over, including a sprite a previous run shot. */
 void world_reset_actors(void);
 /* One patrol step. The guest calls this from vsync, after it has drawn. */

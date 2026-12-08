@@ -71,6 +71,9 @@ static uint64_t service(uint64_t id, const uint64_t a[5], int *stop) {
         return world_sprite_rgb((int64_t)a[0]);
     case ABI_SPRITE_HIT:
         return (uint64_t)world_sprite_hit((int64_t)a[0]);
+    case ABI_PLAYER_AT:
+        world_player_at((int64_t)a[0], (int64_t)a[1]);
+        return 0;
     default:
         return (uint64_t)-1;
     }

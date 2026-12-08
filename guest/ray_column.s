@@ -4,6 +4,8 @@
 ; `ray` links ray_door.s, ray_shot.s, and ray_sprite.s after this file. An unknown key
 ; jumps to more_keys. draw_view calls draw_sprites once the columns are up.
 ; w/s move, a/d turn, q quits. Positions are 16.16 cell units.
+; draw_view reports the player with player_at. Within 1.25 cells the kernel
+; walks the enemy off its row.
 
 STRIDE equ 8
 TURN   equ 4
@@ -114,6 +116,9 @@ try_stop:
     ret
 
 draw_view:
+    mov rdi, [pos_x]
+    mov rsi, [pos_y]
+    call player_at
     mov rax, [ang]
     call cos_at
     mov [dir_x], rax
