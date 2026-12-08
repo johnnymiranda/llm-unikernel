@@ -28,6 +28,11 @@ int hal_fpu_init(void);
    success. */
 #define HAL_MAP_LIMIT 0x1000000000ull /* 64 GiB */
 int hal_map_ram(uint64_t base, uint64_t length);
+struct boot_info;
+/* If the boot already supplied a module named "model", do nothing. Otherwise
+   look for a disk whose first sector is the load header and read that payload
+   into one RAM range, listed as the module. Returns 1 when it added one. */
+int hal_load_model(struct boot_info *info);
 void hal_halt(void) __attribute__((noreturn));
 
 #endif

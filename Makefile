@@ -55,7 +55,8 @@ C_SRCS := \
 	arch/$(ARCH)/apic.c \
 	arch/$(ARCH)/sandbox.c \
 	arch/$(ARCH)/idt.c \
-	arch/$(ARCH)/ps2.c
+	arch/$(ARCH)/ps2.c \
+	arch/$(ARCH)/modeldisk.c
 
 # The model engine is the one part built with vector instructions (AVX2,
 # FMA, F16C: x86-64-v3). Nothing else may use SSE: interrupt handlers do not

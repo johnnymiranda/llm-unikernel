@@ -94,6 +94,8 @@ void llm_prefill(struct llm *m, const uint32_t *ids, uint32_t n, uint32_t pos);
    model and buf, which holds cap positions (llm_kv_bytes(m, cap) bytes).
    Restoring a prompt's keys and values is a memcpy, not a prefill. */
 uint64_t llm_kv_bytes(const struct llm *m, uint32_t cap);
+/* Bytes of KV actually resident. llm_open does not allocate the full cache. */
+uint64_t llm_kv_resident(const struct llm *m);
 void llm_kv_copy(struct llm *m, void *buf, uint32_t cap, uint32_t from, uint32_t to, int into_model);
 /* Pick the next token from the last logits. temp_milli 0 is greedy;
    otherwise temperature temp_milli/1000 with top-k and top-p

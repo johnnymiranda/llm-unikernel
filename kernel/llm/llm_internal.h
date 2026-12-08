@@ -11,6 +11,10 @@
 #ifndef LLM_BATCH
 #define LLM_BATCH 32 /* prompt tokens per weight pass */
 #endif
+/* KV is allocated in chunks of this many positions, the first time a
+   position in the chunk is written. 32 chunks cover an 8192 context. */
+#define LLM_KV_CHUNK 256u
+#define LLM_KV_MAX_CHUNKS 32u
 
 struct llm {
     const uint8_t *base;
@@ -21,7 +25,11 @@ struct llm {
     int8_t *xq;
     float *xs;
     void *xa; /* matmat scratch: |x| per 32-byte block */
-    uint16_t *kcache, *vcache; /* [layer][pos][kv_dim], IEEE half, as llama.cpp keeps them */
+    /* [layer * kv_nchunks + pos/LLM_KV_CHUNK]. Null until that chunk is written. */
+    uint16_t **kchunk, **vchunk;
+    uint32_t kv_nchunks;
+    uint64_t kv_chunk_bytes;
+    uint64_t kv_resident;
     struct llm_alloc a;
     struct {
         void *p;

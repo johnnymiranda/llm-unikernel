@@ -28,7 +28,9 @@ static int kv_dirty; /* something other than the agent warm-up wrote the KV cach
 static uint32_t temp_milli = 700, top_k = 20, top_p_milli = 800; /* Qwen3's non-thinking defaults */
 static uint64_t rng;
 static char status_text[64];
-static uint64_t peak_bytes; /* model module plus what llm_open allocated */
+static uint64_t peak_bytes; /* model module plus the engine's allocations, including KV taken so far */
+static uint64_t base_bytes; /* the same, before any KV chunk */
+static uint64_t free_before;
 static uint64_t prompt_tick; /* hal_ticks() when the shell can take a command */
 static uint64_t entry_tsc, prompt_tsc;
 static uint64_t tsc_per_us;
@@ -67,19 +69,23 @@ void model_init(const struct boot_info *info) {
         why = "the engine needs AVX2 and FMA; on Proxmox use CPU type host";
         return;
     }
-    /* K and V are two allocations of half the budget each, so the largest
-       free range bounds it; leave half of RAM for everything else. */
+    /* The budget is the KV a full context is allowed to grow to. It is not
+       allocated up front: chunks are taken as tokens are written. The largest
+       free range still bounds a chunk, and half of RAM stays for everything else. */
     uint64_t budget = mem_largest_free() * 2;
     if (budget > mem_free_bytes() / 2) {
         budget = mem_free_bytes() / 2;
     }
-    uint64_t free_before = mem_free_bytes();
+    free_before = mem_free_bytes();
     if (llm_open(&M, (const void *)(uintptr_t)mod->start, mod->end - mod->start, 0, budget,
                  &allocator, &why) != 0) {
         M = 0;
         return;
     }
-    peak_bytes = (mod->end - mod->start) + (free_before - mem_free_bytes());
+    /* Chunks of the KV cache are taken later. Leave them out of this base so a
+       shell allocation (the warm snapshot) is not reported as the model's peak. */
+    base_bytes = (mod->end - mod->start) + (free_before - mem_free_bytes());
+    peak_bytes = base_bytes;
     rng = rdtsc() | 1;
     for (int k = 0; k < NSPECIAL; k++) {
         special_id[k] = llm_token_find(M, special_text[k]);
@@ -615,7 +621,11 @@ void model_bench(void) {
             (unsigned long long)cycles_us(c0, c2));
     krate("prefill", (uint32_t)n, cycles_us(c0, c1));
     krate("decode", (uint32_t)(k - 1), cycles_us(d0, d1));
-    kprintf("peak_b %llu seed 1 temp 0\n", (unsigned long long)peak_bytes);
+    if (base_bytes + llm_kv_resident(M) > peak_bytes) {
+        peak_bytes = base_bytes + llm_kv_resident(M);
+    }
+    kprintf("peak_b %llu ctx %u kv_b %llu seed 1 temp 0\n", (unsigned long long)peak_bytes,
+            llm_ctx_len(M), (unsigned long long)llm_kv_resident(M));
     console_write("llbench tokens");
     for (int i = 0; i < k; i++) {
         kprintf(" %u", out[i]);

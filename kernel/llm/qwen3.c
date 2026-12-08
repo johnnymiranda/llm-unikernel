@@ -349,6 +349,18 @@ void llm_close(struct llm *m) {
     if (!m) {
         return;
     }
+    if (m->kchunk && m->h) {
+        uint64_t n = (uint64_t)m->h->n_layers * m->kv_nchunks;
+        uint64_t bytes = m->kv_chunk_bytes;
+        for (uint64_t i = 0; i < n; i++) {
+            if (m->kchunk[i]) {
+                m->a.free(m->kchunk[i], bytes);
+            }
+            if (m->vchunk && m->vchunk[i]) {
+                m->a.free(m->vchunk[i], bytes);
+            }
+        }
+    }
     struct llm_alloc a = m->a;
     for (int i = m->nallocs - 1; i >= 0; i--) {
         a.free(m->allocs[i].p, m->allocs[i].bytes);
@@ -397,6 +409,9 @@ int llm_open(struct llm **out, const void *image, uint64_t size, uint32_t ctx_le
     if (ctx_len > h->rope_len) {
         ctx_len = h->rope_len;
     }
+    if (ctx_len > LLM_KV_MAX_CHUNKS * LLM_KV_CHUNK) {
+        ctx_len = LLM_KV_MAX_CHUNKS * LLM_KV_CHUNK;
+    }
     struct llm *m = a->alloc(sizeof *m);
     if (!m) {
         *why = "out of memory";
@@ -431,10 +446,16 @@ int llm_open(struct llm **out, const void *image, uint64_t size, uint32_t ctx_le
     m->xq = grab(m, B * big);
     m->xs = grab(m, B * big / 32 * 4);
     m->xa = grab(m, B * big / 32 * 32);
-    m->kcache = grab(m, per_pos / 2 * ctx_len);
-    m->vcache = grab(m, per_pos / 2 * ctx_len);
+    /* The cache is not allocated here. A chunk of LLM_KV_CHUNK positions is
+       taken the first time a token lands in it, so a 4096 context costs the
+       positions actually written. */
+    m->kv_nchunks = (ctx_len + LLM_KV_CHUNK - 1) / LLM_KV_CHUNK;
+    m->kv_chunk_bytes = (uint64_t)LLM_KV_CHUNK * kv_dim * sizeof(uint16_t);
+    uint64_t nptr = (uint64_t)h->n_layers * m->kv_nchunks * sizeof(uint16_t *);
+    m->kchunk = grab(m, nptr);
+    m->vchunk = grab(m, nptr);
     if (!m->x || !m->xb || !m->xb2 || !m->q || !m->hb || !m->hb2 || !m->att || !m->logits ||
-        !m->xq || !m->xs || !m->xa || !m->kcache || !m->vcache) {
+        !m->xq || !m->xs || !m->xa || !m->kchunk || !m->vchunk) {
         llm_close(m);
         *why = "out of memory for the KV cache and activations";
         return -1;
@@ -459,6 +480,60 @@ static void rope(float *v, const float *cs, const float *sn, uint32_t half) {
         v[i] = a * cs[i] - b * sn[i];
         v[i + half] = a * sn[i] + b * cs[i];
     }
+}
+
+static int kv_ensure(struct llm *m, uint32_t layer, uint32_t pos) {
+    uint32_t ci = pos / LLM_KV_CHUNK;
+    uint64_t idx = (uint64_t)layer * m->kv_nchunks + ci;
+    if (m->kchunk[idx]) {
+        return 0;
+    }
+    uint64_t bytes = m->kv_chunk_bytes;
+    void *k = m->a.alloc(bytes);
+    void *v = m->a.alloc(bytes);
+    if (!k || !v) {
+        if (k) {
+            m->a.free(k, bytes);
+        }
+        if (v) {
+            m->a.free(v, bytes);
+        }
+        return -1;
+    }
+    m->kchunk[idx] = k;
+    m->vchunk[idx] = v;
+    m->kv_resident += bytes * 2;
+    return 0;
+}
+
+/* Store n tokens of K and V starting at pos. A step can cross one chunk. */
+static int kv_write(struct llm *m, uint32_t layer, uint32_t pos, uint32_t n, const float *kc,
+                    const float *vc, uint64_t kv_dim) {
+    uint32_t done = 0;
+    while (done < n) {
+        uint32_t p = pos + done;
+        uint32_t slot = p % LLM_KV_CHUNK;
+        uint32_t npos = LLM_KV_CHUNK - slot;
+        if (npos > n - done) {
+            npos = n - done;
+        }
+        if (kv_ensure(m, layer, p) != 0) {
+            return -1;
+        }
+        uint64_t idx = (uint64_t)layer * m->kv_nchunks + p / LLM_KV_CHUNK;
+        to_f16(m->kchunk[idx] + (uint64_t)slot * kv_dim, kc + (uint64_t)done * kv_dim,
+               (uint64_t)npos * kv_dim);
+        to_f16(m->vchunk[idx] + (uint64_t)slot * kv_dim, vc + (uint64_t)done * kv_dim,
+               (uint64_t)npos * kv_dim);
+        done += npos;
+    }
+    return 0;
+}
+
+static const uint16_t *kv_at(uint16_t *const *tab, const struct llm *m, uint32_t layer, uint32_t pos,
+                             uint64_t kv_dim, uint32_t kvh, uint32_t hd) {
+    uint16_t *base = tab[(uint64_t)layer * m->kv_nchunks + pos / LLM_KV_CHUNK];
+    return base + (uint64_t)(pos % LLM_KV_CHUNK) * kv_dim + (uint64_t)kvh * hd;
 }
 
 /* Run n <= LLM_BATCH tokens at positions pos..pos+n-1 through the model,
@@ -520,8 +595,9 @@ static void forward_batch(struct llm *m, const uint32_t *ids, uint32_t n, uint32
                 rope(kt + hh * hd, cs, sn, half);
             }
         }
-        to_f16(m->kcache + ((uint64_t)l * m->ctx + pos) * kv_dim, kc, (uint64_t)n * kv_dim);
-        to_f16(m->vcache + ((uint64_t)l * m->ctx + pos) * kv_dim, vc, (uint64_t)n * kv_dim);
+        if (kv_write(m, l, pos, n, kc, vc, kv_dim) != 0) {
+            return;
+        }
 
         /* Causal attention: token t sees positions 0..pos+t. */
         for (uint32_t t = 0; t < n; t++) {
@@ -533,7 +609,7 @@ static void forward_batch(struct llm *m, const uint32_t *ids, uint32_t n, uint32
                 uint32_t kvh = hh / group;
                 float mx = -3.0e38f;
                 for (uint32_t s = 0; s <= p; s++) {
-                    const uint16_t *k = m->kcache + ((uint64_t)l * m->ctx + s) * kv_dim + kvh * hd;
+                    const uint16_t *k = kv_at(m->kchunk, m, l, s, kv_dim, kvh, hd);
                     float a = dot_f16(qh, k, hd) * scale;
                     m->att[s] = a;
                     if (a > mx) {
@@ -554,7 +630,7 @@ static void forward_batch(struct llm *m, const uint32_t *ids, uint32_t n, uint32
                 }
                 float inv = 1.0f / sum;
                 for (uint32_t s = 0; s <= p; s++) {
-                    const uint16_t *v = m->vcache + ((uint64_t)l * m->ctx + s) * kv_dim + kvh * hd;
+                    const uint16_t *v = kv_at(m->vchunk, m, l, s, kv_dim, kvh, hd);
                     axpy_f16(o + hh * hd, m->att[s] * inv, v, hd);
                 }
             }
@@ -711,24 +787,43 @@ uint64_t llm_kv_bytes(const struct llm *m, uint32_t cap) {
     return 2ull * m->h->n_layers * cap * kv_dim * sizeof(uint16_t);
 }
 
+uint64_t llm_kv_resident(const struct llm *m) {
+    return m->kv_resident;
+}
+
 void llm_kv_copy(struct llm *m, void *buf, uint32_t cap, uint32_t from, uint32_t to, int into_model) {
     uint64_t kv_dim = (uint64_t)m->h->n_kv_heads * m->h->head_dim;
     if (to > cap || to > m->ctx || from >= to) {
         return;
     }
     uint16_t *b = buf;
-    uint64_t rows = (uint64_t)(to - from) * kv_dim * sizeof(uint16_t);
     for (uint32_t l = 0; l < m->h->n_layers; l++) {
-        uint16_t *mk = m->kcache + ((uint64_t)l * m->ctx + from) * kv_dim;
-        uint16_t *mv = m->vcache + ((uint64_t)l * m->ctx + from) * kv_dim;
-        uint16_t *bk = b + ((uint64_t)l * cap + from) * kv_dim;
-        uint16_t *bv = b + ((uint64_t)(m->h->n_layers + l) * cap + from) * kv_dim;
-        if (into_model) {
-            memcpy(mk, bk, rows);
-            memcpy(mv, bv, rows);
-        } else {
-            memcpy(bk, mk, rows);
-            memcpy(bv, mv, rows);
+        uint32_t pos = from;
+        while (pos < to) {
+            uint32_t slot = pos % LLM_KV_CHUNK;
+            uint32_t npos = LLM_KV_CHUNK - slot;
+            if (npos > to - pos) {
+                npos = to - pos;
+            }
+            uint64_t bytes = (uint64_t)npos * kv_dim * sizeof(uint16_t);
+            uint64_t idx = (uint64_t)l * m->kv_nchunks + pos / LLM_KV_CHUNK;
+            uint16_t *bk = b + ((uint64_t)l * cap + pos) * kv_dim;
+            uint16_t *bv = b + ((uint64_t)(m->h->n_layers + l) * cap + pos) * kv_dim;
+            if (into_model) {
+                if (kv_ensure(m, l, pos) != 0) {
+                    return;
+                }
+                memcpy(m->kchunk[idx] + (uint64_t)slot * kv_dim, bk, bytes);
+                memcpy(m->vchunk[idx] + (uint64_t)slot * kv_dim, bv, bytes);
+            } else if (!m->kchunk[idx]) {
+                /* A chunk never written is the zeros the old full cache held. */
+                memset(bk, 0, bytes);
+                memset(bv, 0, bytes);
+            } else {
+                memcpy(bk, m->kchunk[idx] + (uint64_t)slot * kv_dim, bytes);
+                memcpy(bv, m->vchunk[idx] + (uint64_t)slot * kv_dim, bytes);
+            }
+            pos += npos;
         }
     }
 }
