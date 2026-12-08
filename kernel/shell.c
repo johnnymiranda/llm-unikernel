@@ -166,6 +166,8 @@ static void run_command(char *line) {
         model_set_temp(arg);
     } else if (strcmp(cmd, "llmtest") == 0) {
         model_test(arg);
+    } else if (strcmp(cmd, "llbench") == 0) {
+        model_bench();
     } else if (strcmp(cmd, "load") == 0) {
         int n = guest_load_user();
         kprintf("loaded     %d lines as program user\n", n);
@@ -242,6 +244,7 @@ int shell_readline(char *line, int cap) {
 
 void shell(void) {
     static char line[1024];
+    model_mark_prompt();
     for (;;) {
         prompt();
         top_level = 1;

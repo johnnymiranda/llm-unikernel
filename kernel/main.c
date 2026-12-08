@@ -78,6 +78,7 @@ static void cpu_proof(void) {
 }
 
 void kernel_main(const struct boot_info *info) {
+    model_mark_entry();
     g_boot = info;
     console_init(info);
 

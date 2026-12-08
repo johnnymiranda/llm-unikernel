@@ -273,9 +273,54 @@ static void matmat(float *out, uint32_t ldo, const struct llm *m, uint64_t off, 
     }
 }
 
+/* Two matrices, one activation, n == 1. Gate and up share x, so each block's
+   activation is loaded once and the two dots stay independent. Each matrix
+   keeps the even/odd accumulators of the one-token loop, in that order. */
+static void matmat2(float *out_a, float *out_b, const struct llm *m, uint64_t off_a, uint64_t off_b,
+                    uint32_t rows, uint32_t cols, const int8_t *xq, const float *xs, __m256i *xa) {
+    uint32_t nb = cols / 32;
+    const float *as = (const float *)(m->base + off_a);
+    const float *bs = (const float *)(m->base + off_b);
+    const int8_t *aq = (const int8_t *)(m->base + off_a + ALIGN64((uint64_t)rows * nb * 4));
+    const int8_t *bq = (const int8_t *)(m->base + off_b + ALIGN64((uint64_t)rows * nb * 4));
+    for (uint32_t i = 0; i < nb; i++) {
+        __m256i xv = _mm256_loadu_si256((const __m256i *)(xq + (uint64_t)i * 32));
+        xa[i] = _mm256_sign_epi8(xv, xv);
+    }
+    for (uint32_t r = 0; r < rows; r++) {
+        const int8_t *wa = aq + (uint64_t)r * cols;
+        const int8_t *wb = bq + (uint64_t)r * cols;
+        const float *sa = as + (uint64_t)r * nb;
+        const float *sb = bs + (uint64_t)r * nb;
+        __m256 ae = _mm256_setzero_ps(), ao = ae, be = ae, bo = ae;
+        uint32_t b = 0;
+        for (; b + 2 <= nb; b += 2) {
+            __m256i x0 = _mm256_loadu_si256((const __m256i *)(xq + b * 32));
+            __m256i x1 = _mm256_loadu_si256((const __m256i *)(xq + b * 32 + 32));
+            float d0 = xs[b], d1 = xs[b + 1];
+            ae = _mm256_fmadd_ps(_mm256_set1_ps(sa[b] * d0), dot_block(wa + b * 32, xa[b], x0), ae);
+            be = _mm256_fmadd_ps(_mm256_set1_ps(sb[b] * d0), dot_block(wb + b * 32, xa[b], x0), be);
+            ao = _mm256_fmadd_ps(_mm256_set1_ps(sa[b + 1] * d1), dot_block(wa + b * 32 + 32, xa[b + 1], x1), ao);
+            bo = _mm256_fmadd_ps(_mm256_set1_ps(sb[b + 1] * d1), dot_block(wb + b * 32 + 32, xa[b + 1], x1), bo);
+        }
+        for (; b < nb; b++) {
+            __m256i x0 = _mm256_loadu_si256((const __m256i *)(xq + b * 32));
+            float d0 = xs[b];
+            ae = _mm256_fmadd_ps(_mm256_set1_ps(sa[b] * d0), dot_block(wa + b * 32, xa[b], x0), ae);
+            be = _mm256_fmadd_ps(_mm256_set1_ps(sb[b] * d0), dot_block(wb + b * 32, xa[b], x0), be);
+        }
+        out_a[r] = hsum8(_mm256_add_ps(ae, ao));
+        out_b[r] = hsum8(_mm256_add_ps(be, bo));
+    }
+}
+
 /* One embedding row, dequantized. */
 static void embed_row(const struct llm *m, float *out, uint32_t token) {
     const struct llm_header *h = m->h;
+    if (token >= h->vocab) {
+        memset(out, 0, (uint64_t)h->dim * sizeof(float));
+        return;
+    }
     uint32_t nb = h->dim / 32;
     const float *ws = (const float *)(m->base + h->embed);
     const int8_t *wq = (const int8_t *)(m->base + h->embed + ALIGN64((uint64_t)h->vocab * nb * 4));
@@ -325,6 +370,11 @@ int llm_open(struct llm **out, const void *image, uint64_t size, uint32_t ctx_le
     }
     if (h->total_size > size) {
         *why = "packed model is truncated";
+        return -1;
+    }
+    if (h->n_kv_heads == 0 || h->n_heads == 0 || h->head_dim == 0 || h->dim == 0 ||
+        h->hidden_dim == 0 || h->vocab == 0 || h->rope_len == 0) {
+        *why = "model shape is not supported";
         return -1;
     }
     if (h->dim % 32 || h->hidden_dim % 32 || h->head_dim % 16 || h->n_heads % h->n_kv_heads ||
@@ -417,6 +467,12 @@ static void rope(float *v, const float *cs, const float *sn, uint32_t half) {
    per batch instead of once per token. The arithmetic per token is the same
    either way, so batching does not change a single logit. */
 static void forward_batch(struct llm *m, const uint32_t *ids, uint32_t n, uint32_t pos) {
+    if (n == 0 || pos >= m->ctx) {
+        return;
+    }
+    if (pos + n > m->ctx) {
+        n = m->ctx - pos;
+    }
     const struct llm_header *h = m->h;
     uint32_t dim = h->dim, hd = h->head_dim, half = hd / 2, hid = h->hidden_dim;
     uint32_t kv_dim = h->n_kv_heads * hd, q_dim = h->n_heads * hd;
@@ -519,8 +575,12 @@ static void forward_batch(struct llm *m, const uint32_t *ids, uint32_t n, uint32
                         m->xs + (uint64_t)t * (dim / 32));
         }
         PROF(0);
-        matmat(m->hb, hid, m, L->w_gate, hid, dim, m->xq, m->xs, n, m->xa);
-        matmat(m->hb2, hid, m, L->w_up, hid, dim, m->xq, m->xs, n, m->xa);
+        if (n == 1) {
+            matmat2(m->hb, m->hb2, m, L->w_gate, L->w_up, hid, dim, m->xq, m->xs, m->xa);
+        } else {
+            matmat(m->hb, hid, m, L->w_gate, hid, dim, m->xq, m->xs, n, m->xa);
+            matmat(m->hb2, hid, m, L->w_up, hid, dim, m->xq, m->xs, n, m->xa);
+        }
         PROF(4);
         {
             /* SiLU(gate) * up, eight at a time (hid is a multiple of 32). */
