@@ -16,5 +16,10 @@ int tools_count(void);
 /* The model's own instructions and notes, as system-prompt text ("" if none). */
 void tools_self(char *buf, uint32_t cap);
 void tools_print(void);
+/* Copy a notes mirror left by a previous boot back into RAM. Call after
+   mem_selftest and before anything builds a prompt. */
+void tools_restore(void);
+/* Print the standing instructions and the numbered notes. */
+void tools_notes(void);
 
 #endif

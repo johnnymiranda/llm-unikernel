@@ -856,6 +856,100 @@ def guest_checks(ser, mon, tag):
             f" {len(BAD_GUESTS)} sandbox violations caught")
 
 
+def notes_persist(firmware):
+    """Save a note, drop a second one, set instructions, reboot, and read them back.
+
+    The ordinary boot passes -no-reboot. This VM is allowed to reset, which is
+    the only way the notes page can still be there. A new process starts empty.
+    """
+    tag = f"notes-{firmware}"
+    serial_path = os.path.join(BUILD, f"serial-{tag}.sock")
+    if os.path.exists(serial_path):
+        os.remove(serial_path)
+    cmd = ["qemu-system-x86_64"] + machine_args("qemu", tag) + [
+        "-vga", "std",
+        "-nic", "none",
+        "-display", "none",
+        "-chardev", f"socket,id=ser,path={serial_path},server=on,wait=on",
+        "-serial", "chardev:ser",
+    ]
+    if firmware in ("uefi", "uefi-native"):
+        vars_path = os.path.join(BUILD, f"ovmf-vars-{tag}.fd")
+        shutil.copy(OVMF_VARS_SRC, vars_path)
+        cmd.extend([
+            "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
+            "-drive", f"if=pflash,format=raw,file={vars_path}",
+        ])
+    err_path = os.path.join(BUILD, f"qemu-{tag}.log")
+    err_file = open(err_path, "w")
+    proc = subprocess.Popen(cmd, stdout=err_file, stderr=subprocess.STDOUT)
+    ser = None
+    try:
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if os.path.exists(serial_path):
+                try:
+                    ser = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    ser.connect(serial_path)
+                    break
+                except OSError:
+                    ser.close()
+                    ser = None
+            if proc.poll() is not None:
+                err_file.flush()
+                raise SystemExit(f"{tag}: qemu exited early ({proc.returncode}); see {err_path}")
+            time.sleep(0.05)
+        if ser is None:
+            raise SystemExit(f"{tag}: serial socket never came up")
+
+        def shell(line, timeout):
+            ser.sendall(line.encode() + b"\r")
+            return wait_for(ser, "llm-unikernel> ", timeout).decode(errors="replace").replace("\r", "")
+
+        first = wait_for(ser, "llm-unikernel> ", BOOT_TIMEOUT, fail=GRUB_FAILURES)
+        if b"notes      restored" in first:
+            raise SystemExit(f"{tag}: a fresh boot already had notes:\n{first.decode(errors='replace')[-1500:]}")
+
+        remember = '{"name": "remember", "arguments": {"note": "persist-check"}}'
+        gone = '{"name": "remember", "arguments": {"note": "persist-gone"}}'
+        forget = '{"name": "forget", "arguments": {"n": 2}}'
+        instr = '{"name": "set_instructions", "arguments": {"text": "persist-rules"}}'
+        out = shell("toolcall " + remember, 20)
+        if "saved as note 1" not in out:
+            raise SystemExit(f"{tag}: remember:\n{out}")
+        out = shell("toolcall " + gone, 20)
+        if "saved as note 2" not in out:
+            raise SystemExit(f"{tag}: second remember:\n{out}")
+        out = shell("toolcall " + forget, 20)
+        if "forgot note 2" not in out:
+            raise SystemExit(f"{tag}: forget:\n{out}")
+        out = shell("toolcall " + instr, 20)
+        if "instructions replaced" not in out:
+            raise SystemExit(f"{tag}: set_instructions:\n{out}")
+        listed = shell("notes", 10)
+        if ("store      0x3145544f4e4d4c4c" not in listed or "note 1     persist-check" not in listed
+                or "persist-gone" in listed or "instructions persist-rules" not in listed):
+            raise SystemExit(f"{tag}: notes before reboot:\n{listed}")
+
+        ser.sendall(b"reboot\r")
+        wait_for(ser, "rebooting", 10)
+        wait_for(ser, "llm-unikernel: long mode", BOOT_TIMEOUT, fail=GRUB_FAILURES)
+        back = wait_for(ser, "llm-unikernel> ", BOOT_TIMEOUT).decode(errors="replace").replace("\r", "")
+        again = shell("notes", 10)
+        if ("notes      restored 1" not in back or "note 1     persist-check" not in again
+                or "persist-gone" in again or "instructions persist-rules" not in again
+                or "store      0x3145544f4e4d4c4c" not in again):
+            raise SystemExit(f"{tag}: notes did not survive reboot:\n{back[-2000:]}\n{again}")
+        return " notes persist"
+    finally:
+        if ser is not None:
+            ser.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        err_file.close()
+
+
 def boot(firmware, profile="qemu"):
     os.makedirs(BUILD, exist_ok=True)
     tag = firmware if profile == "qemu" else f"{firmware}-{profile}"
@@ -1031,6 +1125,8 @@ def boot(firmware, profile="qemu"):
                           + tool_checks(ser, tag))
         mon.sendall(b"quit\n")
         proc.wait(timeout=10)
+        if profile == "qemu" and not MODULE_MIB:
+            guest_note += notes_persist(firmware)
         timing = (f"  long mode at {times['llm-unikernel: long mode']:.2f}s,"
                   f" prompt at {prompt_at:.2f}s")
         if MODULE_MIB:

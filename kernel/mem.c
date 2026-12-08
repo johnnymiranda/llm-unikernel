@@ -23,9 +23,10 @@ struct range {
 
 static struct range free_list[MAX_RANGES];
 static int nfree;
-static struct range holes[BOOT_MAX_RESERVED + BOOT_MAX_MODULES + 2];
-static const char *hole_name[BOOT_MAX_RESERVED + BOOT_MAX_MODULES + 2];
+static struct range holes[BOOT_MAX_RESERVED + BOOT_MAX_MODULES + 3];
+static const char *hole_name[BOOT_MAX_RESERVED + BOOT_MAX_MODULES + 3];
 static int nholes;
+static int note_store;
 
 static uint64_t align_up(uint64_t v, uint64_t a) {
     return (v + a - 1) & ~(a - 1);
@@ -108,11 +109,44 @@ static void add_hole(uint64_t base, uint64_t length, const char *name) {
 
 #define MAX_HIGH 16
 
+static int range_covers(uint64_t base, uint64_t length, uint64_t b, uint64_t e) {
+    return length != 0 && b < base + length && e > base;
+}
+
+/* The notes page has to be ordinary RAM, and not a module, the framebuffer,
+   or a range the boot path already reserved. A module that lands here wins. */
+static int note_range_usable(const struct boot_info *info) {
+    uint64_t b = NOTE_STORE_PHYS;
+    uint64_t e = b + NOTE_STORE_BYTES;
+    for (int i = 0; i < info->reserved_count; i++) {
+        if (range_covers(info->reserved[i].base, info->reserved[i].length, b, e)) {
+            return 0;
+        }
+    }
+    for (int i = 0; i < info->module_count; i++) {
+        if (range_covers(info->modules[i].start, info->modules[i].end - info->modules[i].start, b, e)) {
+            return 0;
+        }
+    }
+    if (info->fb.present &&
+        range_covers(info->fb.addr, (uint64_t)info->fb.pitch * info->fb.height, b, e)) {
+        return 0;
+    }
+    for (int i = 0; i < info->mem_count; i++) {
+        const struct mem_region *r = &info->mem[i];
+        if (r->type == 1 && r->base <= b && r->base + r->length >= e) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 void mem_init(const struct boot_info *info) {
     struct range high[MAX_HIGH];
     int nhigh = 0;
     nfree = 0;
     nholes = 0;
+    note_store = 0;
     for (int i = 0; i < info->reserved_count; i++) {
         add_hole(info->reserved[i].base, info->reserved[i].length, info->reserved[i].what);
     }
@@ -122,6 +156,10 @@ void mem_init(const struct boot_info *info) {
     }
     if (info->fb.present) {
         add_hole(info->fb.addr, (uint64_t)info->fb.pitch * info->fb.height, "framebuffer");
+    }
+    if (nholes < (int)(sizeof holes / sizeof holes[0]) && note_range_usable(info)) {
+        add_hole(NOTE_STORE_PHYS, NOTE_STORE_BYTES, "notes");
+        note_store = 1;
     }
     for (int i = 0; i < info->mem_count; i++) {
         const struct mem_region *r = &info->mem[i];
@@ -262,6 +300,10 @@ static int fail(const char *why) {
     kprintf("pages      selftest FAIL: %s\n", why);
     console_set_color(COL_FG);
     return -1;
+}
+
+int mem_note_store(void) {
+    return note_store;
 }
 
 int mem_selftest(void) {
