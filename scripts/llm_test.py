@@ -113,10 +113,21 @@ def main():
         if not qgot or qgot[0] != want_q4:
             raise SystemExit("llm-test: quant 4 tokens differ\n  kernel "
                              + (qgot[0] if qgot else "<none>") + "\n  host   " + want_q4)
+        want_q2 = subprocess.run([host, TINY, "q2llmtest", str(STEPS), IDS],
+                                 capture_output=True, text=True, check=True).stdout.strip()
+        s.sendall(b"quant 2\r")
+        until("llm-unikernel> ", 60)
+        s.sendall(f"llmtest {STEPS} {IDS}\r".encode())
+        q2out = until("llm-unikernel> ", 600)
+        q2got = [l.strip() for l in q2out.splitlines() if l.startswith("llmtest ") and ":" in l]
+        if not q2got or q2got[0] != want_q2:
+            raise SystemExit("llm-test: quant 2 tokens differ\n  kernel "
+                             + (q2got[0] if q2got else "<none>") + "\n  host   " + want_q2)
         print(f"llm-test [{accel}, -cpu {cpu}]: {line[0].strip()}")
         print(f"llm-test: {STEPS} greedy tokens and logits identical to the host build "
               f"({time.time() - t0:.1f} s)")
         print("llm-test: quant 4 tokens identical to the host 4-bit path")
+        print("llm-test: quant 2 tokens identical to the host 2-bit path")
         print(f"llm-test: boot shell {shell_s:.3f}s you {you_s:.3f}s")
         print(f"llm-test: {metrics[0]}")
     finally:

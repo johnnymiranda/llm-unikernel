@@ -133,10 +133,12 @@ void model_quant(const char *arg) {
         console_write("quant      no model\n");
         return;
     }
-    if (arg && strcmp(arg, "4") == 0) {
+    if (arg && strcmp(arg, "2") == 0) {
+        bits = 2;
+    } else if (arg && strcmp(arg, "4") == 0) {
         bits = 4;
     } else if (!arg || strcmp(arg, "8") != 0) {
-        console_write("usage: quant 4|8\n");
+        console_write("usage: quant 2|4|8\n");
         return;
     }
     if (M) {

@@ -108,8 +108,9 @@ uint32_t llm_argmax(const struct llm *m, int32_t *logit_milli);
    which is the bit-identical one-core loop. The kernel sets this after it
    brings processors up; the host leaves it at 1. */
 void llm_set_parallel(int ncpus);
-/* Call before llm_open. 8 (the default) reads the packed Q8 weights. 4 builds
-   a second, 4-bit copy and runs that. The default path does not change. */
+/* Call before llm_open. 8 (the default) reads the packed Q8 weights. 4 or 2
+   builds a second copy at that width and runs that. The default path does
+   not change. */
 void llm_set_quant(int bits);
 
 #endif

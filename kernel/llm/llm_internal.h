@@ -31,11 +31,13 @@ struct llm {
     uint64_t kv_chunk_bytes;
     uint64_t kv_resident;
     struct llm_alloc a;
-    /* 4: weights were requantized to 4 bits per value at open. 8: the packed
-       Q8 image, which is the bit-identical path. */
+    /* 2 or 4: weights were requantized at open. 8: the packed Q8 image, which
+       is the bit-identical path. */
     int quant_bits;
     void *q4;
     int nq4;
+    void *q2;
+    int nq2;
     struct {
         void *p;
         uint64_t bytes;

@@ -153,6 +153,7 @@ test-llm: $(BUILD)/host/llm_host $(ELF)
 	python3 tools/pack_model.py --synthetic $(BUILD)/tiny.bin
 	$(BUILD)/host/llm_host $(BUILD)/tiny.bin prefillcheck 70
 	$(BUILD)/host/llm_host $(BUILD)/tiny.bin quantcheck | grep -qx 'quantcheck max_abs_milli 1300 greedy_mismatch 87/89'
+	$(BUILD)/host/llm_host $(BUILD)/tiny.bin quantcheck2 | grep -qx 'quantcheck2 max_abs_milli 2258 greedy_mismatch 87/89'
 	$(MAKE) iso-model MODEL_BIN=$(BUILD)/tiny.bin MODEL_GGUF= MODEL_ISO=$(BUILD)/llm-unikernel-tiny.iso
 	python3 scripts/llm_test.py
 

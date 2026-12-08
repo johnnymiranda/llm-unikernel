@@ -76,7 +76,7 @@ static void help(void) {
     console_write("ask X    one question to the model, answer streamed (esc stops)\n");
     console_write("chat     talk to the model; /reset clears it, esc on an empty line leaves\n");
     console_write("model    model shape, context, sampling; temp N sets temperature x1000\n");
-    console_write("quant 4|8  reload weights; 8 is the packed path, 4 is the opt-in\n");
+    console_write("quant 2|4|8  reload weights; 8 is the packed path, 2 and 4 are opt-in\n");
     console_write("agent    the model with tools, and it can write its own in assembly\n");
     console_write("tools    list the tools; toolcall JSON runs one without the model\n");
     console_write("notes    saved notes and standing instructions\n");

@@ -77,16 +77,25 @@ static int chat_ids(struct llm *m, const struct llm_header *h, const char *promp
 }
 
 int main(int argc, char **argv) {
-    /* q4llbench / q4llmtest run the same command on the opt-in 4-bit weights. */
-    if (argc >= 3 && strncmp(argv[2], "q4", 2) == 0) {
+    /* q2llbench / q4llbench run the same command on the opt-in weights.
+       quantcheck and quantcheck2 are exact names and keep their prefix. */
+    int qcheck = 0;
+    if (argc >= 3 && strcmp(argv[2], "quantcheck") == 0) {
+        qcheck = 4;
+    } else if (argc >= 3 && strcmp(argv[2], "quantcheck2") == 0) {
+        qcheck = 2;
+    } else if (argc >= 3 && strncmp(argv[2], "q2", 2) == 0) {
+        llm_set_quant(2);
+        argv[2] += 2;
+    } else if (argc >= 3 && strncmp(argv[2], "q4", 2) == 0) {
         llm_set_quant(4);
         argv[2] += 2;
     }
     int llbench = argc >= 3 && strcmp(argv[2], "llbench") == 0;
-    int quantcheck = argc >= 3 && strcmp(argv[2], "quantcheck") == 0;
+    int quantcheck = qcheck != 0;
     if (argc < 4 && !llbench && !quantcheck) {
         fprintf(stderr, "usage: llm_host MODEL tokenize TEXT | generate PROMPT N | "
-                        "sample PROMPT N TEMP_MILLI | raw IDS N | llbench | quantcheck\n");
+                        "sample PROMPT N TEMP_MILLI | raw IDS N | llbench | quantcheck | quantcheck2\n");
         return 2;
     }
     int fd = open(argv[1], O_RDONLY);
@@ -224,12 +233,12 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (quantcheck) {
-        /* The packed image is already Q8. This compares an opt-in 4-bit
-           requantization against that path on the fixed llmtest ids and the
-           llbench prompt. Logits are teacher-forced along the Q8 tokens.
+        /* The packed image is already Q8. This compares an opt-in 4-bit or
+           2-bit requantization against that path on the fixed llmtest ids and
+           the llbench prompt. Logits are teacher-forced along the Q8 tokens.
            Greedy counts are each path choosing its own next token. */
         struct llm *q4;
-        llm_set_quant(4);
+        llm_set_quant(qcheck);
         if (llm_open(&q4, img, st.st_size, HOST_CTX, 0, &a, &why) != 0) {
             fprintf(stderr, "llm_open q4: %s\n", why);
             return 1;
@@ -314,7 +323,8 @@ int main(int argc, char **argv) {
             }
         }
         int milli = (int)(maxd * 1000.0f + 0.5f);
-        printf("quantcheck max_abs_milli %d greedy_mismatch %d/%d\n", milli, mis, tot);
+        printf("%s max_abs_milli %d greedy_mismatch %d/%d\n",
+               qcheck == 2 ? "quantcheck2" : "quantcheck", milli, mis, tot);
         llm_close(q4);
         llm_close(m);
         /* NaN, or a Q4 batch that drifted from Q4 one token at a time. The
