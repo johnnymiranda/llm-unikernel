@@ -16,6 +16,8 @@ sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
 import bulk  # noqa: E402
 import catalog  # noqa: E402
+import motion  # noqa: E402
+import pick  # noqa: E402
 import train_sft  # noqa: E402
 import dialect  # noqa: E402
 import grpo  # noqa: E402
@@ -626,7 +628,7 @@ def test_round11_scale():
             fail(f"{prog['id']} stores data after start")
     rows = repair_pairs.dialect_error_rows()
     kinds = {row["mutation"] for row in rows}
-    need = {"reg16", "size", "badnum", "nolabel", "regval", "twomem", "abicall", "char"}
+    need = {"reg16", "size", "badnum", "nolabel", "regval", "twomem", "abicall", "char", "still"}
     if kinds != need:
         fail(f"dialect repairs: {kinds}")
     blob = "\n".join(row["repair"] for row in rows)
@@ -699,6 +701,85 @@ def test_round12_reward():
     print("round 12 reward ok")
 
 
+def test_round13_select():
+    bad = "start:\n    jne not_cross\n    call halt_guest\n"
+    fault = grpo.first_fault(bad)
+    if not fault or "not_cross" not in fault[2]:
+        fail(f"undefined label was accepted: {fault}")
+    good = "start:\n    call halt_guest\n"
+    if grpo.first_fault(good) is not None:
+        fail(f"a halt was faulted: {grpo.first_fault(good)}")
+    quote = "start:\n    cmp rax, 'up'\n    call halt_guest\n"
+    if not grpo.first_fault(quote) or grpo.first_fault(quote)[2] != "bad character constant":
+        fail(f"multi-byte quote was accepted: {grpo.first_fault(quote)}")
+    if motion.motion_keeps("loop", "still") or motion.motion_keeps("loop", "exit"):
+        fail("a still loop was kept")
+    if not motion.motion_keeps("loop", "move") or not motion.motion_keeps("halt", "exit"):
+        fail("a moving loop or a finished halt was dropped")
+    if not motion.motion_keeps("loop", "unknown"):
+        fail("an unreadable dump dropped the program")
+    top = grpo.shaped_reward("im_end", True, False, True, "start:\n    call fillrect\n")
+    capped = grpo.shaped_reward(
+        "im_end", True, False, True, "start:\n    call fillrect\n", copied=True)
+    if top != 4.0 or capped != 1.0:
+        fail(f"copy cap {top} {capped}")
+    calls = {"n": 0}
+
+    def draw_bad_then_good(user, purpose):
+        del user, purpose
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return bad, "im_end", "", 0
+        return good, "im_end", "", 0
+
+    picked = pick.pick_listing("task", draw_bad_then_good, k=2)
+    if not picked["accepted"] or picked["tries"] != 2:
+        fail(f"best of k: {picked}")
+
+    def draw_repair(user, purpose):
+        del user
+        if purpose == "listing":
+            return quote, "im_end", "", 0
+        return "cmp rax, 'a'", "im_end", "", 0
+
+    fixed = pick.pick_listing("task", draw_repair, k=1, repair=True)
+    if not fixed["accepted"] or not fixed["repaired"] or "cmp rax, 'a'" not in fixed["listing"]:
+        fail(f"repair pass: {fixed}")
+    calls["n"] = 0
+
+    def draw_first(user, purpose):
+        del user, purpose
+        calls["n"] += 1
+        return good, "im_end", "", 0
+
+    pick.pick_listing("task", draw_first, k=4)
+    if calls["n"] != 1:
+        fail(f"kept drawing after a clean listing: {calls['n']}")
+
+    def tok(text):
+        return list(range(len(text)))
+
+    rows = [{"kind": "program", "prompt": "draw a block", "program": good}]
+    user, assistant = train_sft.turns(rows[0])
+    pre_len = len("<|im_start|>user\n" + user + train_sft.ASSISTANT_OPEN)
+    post_len = len(assistant + "<|im_end|>")
+    data, clipped = train_sft.window(rows, tok, pre_len + 4)
+    if data or clipped != 1:
+        fail(f"a clipped row was trained: {len(data)} {clipped}")
+    data, clipped = train_sft.window(rows, tok, pre_len + post_len)
+    if clipped or len(data) != 1:
+        fail(f"a short row was dropped: {len(data)} {clipped}")
+    family = [prog for prog in bulk.programs() if prog["id"].startswith("bulk-cross-")]
+    if len(family) < 24:
+        fail(f"cross games {len(family)}")
+    if grpo.first_fault(family[0]["source"]):
+        fail(f"cross fault: {grpo.first_fault(family[0]['source'])}")
+    ok, err = flywheel.assemble(family[0]["source"])
+    if not ok:
+        fail(err)
+    print("round 13 select ok")
+
+
 def main():
     test_added_tokens_round_trip()
     test_key_mutations_not_starved()
@@ -719,6 +800,7 @@ def main():
     test_round10_coverage()
     test_round11_scale()
     test_round12_reward()
+    test_round13_select()
     print("pipeline tests ok")
 
 

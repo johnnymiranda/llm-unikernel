@@ -79,6 +79,11 @@ def encode(tok, row, max_len):
 
 
 def window(rows, tok, max_len):
+    """Token windows. A row that does not fit is dropped, not trained as a prefix.
+
+    The tail of a game is the frame loop. A clipped row would teach a listing
+    that never reaches it.
+    """
     data = []
     clipped = 0
     for row in rows:
@@ -86,8 +91,10 @@ def window(rows, tok, max_len):
         if not encoded:
             continue
         ids, labels, was = encoded
+        if was:
+            clipped += 1
+            continue
         data.append((ids, labels))
-        clipped += int(was)
     return data, clipped
 
 

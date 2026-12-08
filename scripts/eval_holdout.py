@@ -9,9 +9,13 @@ checks that a correct repair passes patch_at_1 while the original faulting
 line does not. It does not call a model.
 
 Generation uses the kernel's own engine (tools/llm_host): greedy `generate`,
-or `sample` when --temp-milli is set. The user turn is the same prefix plus
-the task that training uses. Repair turns use the kernel's own repair prompt,
-harvested from one sandbox failure, not the prefix.
+or `sample` when --temp-milli is set. `--candidates` draws up to that many
+listings and keeps the first that assembles, defines every label it uses,
+and uses one-byte character constants. `--repair-pass` asks for one
+replacement line when none of those pass. `--motion` rejects a pong or
+flappy candidate whose framebuffer does not change. The user turn is the
+same prefix plus the task that training uses. Repair turns use the kernel's
+own repair prompt, harvested from one sandbox failure, not the prefix.
 
 Every run prints the holdout leak check against training/out/sft.jsonl when
 that file exists, or against --corpus when a round wrote a different JSONL.
@@ -223,33 +227,66 @@ def _fail_row(task, meta, exc):
     return row
 
 
-def model_eval_isolated(iso, model_bin, n, game_n, temp_milli, task_timeout, send_timeout):
+def model_eval_isolated(iso, model_bin, n, game_n, temp_milli, task_timeout, send_timeout,
+                        candidates=1, repair=False, motion_check=False):
     """Generate every listing, then score each one on its own guest.
 
     A guest that stops reading serial is closed. The next task boots a new one.
     Listings are already in hand, so a wedged score does not drop the rest.
     """
+    import pick
     calls = []
     metas = []
     rates = []
-    for task in holdout.PROGRAMS:
-        budget = game_n if task["kind"] in ("pong", "flappy") else n
-        text, stop, rate, rc = generate(model_bin, dialect.user_text(task["prompt"]), budget, temp_milli)
-        rates.append(rate)
-        listing = dialect.extract_listing(text)
-        meta = {
-            "gen_rc": rc, "rate": rate, "stop": stop, "gen_tokens": budget,
-            "listing_lines": 0 if not listing else listing.count("\n"),
-            "listing": listing or "",
-        }
+    temp = temp_milli
+    if candidates > 1 and temp <= 0:
+        temp = 800
+        print("candidates > 1 with temp-milli 0; sampling at 800")
+    filter_vm = GuestVM(iso, send_timeout=send_timeout) if motion_check else None
+    try:
+        for task in holdout.PROGRAMS:
+            budget = game_n if task["kind"] in ("pong", "flappy") else n
 
-        def score(vm, task=task, listing=listing, meta=meta):
-            row = run_bounded(task_timeout, lambda: score_program(vm, task, listing))
-            row.update(meta)
-            return row
+            def draw(user, purpose, budget=budget, temp=temp):
+                ntok = 64 if purpose == "repair" else budget
+                return generate(model_bin, user, ntok, temp)
 
-        calls.append(score)
-        metas.append((task, meta))
+            checker = None
+            if filter_vm is not None and task["kind"] in ("pong", "flappy"):
+                def checker(listing, vm=filter_vm):
+                    import motion
+                    try:
+                        got = motion.picture_moves(vm, listing, min_pixels=1)
+                    except (OSError, TimeoutError, EOFError):
+                        return None
+                    if got["state"] in ("unknown", "asm"):
+                        return None
+                    return got["state"] == "move"
+
+            picked = pick.pick_listing(
+                dialect.user_text(task["prompt"]), draw, k=candidates,
+                repair=repair, motion=checker)
+            rates.append(picked["rate"])
+            listing = picked["listing"]
+            meta = {
+                "gen_rc": picked["rc"], "rate": picked["rate"], "stop": picked["stop"],
+                "gen_tokens": budget,
+                "listing_lines": 0 if not listing else listing.count("\n"),
+                "listing": listing or "",
+                "tries": picked["tries"], "repaired": picked["repaired"],
+                "accepted": picked["accepted"],
+            }
+
+            def score(vm, task=task, listing=listing, meta=meta):
+                row = run_bounded(task_timeout, lambda: score_program(vm, task, listing))
+                row.update(meta)
+                return row
+
+            calls.append(score)
+            metas.append((task, meta))
+    finally:
+        if filter_vm is not None:
+            filter_vm.close()
     for task in holdout.REPAIRS:
         def score_repair_task(vm, task=task):
             def body():
@@ -302,7 +339,8 @@ def summarize(rows):
         print(f"cap_hits    {caps}/{len(generated)}")
     for r in rows:
         bits = []
-        for k in ("assemble_ok", "run_ok", "smoke_ok", "patch_at_1", "stop", "exit", "vsyncs", "pixels"):
+        for k in ("assemble_ok", "run_ok", "smoke_ok", "patch_at_1", "stop", "exit",
+                  "vsyncs", "pixels", "tries", "repaired"):
             if k in r and r[k] != "":
                 bits.append(f"{k}={r[k]}")
         extra = r.get("detail") or ""
@@ -318,6 +356,12 @@ def main():
     p.add_argument("--game-tokens", type=int, default=3072,
                    help="generation cap for pong and flappy")
     p.add_argument("--temp-milli", type=int, default=0)
+    p.add_argument("--candidates", type=int, default=1,
+                   help="samples per program; keep the first that assembles")
+    p.add_argument("--repair-pass", action="store_true",
+                   help="one replacement line when every candidate is rejected")
+    p.add_argument("--motion", action="store_true",
+                   help="reject a pong or flappy candidate whose picture does not change")
     p.add_argument("--corpus", help="JSONL to leak-check. Default is training/out/sft.jsonl, else the seeds.")
     p.add_argument("--out", help="write the rows as JSON")
     p.add_argument("--task-timeout", type=int, default=300,
@@ -339,7 +383,7 @@ def main():
     if a.model_bin:
         ev, rates = model_eval_isolated(
             a.iso, a.model_bin, a.tokens, a.game_tokens, a.temp_milli,
-            a.task_timeout, a.send_timeout)
+            a.task_timeout, a.send_timeout, a.candidates, a.repair_pass, a.motion)
         rows.extend(ev)
         for rate in rates:
             if rate:
