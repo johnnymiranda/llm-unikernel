@@ -697,6 +697,16 @@ def guest_checks(ser, mon, tag):
         raise SystemExit(
             f"{tag}: ray north door {north_door:.3f} sprite {north_sprite:.3f} "
             f"center {center.hex()}")
+    # The sprite is beside this ray. A shot here misses.
+    mon_cmd(mon, "sendkey spc")
+    time.sleep(0.4)
+    w, h, rgb = fullest_shot(mon, ppm, RAY_SPRITE)
+    miss_door = color_frac_view(rgb, w, h, RAY_DOOR)
+    miss_sprite = color_frac_view(rgb, w, h, RAY_SPRITE)
+    write_png(os.path.join(BUILD, f"guest-ray-miss-{tag}.png"), w, h, rgb)
+    if not 0.02 < miss_door < 0.08 or not 0.15 < miss_sprite < 0.28:
+        raise SystemExit(
+            f"{tag}: ray miss door {miss_door:.3f} sprite {miss_sprite:.3f}")
     mon_cmd(mon, "sendkey e")
     time.sleep(0.8)
     w, h, rgb = fullest_shot(mon, ppm, RAY_SPRITE)
@@ -710,6 +720,23 @@ def guest_checks(ser, mon, tag):
         raise SystemExit(
             f"{tag}: ray open door {open_door:.3f} sprite {open_sprite:.3f} "
             f"wall {open_wall:.3f} center {center.hex()}")
+    # Five `d` keys from angle 192 land on 212. The square covers the center.
+    for _ in range(5):
+        mon_cmd(mon, "sendkey d")
+        time.sleep(0.04)
+    time.sleep(0.8)
+    w, h, rgb = fullest_shot(mon, ppm, RAY_SPRITE)
+    aim_sprite = color_frac_view(rgb, w, h, RAY_SPRITE)
+    write_png(os.path.join(BUILD, f"guest-ray-aim-{tag}.png"), w, h, rgb)
+    if not 0.18 < aim_sprite < 0.30:
+        raise SystemExit(f"{tag}: ray aim sprite {aim_sprite:.3f}")
+    mon_cmd(mon, "sendkey spc")
+    time.sleep(0.8)
+    w, h, rgb = fullest_shot(mon, ppm, RAY_SPRITE)
+    dead_sprite = color_frac_view(rgb, w, h, RAY_SPRITE)
+    write_png(os.path.join(BUILD, f"guest-ray-dead-{tag}.png"), w, h, rgb)
+    if dead_sprite > 0.005:
+        raise SystemExit(f"{tag}: ray dead sprite {dead_sprite:.3f}")
     mon_cmd(mon, "sendkey q")
     wait_for(ser, "guest-exit: press a key", 10)
     mon_cmd(mon, "sendkey spc")
@@ -729,7 +756,8 @@ def guest_checks(ser, mon, tag):
                 raise SystemExit(f"{tag}: {name} report does not match {pat!r}:\n{out}")
     return (f"  rect ok, pong {secs:.1f} s {vsyncs} frames, paddle {y0}->{y1},"
             f" ray east {east_wall:.2f} south {south_wall:.2f}"
-            f" north door {north_door:.3f} sprite {north_sprite:.3f},"
+            f" north door {north_door:.3f} sprite {north_sprite:.3f}"
+            f" aim {aim_sprite:.3f} dead {dead_sprite:.3f},"
             f" {len(BAD_GUESTS)} sandbox violations caught")
 
 

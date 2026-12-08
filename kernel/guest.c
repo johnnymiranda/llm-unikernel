@@ -68,6 +68,8 @@ static uint64_t service(uint64_t id, const uint64_t a[5], int *stop) {
         return (uint64_t)world_sprite_y((int64_t)a[0]);
     case ABI_SPRITE_RGB:
         return world_sprite_rgb((int64_t)a[0]);
+    case ABI_SPRITE_HIT:
+        return (uint64_t)world_sprite_hit((int64_t)a[0]);
     default:
         return (uint64_t)-1;
     }
@@ -298,7 +300,7 @@ const struct guest_prog *guest_find(const char *name) {
 /* Phase 10 generations, in link order. The first owns `start` and calls
    more_keys and draw_sprites, which the later files define. The map and
    the sprites are not listings; the kernel owns them. */
-static const char *const ray_parts[] = {"ray_column", "ray_door", "ray_sprite"};
+static const char *const ray_parts[] = {"ray_column", "ray_door", "ray_shot", "ray_sprite"};
 #define RAY_PAGES 16
 
 static char *link_parts(const char *const *names, int n, uint64_t pages) {
@@ -414,5 +416,5 @@ void guest_list(void) {
         }
         kprintf(" %s\n", guest_progs[i].about);
     }
-    kprintf("ray        linked column, door, and sprite\n");
+    kprintf("ray        linked column, door, shot, and sprite\n");
 }
