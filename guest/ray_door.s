@@ -1,15 +1,16 @@
 ; Door generation. `e` opens the door along the facing axis.
 ; Linked after the column. more_keys is that file's unknown-key hook.
+; Anything else is the shot generation's key.
 
 more_keys:
     cmp rax, 'e'
-    jne more_done
+    jne shot_key
     call open_facing
-more_done:
     jmp read_keys
 
 ; Walk the dominant axis, at most 8 cells. A wall stops the walk.
-; A door is cleared and the walk stops. The cell we stand in is not tested.
+; A door is cleared in the kernel and in the column's copy, and the walk
+; stops. The cell we stand in is not tested.
 open_facing:
     mov rax, [ang]
     call cos_at
@@ -56,7 +57,7 @@ open_dec_row:
 open_look:
     mov rdi, r14
     mov rsi, r15
-    call map_cell
+    call cell_at
     test rax, rax
     jz open_next
     mov rcx, rax
@@ -66,6 +67,9 @@ open_look:
     mov rdi, r14
     mov rsi, r15
     call door_open
+    test rax, rax
+    jz open_done
+    call cell_clear
     jmp open_done
 open_next:
     inc rbx

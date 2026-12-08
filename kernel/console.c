@@ -174,11 +174,12 @@ void console_fill_px(int64_t x, int64_t y, int64_t w, int64_t h, uint32_t rgb) {
         return;
     }
     uint32_t packed = pack(rgb & 0xFFFFFFu);
+    /* One store per pixel of the row. A scalar loop here was the cost of
+       every guest rectangle. */
     for (int64_t yy = y0; yy < y1; yy++) {
-        uint32_t *row = (uint32_t *)(fbmem + (uint64_t)yy * fb->pitch);
-        for (int64_t xx = x0; xx < x1; xx++) {
-            row[xx] = packed;
-        }
+        uint32_t *row = (uint32_t *)(fbmem + (uint64_t)yy * fb->pitch) + x0;
+        uint64_t count = (uint64_t)(x1 - x0);
+        __asm__ volatile("rep stosl" : "+D"(row), "+c"(count) : "a"(packed) : "memory");
     }
 }
 

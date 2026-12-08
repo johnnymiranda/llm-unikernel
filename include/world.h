@@ -12,11 +12,15 @@
    a ray ends. door_open clears a door cell, after which map_cell returns
    0 there. Sprites are not cells: sprite_n and sprite_x/y/rgb describe
    them. The column draws a closed door's color. The door generation opens
-   one. The sprite generation draws the billboards. */
+   one. The sprite generation draws the billboards. sprite_hit marks one
+   down; sprite_rgb then returns the down color instead of the up color.
+   world_reset closes every door and stands every sprite back up. */
 
 #define WORLD_WALL 0x6A3A28u
 #define WORLD_DOOR_COLOR 0x8C5A32u
 #define WORLD_DOOR 0x01000000u
+#define WORLD_SPRITE 0xA84838u
+#define WORLD_DOWN 0x6E8C74u
 
 int world_w(void);
 int world_h(void);
@@ -32,5 +36,8 @@ int world_sprite_n(void);
 int64_t world_sprite_x(int64_t index);
 int64_t world_sprite_y(int64_t index);
 uint32_t world_sprite_rgb(int64_t index);
+/* 1 if that sprite was up and is now down. */
+int world_sprite_hit(int64_t index);
+void world_reset(void);
 
 #endif
