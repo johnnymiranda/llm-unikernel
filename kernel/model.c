@@ -56,6 +56,8 @@ static uint64_t rdtsc(void) {
     return ((uint64_t)hi << 32) | lo;
 }
 
+static int open_model(void);
+
 void model_init(const struct boot_info *info) {
     for (int i = 0; i < info->module_count; i++) {
         if (strcmp(info->modules[i].name, "model") == 0) {
@@ -69,6 +71,12 @@ void model_init(const struct boot_info *info) {
         why = "the engine needs AVX2 and FMA; on Proxmox use CPU type host";
         return;
     }
+    llm_set_parallel(hal_ncpus());
+    llm_set_quant(8);
+    open_model();
+}
+
+static int open_model(void) {
     /* The budget is the KV a full context is allowed to grow to. It is not
        allocated up front: chunks are taken as tokens are written. The largest
        free range still bounds a chunk, and half of RAM stays for everything else. */
@@ -80,7 +88,7 @@ void model_init(const struct boot_info *info) {
     if (llm_open(&M, (const void *)(uintptr_t)mod->start, mod->end - mod->start, 0, budget,
                  &allocator, &why) != 0) {
         M = 0;
-        return;
+        return -1;
     }
     /* Chunks of the KV cache are taken later. Leave them out of this base so a
        shell allocation (the warm snapshot) is not reported as the model's peak. */
@@ -116,6 +124,33 @@ void model_init(const struct boot_info *info) {
     }
     *s = 0;
     console_status(status_text);
+    return 0;
+}
+
+void model_quant(const char *arg) {
+    int bits = 8;
+    if (!mod) {
+        console_write("quant      no model\n");
+        return;
+    }
+    if (arg && strcmp(arg, "4") == 0) {
+        bits = 4;
+    } else if (!arg || strcmp(arg, "8") != 0) {
+        console_write("usage: quant 4|8\n");
+        return;
+    }
+    if (M) {
+        llm_close(M);
+        M = 0;
+    }
+    pos = 0;
+    kv_dirty = 0;
+    llm_set_quant(bits);
+    if (open_model() != 0) {
+        kprintf("quant      failed: %s\n", why);
+        return;
+    }
+    kprintf("quant      %d\n", bits);
 }
 
 void model_line(void) {
@@ -624,8 +659,8 @@ void model_bench(void) {
     if (base_bytes + llm_kv_resident(M) > peak_bytes) {
         peak_bytes = base_bytes + llm_kv_resident(M);
     }
-    kprintf("peak_b %llu ctx %u kv_b %llu seed 1 temp 0\n", (unsigned long long)peak_bytes,
-            llm_ctx_len(M), (unsigned long long)llm_kv_resident(M));
+    kprintf("peak_b %llu ctx %u kv_b %llu cpus %d seed 1 temp 0\n", (unsigned long long)peak_bytes,
+            llm_ctx_len(M), (unsigned long long)llm_kv_resident(M), hal_ncpus());
     console_write("llbench tokens");
     for (int i = 0; i < k; i++) {
         kprintf(" %u", out[i]);

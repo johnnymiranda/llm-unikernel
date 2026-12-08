@@ -104,5 +104,12 @@ uint32_t llm_sample(struct llm *m, uint32_t temp_milli, uint32_t top_k, uint32_t
                     uint64_t *rng);
 /* For tests: the argmax and its logit * 1000, rounded. */
 uint32_t llm_argmax(const struct llm *m, int32_t *logit_milli);
+/* How many CPUs share a matvec. 1 (the default) runs every row on the caller,
+   which is the bit-identical one-core loop. The kernel sets this after it
+   brings processors up; the host leaves it at 1. */
+void llm_set_parallel(int ncpus);
+/* Call before llm_open. 8 (the default) reads the packed Q8 weights. 4 builds
+   a second, 4-bit copy and runs that. The default path does not change. */
+void llm_set_quant(int bits);
 
 #endif

@@ -1,4 +1,4 @@
-/* Qwen3 inference on one core: Q8_0 weights read in place from the packed
+/* Qwen3 inference: Q8_0 weights read in place from the packed
    image, f32 activations quantized to Q8 per 32-block for each matrix-vector
    product, AVX2 integer dot products, f32 attention with a KV cache.
 
@@ -30,6 +30,19 @@ static inline uint64_t tsc(void) {
 #define PROF_START
 #define PROF(i)
 #endif
+
+/* 1 runs every row on the caller. Above that, rows are split across CPUs.
+   Each row is still the loop below, so the logits do not move. */
+static int par_cpus = 1;
+static int want_quant = 8;
+
+void llm_set_parallel(int n) {
+    par_cpus = n > 1 ? n : 1;
+}
+
+void llm_set_quant(int bits) {
+    want_quant = bits == 4 ? 4 : 8;
+}
 
 /* ------------------------------------------------------------ math */
 
@@ -191,21 +204,38 @@ static inline __m256 dot_block(const int8_t *w, __m256i xa, __m256i xv) {
    ggml_vec_dot_q8_0_q8_0 does. Measured on a Ryzen 7 3800X, one core: this
    shape streams 16.4 GB/s of weights in decode (n = 1); four rows per pass
    sharing the activation loads managed only 11.8, and software prefetch made
-   either slower. The hardware prefetcher wants one sequential stream.
+   either slower. The hardware prefetcher wants one sequential stream. Extra
+   CPUs take disjoint spans of rows and run this same loop; a row's sum does
+   not depend on any other row.
 
    For a prompt (n up to LLM_BATCH), each 1 KiB row is read from memory once
    and reused from L1 for every token: prefill is bound by arithmetic, not by
    streaming the weights n times. */
-static void matmat(float *out, uint32_t ldo, const struct llm *m, uint64_t off, uint32_t rows,
-                   uint32_t cols, const int8_t *xq, const float *xs, uint32_t n, __m256i *xa) {
-    uint32_t nb = cols / 32;
-    const float *ws = (const float *)(m->base + off);
-    const int8_t *wq = (const int8_t *)(m->base + off + ALIGN64((uint64_t)rows * nb * 4));
-    for (uint32_t i = 0; i < n * nb; i++) {
-        __m256i xv = _mm256_loadu_si256((const __m256i *)(xq + (uint64_t)i * 32));
-        xa[i] = _mm256_sign_epi8(xv, xv);
-    }
-    for (uint32_t r = 0; r < rows; r++) {
+
+static void mat_rows(void *v, uint32_t r0, uint32_t r1);
+static void mat_rows2(void *v, uint32_t r0, uint32_t r1);
+
+struct row_job {
+    float *out;
+    float *out_b;
+    uint32_t ldo, cols, nb, n;
+    const float *ws, *ws_b;
+    const int8_t *wq, *wq_b;
+    const int8_t *xq;
+    const float *xs;
+    const __m256i *xa;
+};
+
+__attribute__((always_inline)) static inline void mat_rows_body(void *v, uint32_t r0, uint32_t r1) {
+    struct row_job *j = v;
+    uint32_t cols = j->cols, nb = j->nb, n = j->n, ldo = j->ldo;
+    const float *ws = j->ws;
+    const int8_t *wq = j->wq;
+    const int8_t *xq = j->xq;
+    const float *xs = j->xs;
+    const __m256i *xa = j->xa;
+    float *out = j->out;
+    for (uint32_t r = r0; r < r1; r++) {
         const int8_t *w = wq + (uint64_t)r * cols;
         const float *s = ws + (uint64_t)r * nb;
         uint32_t t = 0;
@@ -273,25 +303,50 @@ static void matmat(float *out, uint32_t ldo, const struct llm *m, uint64_t off, 
     }
 }
 
-/* Two matrices, one activation, n == 1. Gate and up share x, so each block's
-   activation is loaded once and the two dots stay independent. Each matrix
-   keeps the even/odd accumulators of the one-token loop, in that order. */
-static void matmat2(float *out_a, float *out_b, const struct llm *m, uint64_t off_a, uint64_t off_b,
-                    uint32_t rows, uint32_t cols, const int8_t *xq, const float *xs, __m256i *xa) {
+static void mat_q4(float *out, uint32_t ldo, const struct llm *m, uint64_t off, uint32_t rows,
+                   uint32_t cols, const int8_t *xq, const float *xs, uint32_t n, __m256i *xa);
+
+static void matmat(float *out, uint32_t ldo, const struct llm *m, uint64_t off, uint32_t rows,
+                   uint32_t cols, const int8_t *xq, const float *xs, uint32_t n, __m256i *xa) {
+    if (m->quant_bits == 4) {
+        mat_q4(out, ldo, m, off, rows, cols, xq, xs, n, xa);
+        return;
+    }
     uint32_t nb = cols / 32;
-    const float *as = (const float *)(m->base + off_a);
-    const float *bs = (const float *)(m->base + off_b);
-    const int8_t *aq = (const int8_t *)(m->base + off_a + ALIGN64((uint64_t)rows * nb * 4));
-    const int8_t *bq = (const int8_t *)(m->base + off_b + ALIGN64((uint64_t)rows * nb * 4));
-    for (uint32_t i = 0; i < nb; i++) {
+    const float *ws = (const float *)(m->base + off);
+    const int8_t *wq = (const int8_t *)(m->base + off + ALIGN64((uint64_t)rows * nb * 4));
+    for (uint32_t i = 0; i < n * nb; i++) {
         __m256i xv = _mm256_loadu_si256((const __m256i *)(xq + (uint64_t)i * 32));
         xa[i] = _mm256_sign_epi8(xv, xv);
     }
-    for (uint32_t r = 0; r < rows; r++) {
-        const int8_t *wa = aq + (uint64_t)r * cols;
-        const int8_t *wb = bq + (uint64_t)r * cols;
-        const float *sa = as + (uint64_t)r * nb;
-        const float *sb = bs + (uint64_t)r * nb;
+    struct row_job job = {out, 0, ldo, cols, nb, n, ws, 0, wq, 0, xq, xs, xa};
+    if (par_cpus > 1) {
+        llm_parallel(rows, mat_rows, &job);
+    } else {
+        mat_rows_body(&job, 0, rows);
+    }
+}
+
+/* Out of line so the parallel call has one copy. The one-CPU path inlines
+   the body at the call site, which is the loop that was there before. */
+static void mat_rows(void *v, uint32_t r0, uint32_t r1) {
+    mat_rows_body(v, r0, r1);
+}
+
+/* Two matrices, one activation, n == 1. Gate and up share x, so each block's
+   activation is loaded once and the two dots stay independent. Each matrix
+   keeps the even/odd accumulators of the one-token loop, in that order. */
+__attribute__((always_inline)) static inline void mat_rows2_body(void *v, uint32_t r0, uint32_t r1) {
+    struct row_job *j = v;
+    uint32_t cols = j->cols, nb = j->nb;
+    const int8_t *xq = j->xq;
+    const float *xs = j->xs;
+    const __m256i *xa = j->xa;
+    for (uint32_t r = r0; r < r1; r++) {
+        const int8_t *wa = j->wq + (uint64_t)r * cols;
+        const int8_t *wb = j->wq_b + (uint64_t)r * cols;
+        const float *sa = j->ws + (uint64_t)r * nb;
+        const float *sb = j->ws_b + (uint64_t)r * nb;
         __m256 ae = _mm256_setzero_ps(), ao = ae, be = ae, bo = ae;
         uint32_t b = 0;
         for (; b + 2 <= nb; b += 2) {
@@ -309,13 +364,47 @@ static void matmat2(float *out_a, float *out_b, const struct llm *m, uint64_t of
             ae = _mm256_fmadd_ps(_mm256_set1_ps(sa[b] * d0), dot_block(wa + b * 32, xa[b], x0), ae);
             be = _mm256_fmadd_ps(_mm256_set1_ps(sb[b] * d0), dot_block(wb + b * 32, xa[b], x0), be);
         }
-        out_a[r] = hsum8(_mm256_add_ps(ae, ao));
-        out_b[r] = hsum8(_mm256_add_ps(be, bo));
+        j->out[r] = hsum8(_mm256_add_ps(ae, ao));
+        j->out_b[r] = hsum8(_mm256_add_ps(be, bo));
     }
 }
 
+static void matmat2(float *out_a, float *out_b, const struct llm *m, uint64_t off_a, uint64_t off_b,
+                    uint32_t rows, uint32_t cols, const int8_t *xq, const float *xs, __m256i *xa) {
+    if (m->quant_bits == 4) {
+        matmat(out_a, rows, m, off_a, rows, cols, xq, xs, 1, xa);
+        matmat(out_b, rows, m, off_b, rows, cols, xq, xs, 1, xa);
+        return;
+    }
+    uint32_t nb = cols / 32;
+    const float *as = (const float *)(m->base + off_a);
+    const float *bs = (const float *)(m->base + off_b);
+    const int8_t *aq = (const int8_t *)(m->base + off_a + ALIGN64((uint64_t)rows * nb * 4));
+    const int8_t *bq = (const int8_t *)(m->base + off_b + ALIGN64((uint64_t)rows * nb * 4));
+    for (uint32_t i = 0; i < nb; i++) {
+        __m256i xv = _mm256_loadu_si256((const __m256i *)(xq + (uint64_t)i * 32));
+        xa[i] = _mm256_sign_epi8(xv, xv);
+    }
+    struct row_job job = {out_a, out_b, 0, cols, nb, 1, as, bs, aq, bq, xq, xs, xa};
+    if (par_cpus > 1) {
+        llm_parallel(rows, mat_rows2, &job);
+    } else {
+        mat_rows2_body(&job, 0, rows);
+    }
+}
+
+static void mat_rows2(void *v, uint32_t r0, uint32_t r1) {
+    mat_rows2_body(v, r0, r1);
+}
+
 /* One embedding row, dequantized. */
+static void embed_row_q4(const struct llm *m, float *out, uint32_t token);
+
 static void embed_row(const struct llm *m, float *out, uint32_t token) {
+    if (m->quant_bits == 4) {
+        embed_row_q4(m, out, token);
+        return;
+    }
     const struct llm_header *h = m->h;
     if (token >= h->vocab) {
         memset(out, 0, (uint64_t)h->dim * sizeof(float));
@@ -366,6 +455,256 @@ void llm_close(struct llm *m) {
         a.free(m->allocs[i].p, m->allocs[i].bytes);
     }
     a.free(m, sizeof *m);
+}
+
+/* One 4-bit copy of a Q8 matrix: nibble = quant + 8, quant in -8..7, one
+   fp32 scale per 32 weights. Built once at open, off the default path. */
+struct q4ref {
+    uint64_t off;
+    uint32_t rows, cols, nb;
+    const float *scales;
+    const uint8_t *nib;
+};
+
+static int q4_from_f(float x) {
+    int n = (int)(x >= 0.0f ? x + 0.5f : x - 0.5f);
+    if (n < -8) {
+        n = -8;
+    }
+    if (n > 7) {
+        n = 7;
+    }
+    return n;
+}
+
+static void pack_q4(float *ds, uint8_t *dn, const float *s8, const int8_t *q8, uint32_t rows,
+                    uint32_t cols) {
+    uint32_t nb = cols / 32;
+    for (uint32_t r = 0; r < rows; r++) {
+        for (uint32_t b = 0; b < nb; b++) {
+            const int8_t *q = q8 + ((uint64_t)r * cols + (uint64_t)b * 32);
+            float s = s8[(uint64_t)r * nb + b];
+            float amax = 0.0f;
+            for (int i = 0; i < 32; i++) {
+                float v = (float)q[i] * s;
+                if (v < 0.0f) {
+                    v = -v;
+                }
+                if (v > amax) {
+                    amax = v;
+                }
+            }
+            float d = amax / 7.0f;
+            ds[(uint64_t)r * nb + b] = d;
+            float id = d > 0.0f ? 1.0f / d : 0.0f;
+            uint8_t *nib = dn + (((uint64_t)r * cols + (uint64_t)b * 32) / 2);
+            for (int i = 0; i < 32; i += 2) {
+                int n0 = q4_from_f((float)q[i] * s * id);
+                int n1 = q4_from_f((float)q[i + 1] * s * id);
+                nib[i / 2] = (uint8_t)((n0 + 8) | ((n1 + 8) << 4));
+            }
+        }
+    }
+}
+
+static const struct q4ref *q4_get(const struct llm *m, uint64_t off) {
+    struct q4ref *t = m->q4;
+    for (int i = 0; i < m->nq4; i++) {
+        if (t[i].off == off) {
+            return &t[i];
+        }
+    }
+    return 0;
+}
+
+static int build_q4(struct llm *m) {
+    const struct llm_header *h = m->h;
+    enum { MAXM = 256 };
+    if ((uint64_t)h->n_layers * 7u + 1u > MAXM) {
+        return -1;
+    }
+    struct {
+        uint64_t off;
+        uint32_t rows, cols;
+    } spec[MAXM];
+    int ns = 0;
+    spec[ns].off = h->embed;
+    spec[ns].rows = h->vocab;
+    spec[ns].cols = h->dim;
+    ns++;
+    uint32_t q_dim = h->n_heads * h->head_dim;
+    uint32_t kv_dim = h->n_kv_heads * h->head_dim;
+    for (uint32_t l = 0; l < h->n_layers; l++) {
+        const struct llm_layer *L = &m->L[l];
+        uint64_t offs[7] = {L->wq, L->wk, L->wv, L->wo, L->w_gate, L->w_up, L->w_down};
+        uint32_t rows[7] = {q_dim, kv_dim, kv_dim, h->dim, h->hidden_dim, h->hidden_dim, h->dim};
+        uint32_t cols[7] = {h->dim, h->dim, h->dim, q_dim, h->dim, h->dim, h->hidden_dim};
+        for (int k = 0; k < 7; k++) {
+            spec[ns].off = offs[k];
+            spec[ns].rows = rows[k];
+            spec[ns].cols = cols[k];
+            ns++;
+        }
+    }
+    uint64_t bytes = ALIGN64((uint64_t)ns * sizeof(struct q4ref));
+    for (int i = 0; i < ns; i++) {
+        uint32_t nb = spec[i].cols / 32;
+        bytes += ALIGN64((uint64_t)spec[i].rows * nb * 4);
+        bytes += ALIGN64((uint64_t)spec[i].rows * (spec[i].cols / 2));
+    }
+    uint8_t *arena = grab(m, bytes);
+    if (!arena) {
+        return -1;
+    }
+    struct q4ref *tab = (struct q4ref *)arena;
+    uint64_t at = ALIGN64((uint64_t)ns * sizeof(struct q4ref));
+    for (int i = 0; i < ns; i++) {
+        uint32_t nb = spec[i].cols / 32;
+        float *scales = (float *)(arena + at);
+        at += ALIGN64((uint64_t)spec[i].rows * nb * 4);
+        uint8_t *nib = arena + at;
+        at += ALIGN64((uint64_t)spec[i].rows * (spec[i].cols / 2));
+        uint64_t q8_off = spec[i].off;
+        const float *s8 = (const float *)(m->base + q8_off);
+        const int8_t *q8 =
+            (const int8_t *)(m->base + q8_off + ALIGN64((uint64_t)spec[i].rows * nb * 4));
+        pack_q4(scales, nib, s8, q8, spec[i].rows, spec[i].cols);
+        tab[i].off = spec[i].off;
+        tab[i].rows = spec[i].rows;
+        tab[i].cols = spec[i].cols;
+        tab[i].nb = nb;
+        tab[i].scales = scales;
+        tab[i].nib = nib;
+    }
+    m->q4 = tab;
+    m->nq4 = ns;
+    return 0;
+}
+
+static inline __m256i q4_load(const uint8_t *nib) {
+    __m128i n = _mm_loadu_si128((const __m128i *)nib);
+    const __m128i mask = _mm_set1_epi8(0x0f);
+    const __m128i bias = _mm_set1_epi8(8);
+    __m128i lo = _mm_sub_epi8(_mm_and_si128(n, mask), bias);
+    __m128i hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(n, 4), mask), bias);
+    return _mm256_set_m128i(_mm_unpackhi_epi8(lo, hi), _mm_unpacklo_epi8(lo, hi));
+}
+
+static inline __m256 q4_dotreg(__m256i qv, __m256i xa, __m256i xv) {
+    __m256i prod = _mm256_maddubs_epi16(xa, _mm256_sign_epi8(qv, xv));
+    return _mm256_cvtepi32_ps(_mm256_madd_epi16(prod, _mm256_set1_epi16(1)));
+}
+
+static void q4_rows(void *v, uint32_t r0, uint32_t r1) {
+    struct row_job *j = v;
+    uint32_t cols = j->cols, nb = j->nb, n = j->n, ldo = j->ldo;
+    const float *sc = j->ws;
+    const uint8_t *nib = (const uint8_t *)j->wq;
+    const int8_t *xq = j->xq;
+    const float *xs = j->xs;
+    const __m256i *xa = j->xa;
+    float *out = j->out;
+    for (uint32_t r = r0; r < r1; r++) {
+        const uint8_t *nr = nib + ((uint64_t)r * cols) / 2;
+        const float *s = sc + (uint64_t)r * nb;
+        if (n == 1) {
+            __m256 e = _mm256_setzero_ps(), o = e;
+            uint32_t b = 0;
+            for (; b + 2 <= nb; b += 2) {
+                __m256i x0 = _mm256_loadu_si256((const __m256i *)(xq + b * 32));
+                __m256i x1 = _mm256_loadu_si256((const __m256i *)(xq + b * 32 + 32));
+                __m256i q0 = q4_load(nr + (uint64_t)b * 16);
+                __m256i q1 = q4_load(nr + (uint64_t)b * 16 + 16);
+                e = _mm256_fmadd_ps(_mm256_set1_ps(s[b] * xs[b]), q4_dotreg(q0, xa[b], x0), e);
+                o = _mm256_fmadd_ps(_mm256_set1_ps(s[b + 1] * xs[b + 1]), q4_dotreg(q1, xa[b + 1], x1), o);
+            }
+            for (; b < nb; b++) {
+                __m256i x0 = _mm256_loadu_si256((const __m256i *)(xq + b * 32));
+                __m256i q0 = q4_load(nr + (uint64_t)b * 16);
+                e = _mm256_fmadd_ps(_mm256_set1_ps(s[b] * xs[b]), q4_dotreg(q0, xa[b], x0), e);
+            }
+            out[r] = hsum8(_mm256_add_ps(e, o));
+            continue;
+        }
+        /* Same even/odd accumulators as the one-token loop, so a batch stays
+           close to one token at a time. The weight row is still read once. */
+        __m256 e[32], o[32];
+        for (uint32_t t = 0; t < n; t++) {
+            e[t] = _mm256_setzero_ps();
+            o[t] = e[t];
+        }
+        uint32_t b = 0;
+        for (; b + 2 <= nb; b += 2) {
+            __m256i q0 = q4_load(nr + (uint64_t)b * 16);
+            __m256i q1 = q4_load(nr + (uint64_t)b * 16 + 16);
+            for (uint32_t t = 0; t < n; t++) {
+                const int8_t *x = xq + (uint64_t)t * cols + b * 32;
+                __m256i x0 = _mm256_loadu_si256((const __m256i *)x);
+                __m256i x1 = _mm256_loadu_si256((const __m256i *)(x + 32));
+                float d0 = s[b] * xs[(uint64_t)t * nb + b];
+                float d1 = s[b + 1] * xs[(uint64_t)t * nb + b + 1];
+                e[t] = _mm256_fmadd_ps(_mm256_set1_ps(d0), q4_dotreg(q0, xa[(uint64_t)t * nb + b], x0), e[t]);
+                o[t] = _mm256_fmadd_ps(_mm256_set1_ps(d1),
+                                       q4_dotreg(q1, xa[(uint64_t)t * nb + b + 1], x1), o[t]);
+            }
+        }
+        for (; b < nb; b++) {
+            __m256i q0 = q4_load(nr + (uint64_t)b * 16);
+            for (uint32_t t = 0; t < n; t++) {
+                const int8_t *x = xq + (uint64_t)t * cols + b * 32;
+                __m256i x0 = _mm256_loadu_si256((const __m256i *)x);
+                float d0 = s[b] * xs[(uint64_t)t * nb + b];
+                e[t] = _mm256_fmadd_ps(_mm256_set1_ps(d0), q4_dotreg(q0, xa[(uint64_t)t * nb + b], x0), e[t]);
+            }
+        }
+        for (uint32_t t = 0; t < n; t++) {
+            out[(uint64_t)t * ldo + r] = hsum8(_mm256_add_ps(e[t], o[t]));
+        }
+    }
+}
+
+/* Out of line on purpose. Inlining this into the Q8 product pulls that
+   loop out of the forward pass and slows the default path. */
+__attribute__((noinline)) static void mat_q4(float *out, uint32_t ldo, const struct llm *m, uint64_t off,
+                   uint32_t rows, uint32_t cols, const int8_t *xq, const float *xs, uint32_t n,
+                   __m256i *xa) {
+    const struct q4ref *q = q4_get(m, off);
+    if (!q || n > 32) {
+        memset(out, 0, (uint64_t)n * rows * sizeof(float));
+        return;
+    }
+    uint32_t nb = cols / 32;
+    for (uint32_t i = 0; i < n * nb; i++) {
+        __m256i xv = _mm256_loadu_si256((const __m256i *)(xq + (uint64_t)i * 32));
+        xa[i] = _mm256_sign_epi8(xv, xv);
+    }
+    struct row_job job = {out, 0, ldo, cols, nb, n, q->scales, 0, (const int8_t *)q->nib, 0, xq, xs, xa};
+    if (par_cpus > 1) {
+        llm_parallel(rows, q4_rows, &job);
+    } else {
+        q4_rows(&job, 0, rows);
+    }
+}
+
+__attribute__((noinline)) static void embed_row_q4(const struct llm *m, float *out, uint32_t token) {
+    const struct llm_header *h = m->h;
+    const struct q4ref *q = q4_get(m, h->embed);
+    if (!q || token >= h->vocab) {
+        memset(out, 0, (uint64_t)h->dim * sizeof(float));
+        return;
+    }
+    uint32_t nb = h->dim / 32;
+    const uint8_t *nr = q->nib + ((uint64_t)token * h->dim) / 2;
+    const float *s = q->scales + (uint64_t)token * nb;
+    for (uint32_t b = 0; b < nb; b++) {
+        uint8_t bytes[16];
+        _mm_storeu_si128((__m128i *)bytes, _mm_loadu_si128((const __m128i *)(nr + (uint64_t)b * 16)));
+        float sc = s[b];
+        for (int i = 0; i < 16; i++) {
+            out[b * 32 + i * 2] = sc * (float)((int)(bytes[i] & 0x0f) - 8);
+            out[b * 32 + i * 2 + 1] = sc * (float)((int)(bytes[i] >> 4) - 8);
+        }
+    }
 }
 
 int llm_open(struct llm **out, const void *image, uint64_t size, uint32_t ctx_len,
@@ -460,6 +799,12 @@ int llm_open(struct llm **out, const void *image, uint64_t size, uint32_t ctx_le
         *why = "out of memory for the KV cache and activations";
         return -1;
     }
+    if (want_quant == 4 && build_q4(m) != 0) {
+        llm_close(m);
+        *why = "out of memory for the 4-bit weights";
+        return -1;
+    }
+    m->quant_bits = want_quant == 4 ? 4 : 8;
     *out = m;
     return 0;
 }

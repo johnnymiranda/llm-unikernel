@@ -92,6 +92,12 @@ static void parse_mb2(uint32_t info_phys) {
                     e += entry_size;
                 }
             }
+        } else if ((type == 14 || type == 15) && size >= 28) {
+            /* The tag holds a copy of the RSDP, not a pointer to it. Prefer
+               the longer revision-2 table when both tags are present. */
+            if (type == 15 || info.acpi_rsdp == 0) {
+                info.acpi_rsdp = (uint64_t)(uintptr_t)(p + 8);
+            }
         } else if (type == 3 && size >= 16 && info.module_count < BOOT_MAX_MODULES) {
             struct boot_module *m = &info.modules[info.module_count++];
             m->start = *(const uint32_t *)(p + 8);
@@ -129,6 +135,7 @@ void kentry_efi(const struct boot_info *src) {
     info.reserved_count = 0;
     boot_reserve(&info, (uint64_t)(uintptr_t)__image_start,
                  (uint64_t)(__image_end - __image_start), "kernel");
+    boot_reserve(&info, 0x8000, 0x1000, "trampoline");
     map_framebuffer();
     kernel_main(&info);
     hal_halt();
@@ -150,6 +157,7 @@ void kentry(uint32_t magic, uint32_t info_phys) {
     parse_mb2(info_phys);
     boot_reserve(&info, (uint64_t)(uintptr_t)__image_start,
                  (uint64_t)(__image_end - __image_start), "kernel");
+    boot_reserve(&info, 0x8000, 0x1000, "trampoline");
     boot_reserve(&info, info_phys, *(const uint32_t *)(uintptr_t)info_phys, "multiboot");
 
     map_framebuffer();
