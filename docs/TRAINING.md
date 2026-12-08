@@ -132,5 +132,34 @@ What round 1 did not teach:
 scripts/gpu_train.sh
 ```
 
-Run that from a checkout that already has `training/out/qwen3-0.6b.bin` and `training/out/qwen3-0.6b/`. Do not start it on CPU. The script writes three holdout files: `training/out/holdout-r1-3072.json` (the round-1 checkpoint scored again at 3072), `training/out/holdout-r2.json` (the 0.6B round 2), and `training/out/holdout-1.7b-r2.json` (the 1.7B fine-tune on the same JSONL). Read `cap_hits` in each file before comparing `smoke_ok`. A 7B model is still not the next step.
+Run that from a checkout that already has `training/out/qwen3-0.6b.bin` and `training/out/qwen3-0.6b/`, and does not yet have the round-2 weights. Do not start it on CPU. The script writes three holdout files: `training/out/holdout-r1-3072.json` (the round-1 checkpoint scored again at 3072), `training/out/holdout-r2.json` (the 0.6B round 2), and `training/out/holdout-1.7b-r2.json` (the 1.7B fine-tune on the same JSONL). Read `cap_hits` in each file before comparing `smoke_ok`. A 7B model is still not the next step.
+
+Measured 5 Dec 2026, from the tree before volley and the smoke gate. The flywheel kept 0 of 8 samples (7 cap, 1 `<|im_end|>`) and wrote 108 records: 53 programs and 55 repair rows, 8 distinct repair lines. Both fine-tunes were 100 optimizer steps, 7.41 epochs, max length 4096. 0.6B loss 0.034 in 89 s. 1.7B was fp32, loss 0.028 in 1085 s, peak 32147 of 32607 MiB. Holdout is greedy at 3072 tokens for pong and flappy.
+
+| Metric | Round 1 at 3072 | 0.6B round 2 | 1.7B round 2 |
+| --- | --- | --- | --- |
+| `assemble_ok` | 2/5 | 3/5 | 2/5 |
+| `run_ok` | 2/5 | 3/5 | 2/5 |
+| `smoke_ok` | 2/5 | 2/5 | 2/5 |
+| `patch_at_1` | 1/2 | 1/2 | 1/2 |
+| `cap_hits` | 3/7 | 2/7 | 0/7 |
+| leak | `0xF0C020`, `spc` | clean | clean |
+
+`smoke_ok` is still the two rectangles. 0.6B `pong-b` assembled, stopped on `<|im_end|>` at 21 lines, and halted after one vsync with nothing drawn. 0.6B `pong-a` and `flappy-a` hit the cap. 1.7B stopped on `<|im_end|>` for every prompt, and its pong and flappy listings (128, 168, and 114 lines) did not assemble. Both models answered `repair-div` with `mov rdx, 80`, which is one of the repeated rectangle repairs. `repair-null` passed with a line other than the reference. The judge only checks that the first repair round stopped faulting.
+
+Packed bins, not committed. 0.6B round 1 sha256 `95a7d310795540d0de5fc53493c98fd7e667524e8b50ae7fe86b85f291aa87e8`. 0.6B round 2 sha256 `4cdd4661753988ee22323efdc05c5fce54c8512435e139a5997ce5fb5530cdbb`. 1.7B round 2 sha256 `95857122e0dba79844cdfd9dc454b7a0d88bcbd0f5218107d5e7947ed95c5a1c`.
+
+Phase 7 stays met: 0.6B round 2 beats round 1 on `assemble_ok` and `run_ok`. Pong `smoke_ok` is still 0, so phase 8 is open. The 1.7B run did not beat the 0.6B checkpoint, so it is not the model to continue.
+
+## Round 3
+
+Continue from the 0.6B round-2 weights. Do not train 1.7B again.
+
+The flywheel is the one on this tree: volley, bounce, lifter, and hopper are in the set, samples are drawn from the round-2 bin at 3072 tokens, and a rectangle, a rally, or a hopper is kept only when `smoke_ok` passes. Repair rows are collapsed to one copy of each distinct line. Training is two epochs with `--min-opt-steps 0`, so the run is not stretched to 100 steps. The holdout JSON stores the assembler error and the listing.
+
+```sh
+scripts/gpu_train.sh
+```
+
+That command is round 3 when `training/out/qwen3-0.6b-r2.bin` and `training/out/qwen3-0.6b-r2/` are already present. It writes `training/out/qwen3-0.6b-r3.bin` and `training/out/holdout-r3.json`. Promote the checkpoint only when `assemble_ok` and `run_ok` both beat 3/5. If Pong `smoke_ok` is still 2/5, the next lever is GRPO against the QEMU oracle, not a wider model.
 

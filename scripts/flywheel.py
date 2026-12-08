@@ -208,6 +208,27 @@ def smoke_oracle(vm, prog):
     return True, ""
 
 
+def unique_repairs(rows):
+    """One row per repair line. Repeated rectangle repairs were half of
+    round 2, and both models answered the divide holdout with one of them."""
+    seen = set()
+    out = []
+    for rec in rows:
+        key = rec.get("repair") or ""
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(rec)
+    return out
+
+
+def program_for_prompt(programs, prompt):
+    for prog in programs:
+        if prompt in (prog.get("prompts") or []):
+            return prog
+    return None
+
+
 def sample_prompts(programs, rng, n):
     """Curriculum prompts first, then the rest, each group shuffled."""
     first, rest = [], []
@@ -358,7 +379,12 @@ def main():
                     sample_drop += 1
                     continue
                 if vm:
-                    ok, _rep = oracle_qemu(vm, {"source": listing, "kind": "loop"})
+                    parent = program_for_prompt(programs, row["prompt"]) or {}
+                    ok, _rep = oracle_qemu(vm, {
+                        "source": listing,
+                        "kind": parent.get("kind") or "loop",
+                        "spec": parent.get("spec") or {},
+                    })
                     if not ok:
                         sample_drop += 1
                         continue
@@ -377,8 +403,11 @@ def main():
                 vm.close()
 
     repairs = []
+    repairs_fixed = 0
     if not a.no_qemu:
-        repairs = repair_records()
+        raw_repairs = repair_records()
+        repairs_fixed = len(raw_repairs)
+        repairs = unique_repairs(raw_repairs)
         records.extend(repairs)
 
     report = dialect.leak_report(holdout.leak_texts(), corpus_parts(records))
@@ -397,7 +426,8 @@ def main():
         "sample_dropped": sample_drop,
         "sample_stops": sample_stops,
         "cap_hits": cap_hits,
-        "repairs_fixed": len(repairs),
+        "repairs_fixed": repairs_fixed,
+        "repairs_kept": len(repairs),
         "records": len(records),
         "leak": report,
         "out": a.out,

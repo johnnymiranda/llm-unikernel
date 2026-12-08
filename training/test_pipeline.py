@@ -281,6 +281,16 @@ def test_key_mutations_not_starved():
         __import__("random").Random(0), 1)
     if got != ["write the rally"]:
         fail(f"sample budget skipped the game prompt: {got}")
+    found = flywheel.program_for_prompt([prog], prog["prompts"][0])
+    if not found or found["spec"].get("up") != "w":
+        fail(f"prompt did not keep the pong spec: {found}")
+    repairs = flywheel.unique_repairs([
+        {"repair": "mov rdx, 80"},
+        {"repair": "mov rdx, 80"},
+        {"repair": "mov r13, 9"},
+    ])
+    if [r["repair"] for r in repairs] != ["mov rdx, 80", "mov r13, 9"]:
+        fail(f"repair lines were not collapsed: {repairs}")
     print("key variants and game samples come first")
 
 
