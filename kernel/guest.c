@@ -18,6 +18,7 @@
 #define LINE_PAGES 64 /* 21,845 instructions */
 
 static struct guest_result *current;
+static uint64_t fill_rects;
 
 static uint64_t service(uint64_t id, const uint64_t a[5], int *stop) {
     switch (id) {
@@ -25,6 +26,7 @@ static uint64_t service(uint64_t id, const uint64_t a[5], int *stop) {
         console_fill_px((int64_t)a[0], (int64_t)a[1], 1, 1, (uint32_t)a[2]);
         return 0;
     case ABI_FILLRECT:
+        fill_rects++;
         console_fill_px((int64_t)a[0], (int64_t)a[1], (int64_t)a[2], (int64_t)a[3], (uint32_t)a[4]);
         return 0;
     case ABI_GETKEY: {
@@ -108,6 +110,7 @@ int guest_run_limited(const char *src, uint64_t frames, struct guest_report *rep
 int guest_run_args(const char *src, const uint64_t args[3], uint64_t frames,
                    struct guest_report *rep) {
     memset(rep, 0, sizeof *rep);
+    fill_rects = 0;
     uint8_t *code = page_alloc(CODE_PAGES);
     uint8_t *data = page_alloc(DATA_PAGES);
     struct asm_line *lines = page_alloc(LINE_PAGES);
@@ -191,9 +194,9 @@ void guest_print_report(const char *name, const char *src, const struct guest_re
     const struct guest_result *r = &rep->result;
     unsigned long long cs = (unsigned long long)r->ticks; /* hundredths */
     console_set_color(r->exit == GUEST_HALT ? COL_GOOD : COL_RED);
-    kprintf("guest      %s: %s after %llu vsyncs, %llu.%02llu s, %u code bytes\n", name,
-            exit_name(r->exit), (unsigned long long)r->vsyncs, cs / 100, cs % 100,
-            rep->code_len);
+    kprintf("guest      %s: %s after %llu vsyncs, %llu.%02llu s, %u code bytes, %llu fills\n",
+            name, exit_name(r->exit), (unsigned long long)r->vsyncs, cs / 100, cs % 100,
+            rep->code_len, (unsigned long long)fill_rects);
     if (r->exit == GUEST_FAULT) {
         kprintf("           vector %s  err 0x%llx  rip 0x%llx", sandbox_vector_name(r->vector),
                 (unsigned long long)r->err, (unsigned long long)r->rip);

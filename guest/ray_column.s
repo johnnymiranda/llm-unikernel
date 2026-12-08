@@ -1,10 +1,13 @@
-; DDA column. The kernel owns the map; this generation asks map_cell.
-; `ray` links ray_door.s, ray_sprite.s, and ray_shot.s after this file.
-; An unknown key jumps to more_keys. draw_view calls draw_sprites once
-; the columns are up. w/s move, a/d turn, q quits. A step that would land
-; in a wall or a closed door stays put. Positions are 16.16 cell units.
+; DDA column. The kernel owns the map. This file copies it once and
+; reads the copy. `ray` links ray_door.s, ray_sprite.s, and ray_shot.s
+; after this file. An unknown key jumps to more_keys. draw_view calls
+; draw_sprites once the columns are up. w/s move, a/d turn, q quits.
+; A step slides on an open axis and stays put on a solid one.
+; Positions are 16.16 cell units. Columns whose wall height matches
+; within BAND pixels are one rectangle. A flat wall does not change
+; height, so it is one rectangle.
 
-STRIDE equ 8
+STRIDE equ 1
 TURN   equ 4
 ONE    equ 65536
 FRAC   equ 65535
@@ -12,6 +15,10 @@ FOV    equ 43691
 CEIL   equ 0x161210
 FLOOR  equ 0x3C2A22
 BIG    equ 0x7fffffff
+COPY   equ 16
+GRID   equ 256
+ZCAP   equ 2048
+BAND   equ 8
 
 start:
     call fb_width
@@ -24,6 +31,7 @@ start:
     mov [pos_y], rax
     call spawn_ang
     mov [ang], rax
+    call load_map
 
 frame:
     call draw_view
@@ -89,29 +97,44 @@ key_right:
 keys_done:
     ret
 
-; rdi, rsi are 16.16 deltas. Stay put if the destination cell is not empty.
+; rdi, rsi are 16.16 deltas. Each axis lands when that cell is empty,
+; so a diagonal step slides along a wall instead of cutting the corner.
 try_move:
+    mov [move_dx], rdi
+    mov [move_dy], rsi
     mov rax, [pos_x]
     add rax, rdi
-    mov rcx, [pos_y]
-    add rcx, rsi
     mov [try_x], rax
-    mov [try_y], rcx
     sar rax, 16
-    sar rcx, 16
     mov rdi, rax
-    mov rsi, rcx
-    call map_cell
+    mov rax, [pos_y]
+    sar rax, 16
+    mov rsi, rax
+    call cell_at
     test rax, rax
-    jnz try_stop
+    jnz move_y
     mov rax, [try_x]
     mov [pos_x], rax
+move_y:
+    mov rax, [pos_y]
+    add rax, [move_dy]
+    mov [try_y], rax
+    mov rax, [pos_x]
+    sar rax, 16
+    mov rdi, rax
+    mov rax, [try_y]
+    sar rax, 16
+    mov rsi, rax
+    call cell_at
+    test rax, rax
+    jnz try_stop
     mov rax, [try_y]
     mov [pos_y], rax
 try_stop:
     ret
 
 draw_view:
+    mov qword [span_on], 0
     mov rax, [ang]
     call cos_at
     mov [dir_x], rax
@@ -136,6 +159,7 @@ draw_col:
     add qword [col], STRIDE
     jmp draw_col
 draw_done:
+    call flush_span
     call draw_sprites
     ret
 
@@ -232,7 +256,7 @@ dda_step_y:
 dda_look:
     mov rdi, [map_x]
     mov rsi, [map_y]
-    call map_cell
+    call cell_at
     test rax, rax
     jnz dda_hit
     inc rbx
@@ -255,6 +279,7 @@ perp_have:
     jg perp_pos
     mov rax, 1
 perp_pos:
+    mov [perp], rax
     mov rcx, rax
     mov rax, [fb_h]
     shl rax, 16
@@ -265,52 +290,27 @@ perp_pos:
     jle height_ok
     mov rax, rcx
 height_ok:
+    add rax, BAND - 1
+    and rax, -BAND
+    cmp rax, rcx
+    jle height_band
+    mov rax, rcx
+height_band:
     mov [line_h], rax
     mov rcx, [fb_h]
     sub rcx, rax
     shr rcx, 1
     mov [draw_y], rcx
-    mov rdi, [col]
-    xor rsi, rsi
-    mov rdx, STRIDE
-    mov rcx, [draw_y]
-    mov r8, CEIL
-    call fillrect
-    mov rdi, [col]
-    mov rsi, [draw_y]
-    mov rdx, STRIDE
-    mov rcx, [line_h]
-    mov r8, [hit_color]
-    call fillrect
-    mov rax, [draw_y]
-    add rax, [line_h]
-    mov rdi, [col]
-    mov rsi, rax
-    mov rdx, STRIDE
-    mov rcx, [fb_h]
-    sub rcx, rax
-    mov r8, FLOOR
-    call fillrect
-    ret
+    jmp consider_span
 
 dda_miss:
     mov rax, [fb_h]
     shr rax, 1
     mov [draw_y], rax
-    mov rdi, [col]
-    xor rsi, rsi
-    mov rdx, STRIDE
-    mov rcx, [draw_y]
-    mov r8, CEIL
-    call fillrect
-    mov rdi, [col]
-    mov rsi, [draw_y]
-    mov rdx, STRIDE
-    mov rcx, [fb_h]
-    sub rcx, rsi
-    mov r8, FLOOR
-    call fillrect
-    ret
+    mov qword [line_h], 0
+    mov qword [hit_color], 0
+    mov qword [perp], BIG
+    jmp consider_span
 
 ; abs(1/ray) in 16.16. A zero ray gets a distance no column will step.
 ; The dividend is 2^32. shl by 32 is masked to 0 on this ISA, so it is loaded.
@@ -335,6 +335,171 @@ cos_at:
 sin_at:
     and rax, 255
     mov rax, [sintab+rax*8]
+    ret
+
+; 16 by 16 copy. The kernel stays the source of truth. Out of the copy
+; is the solid value map_cell returns for a cell that does not exist.
+load_map:
+    call map_w
+    mov [mapw], rax
+    call map_h
+    mov [maph], rax
+    mov rdi, -1
+    mov rsi, -1
+    call map_cell
+    mov [solid], rax
+    xor r12, r12
+load_row:
+    cmp r12, [maph]
+    jge load_done
+    cmp r12, COPY
+    jge load_done
+    xor r13, r13
+load_col:
+    cmp r13, [mapw]
+    jge load_next
+    cmp r13, COPY
+    jge load_next
+    mov rdi, r13
+    mov rsi, r12
+    call map_cell
+    mov r14, rax
+    mov rdi, r13
+    mov rsi, r12
+    call cell_index
+    cmp rax, 0
+    jl load_skip
+    mov [grid+rax*8], r14
+load_skip:
+    inc r13
+    jmp load_col
+load_next:
+    inc r12
+    jmp load_row
+load_done:
+    ret
+
+; rdi, rsi cell. rax is the index, or -1.
+cell_index:
+    cmp rdi, 0
+    jl cell_index_no
+    cmp rsi, 0
+    jl cell_index_no
+    cmp rdi, COPY
+    jge cell_index_no
+    cmp rsi, COPY
+    jge cell_index_no
+    cmp rdi, [mapw]
+    jge cell_index_no
+    cmp rsi, [maph]
+    jge cell_index_no
+    mov rax, rsi
+    imul rax, [mapw]
+    add rax, rdi
+    cmp rax, GRID
+    jge cell_index_no
+    ret
+cell_index_no:
+    mov rax, -1
+    ret
+
+cell_at:
+    call cell_index
+    cmp rax, 0
+    jl cell_solid
+    mov rax, [grid+rax*8]
+    ret
+cell_solid:
+    mov rax, [solid]
+    ret
+
+cell_clear:
+    call cell_index
+    cmp rax, 0
+    jl cell_clear_ret
+    mov qword [grid+rax*8], 0
+cell_clear_ret:
+    ret
+
+; Group this column with the open span, or flush and start one.
+; perp is the 16.16 depth. A miss stores a far value. Columns past
+; ZCAP are drawn and not depth-tested.
+consider_span:
+    mov rax, [col]
+    cmp rax, ZCAP
+    jge span_join
+    mov rcx, [perp]
+    mov [zbuf+rax*8], rcx
+span_join:
+    cmp qword [span_on], 0
+    jz span_new
+    mov rax, [draw_y]
+    cmp rax, [span_y]
+    jne span_flush_new
+    mov rax, [line_h]
+    cmp rax, [span_h]
+    jne span_flush_new
+    mov rax, [hit_color]
+    cmp rax, [span_rgb]
+    jne span_flush_new
+    mov rax, [span_x]
+    add rax, [span_w]
+    cmp rax, [col]
+    jne span_flush_new
+    mov rax, [span_w]
+    add rax, STRIDE
+    mov [span_w], rax
+    ret
+span_flush_new:
+    call flush_span
+span_new:
+    mov qword [span_on], 1
+    mov rax, [col]
+    mov [span_x], rax
+    mov qword [span_w], STRIDE
+    mov rax, [draw_y]
+    mov [span_y], rax
+    mov rax, [line_h]
+    mov [span_h], rax
+    mov rax, [hit_color]
+    mov [span_rgb], rax
+    ret
+
+; Ceiling, wall, and floor. A band of height 0 is not a call.
+flush_span:
+    cmp qword [span_on], 0
+    jz flush_ret
+    mov qword [span_on], 0
+    cmp qword [span_y], 0
+    jle flush_wall
+    mov rdi, [span_x]
+    xor rsi, rsi
+    mov rdx, [span_w]
+    mov rcx, [span_y]
+    mov r8, CEIL
+    call fillrect
+flush_wall:
+    cmp qword [span_h], 0
+    jle flush_floor
+    mov rdi, [span_x]
+    mov rsi, [span_y]
+    mov rdx, [span_w]
+    mov rcx, [span_h]
+    mov r8, [span_rgb]
+    call fillrect
+flush_floor:
+    mov rax, [span_y]
+    add rax, [span_h]
+    mov rcx, [fb_h]
+    sub rcx, rax
+    cmp rcx, 0
+    jle flush_ret
+    mov rdi, [span_x]
+    mov rsi, rax
+    mov rdx, [span_w]
+    mov r8, FLOOR
+    call fillrect
+flush_ret:
     ret
 
 fb_w:     dq 0
@@ -364,6 +529,18 @@ line_h:   dq 0
 draw_y:   dq 0
 try_x:    dq 0
 try_y:    dq 0
+move_dx:  dq 0
+move_dy:  dq 0
+perp:     dq 0
+mapw:     dq 0
+maph:     dq 0
+solid:    dq 0
+span_on:  dq 0
+span_x:   dq 0
+span_w:   dq 0
+span_y:   dq 0
+span_h:   dq 0
+span_rgb: dq 0
 sintab:
     dq 0, 1608, 3216, 4821, 6424, 8022, 9616, 11204
     dq 12785, 14359, 15924, 17479, 19024, 20557, 22078, 23586
@@ -397,3 +574,5 @@ sintab:
     dq -36410, -35062, -33692, -32303, -30893, -29466, -28020, -26558
     dq -25080, -23586, -22078, -20557, -19024, -17479, -15924, -14359
     dq -12785, -11204, -9616, -8022, -6424, -4821, -3216, -1608
+grid:     resq 256
+zbuf:     resq 2048

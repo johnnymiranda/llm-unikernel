@@ -93,51 +93,115 @@ fire_pick:
 fire_miss:
     ret
 
-; 1 when the open cells between the player and the sprite stay empty.
-; Steps are a quarter of the longer axis, which is shorter than a cell,
-; and the last step is the sprite itself so it is not tested.
+; 1 when every cell the segment crosses is empty. A diagonal step
+; also tests both side cells, so the ray cannot skip a corner. The
+; sprite's own cell is not a wall.
 shot_clear:
-    mov rax, [shot_dx]
+    mov rax, [pos_x]
+    sar rax, 16
+    mov [shot_x], rax
+    mov rax, [pos_y]
+    sar rax, 16
+    mov [shot_y], rax
+    mov rax, [pos_x]
+    add rax, [shot_dx]
+    sar rax, 16
+    mov [shot_tx], rax
+    mov rax, [pos_y]
+    add rax, [shot_dy]
+    sar rax, 16
+    mov [shot_ty], rax
+    mov rax, [shot_x]
+    cmp rax, [shot_tx]
+    jne clear_setup
+    mov rax, [shot_y]
+    cmp rax, [shot_ty]
+    je clear_yes
+clear_setup:
+    mov rax, [shot_tx]
+    sub rax, [shot_x]
+    mov rcx, 1
     cmp rax, 0
-    jge clear_dx
+    jge clear_sx
     neg rax
-clear_dx:
-    mov rcx, [shot_dy]
-    cmp rcx, 0
-    jge clear_dy
-    neg rcx
-clear_dy:
-    cmp rax, rcx
-    jge clear_span
-    mov rax, rcx
-clear_span:
-    shr rax, 14
-    cmp rax, 2
-    jl clear_yes
-    mov [shot_steps], rax
-    mov rbx, 1
+    mov rcx, -1
+clear_sx:
+    mov [shot_adx], rax
+    mov [shot_sx], rcx
+    mov rax, [shot_ty]
+    sub rax, [shot_y]
+    mov rcx, 1
+    cmp rax, 0
+    jge clear_sy
+    neg rax
+    mov rcx, -1
+clear_sy:
+    mov [shot_ady], rax
+    mov [shot_sy], rcx
+    mov rax, [shot_adx]
+    sub rax, [shot_ady]
+    mov [shot_err], rax
+    xor rbx, rbx
 clear_loop:
-    cmp rbx, [shot_steps]
-    jge clear_yes
-    mov rax, [shot_dx]
-    imul rax, rbx
-    cqo
-    idiv qword [shot_steps]
-    add rax, [pos_x]
-    sar rax, 16
-    mov [shot_cx], rax
-    mov rax, [shot_dy]
-    imul rax, rbx
-    cqo
-    idiv qword [shot_steps]
-    add rax, [pos_y]
-    sar rax, 16
-    mov rsi, rax
-    mov rdi, [shot_cx]
-    call map_cell
+    inc rbx
+    cmp rbx, 64
+    jg clear_no
+    mov rax, [shot_err]
+    shl rax, 1
+    mov r14, rax
+    xor r12, r12
+    xor r13, r13
+    mov rcx, [shot_ady]
+    neg rcx
+    cmp r14, rcx
+    jle clear_nox
+    mov rcx, [shot_err]
+    sub rcx, [shot_ady]
+    mov [shot_err], rcx
+    mov rcx, [shot_x]
+    add rcx, [shot_sx]
+    mov [shot_x], rcx
+    mov r12, 1
+clear_nox:
+    cmp r14, [shot_adx]
+    jge clear_noy
+    mov rcx, [shot_err]
+    add rcx, [shot_adx]
+    mov [shot_err], rcx
+    mov rcx, [shot_y]
+    add rcx, [shot_sy]
+    mov [shot_y], rcx
+    mov r13, 1
+clear_noy:
+    test r12, r12
+    jz clear_cell
+    test r13, r13
+    jz clear_cell
+    mov rdi, [shot_x]
+    sub rdi, [shot_sx]
+    mov rsi, [shot_y]
+    call cell_at
     test rax, rax
     jnz clear_no
-    inc rbx
+    mov rdi, [shot_x]
+    mov rsi, [shot_y]
+    sub rsi, [shot_sy]
+    call cell_at
+    test rax, rax
+    jnz clear_no
+clear_cell:
+    mov rax, [shot_x]
+    cmp rax, [shot_tx]
+    jne clear_solid
+    mov rax, [shot_y]
+    cmp rax, [shot_ty]
+    je clear_yes
+clear_solid:
+    mov rdi, [shot_x]
+    mov rsi, [shot_y]
+    call cell_at
+    test rax, rax
+    jnz clear_no
     jmp clear_loop
 clear_yes:
     mov rax, 1
@@ -153,5 +217,12 @@ shot_dist:  dq 0
 shot_dx:    dq 0
 shot_dy:    dq 0
 shot_fwd:   dq 0
-shot_steps: dq 0
-shot_cx:    dq 0
+shot_x:     dq 0
+shot_y:     dq 0
+shot_tx:    dq 0
+shot_ty:    dq 0
+shot_adx:   dq 0
+shot_ady:   dq 0
+shot_sx:    dq 0
+shot_sy:    dq 0
+shot_err:   dq 0
