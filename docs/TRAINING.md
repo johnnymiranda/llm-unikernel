@@ -286,3 +286,70 @@ python3 scripts/eval_holdout.py \
 
 `scripts/gpu_train.sh` runs this sequence when `training/out/qwen3-0.6b-r4/` is already present. `TAG=r4` still runs round 4.
 
+Measured from that run. The checkpoint is not promoted. GRPO took 32 steps and 19 optimizer updates. No holdout game passes `smoke_ok`.
+
+| Metric | Round 4 SFT | Round 5 |
+| --- | --- | --- |
+| `assemble_ok` | 3/5 | 4/5 |
+| `run_ok` | 3/5 | 4/5 |
+| `smoke_ok` | 2/5 | 1/5 |
+| `patch_at_1` | 1/2 | 1/2 |
+| `cap_hits` | 2/7 | 0/7 |
+
+`rect-b` is the only smoke pass. `rect-a` fails to assemble. `pong-a`, `pong-b`, and `flappy-a` are a few calls ending in `halt_guest` after one `vsync`. `repair-null` passes. `repair-div` produces no line.
+
+The assemble reward was the same 2 for that halt as for a long frame with no `jmp frame`. Rectangle smoke ran only when the listing also had a back-edge, so a rectangle could not score above 2. Once every sample assembled, steps 3-8 and 26-32 stayed flat at mean reward 2.0 after three resamples. The back-edge tier showed up in 2 of 16 samples at step 15 and did not stick. Cap rate fell from 62% at step 9 to about 6% by step 11. Assemble rose from 0.62 to 0.94 over steps 19-25. The higher assemble and run counts are that halt stub.
+
+## Round 6
+
+Start again from `training/out/qwen3-0.6b-r4`. The round-5 policy is the halt stub. There is no further SFT epoch and no 1.7B run. The data mix is the round-5 mix.
+
+A stopped listing that does not draw and does not jump back to `frame` scores 0.25. Assemble pays only after `call fillrect` or `call putpixel`: 1 plus smoke progress, 2 plus progress with a back-edge, 4 for `smoke_ok`. Rectangle pixels are scored without a back-edge. A rally's progress is the fraction of moved, lifted, score growth, and not stuck. A flat step is still redrawn up to 3 times.
+
+GRPO is 32 steps, group 8, 2 prompts, temperature 1.0, learning rate 1e-6, KL 0.05. Steps 1-8 are rectangles at 128 tokens. Steps 9-32 are the short loops at 1024 tokens. Holdout generation stays at 3072. A rolling checkpoint lands in `training/out/qwen3-0.6b-r6-ckpt` every 4 steps. `--resume` on that directory continues from `grpo_step.json`. The KL reference stays the round-4 SFT checkpoint.
+
+Promote when a holdout game passes `smoke_ok`, both rectangles still pass smoke, and `assemble_ok` and `run_ok` stay at least 4/5.
+
+```sh
+make iso
+make build/host/asmc build/host/llm_host
+python3 scripts/flywheel.py --out training/out/sft-r6.jsonl \
+    --max-mutations 6 --seed 1 --run-timeout 180
+( cd training && uv sync )
+uv run --project training python training/grpo.py \
+    --base training/out/qwen3-0.6b-r4 \
+    --ref training/out/qwen3-0.6b-r4 \
+    --data training/out/sft-r6.jsonl \
+    --out training/out/qwen3-0.6b-r6 \
+    --dump training/out/grpo-samples-r6.jsonl \
+    --steps 32 \
+    --group 8 \
+    --prompts 2 \
+    --temperature 1.0 \
+    --lr 1e-6 \
+    --kl 0.05 \
+    --game-tokens 1024 \
+    --rect-steps 8 \
+    --rect-tokens 128 \
+    --resample 3 \
+    --seed 1 \
+    --ckpt training/out/qwen3-0.6b-r6-ckpt \
+    --ckpt-every 4
+uv run --project training python training/export_q8.py \
+    --hf training/out/qwen3-0.6b-r6 \
+    --out training/out/qwen3-0.6b-r6-q8.gguf \
+    --vocab hf
+python3 tools/pack_model.py \
+    training/out/qwen3-0.6b-r6-q8.gguf training/out/qwen3-0.6b-r6.bin
+python3 scripts/eval_holdout.py \
+    --model-bin training/out/qwen3-0.6b-r6.bin \
+    --out training/out/holdout-r6.json \
+    --tokens 160 --game-tokens 3072 \
+    --task-timeout 300 --send-timeout 30 \
+    --corpus training/out/sft-r6.jsonl
+```
+
+Resume passes the same flags plus `--resume training/out/qwen3-0.6b-r6-ckpt`. `scripts/gpu_train.sh` adds that flag when `grpo_step.json` is already there, and it selects round 6 once `training/out/qwen3-0.6b-r5/` exists. `TAG=r5` still runs round 5.
+
+`make llm_test` builds `build/host/llm_host` and the tiny ISO before `scripts/llm_test.py`. A fresh tree does not contain that binary.
+

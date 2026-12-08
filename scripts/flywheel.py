@@ -209,20 +209,35 @@ def oracle_qemu(vm, prog, run_timeout_s=0):
     return False, rep
 
 
-def smoke_oracle(vm, prog):
-    """The milestone predicate, when the spec carries one. Other programs
-    have already satisfied run_ok."""
+def smoke_report(vm, prog):
+    """The milestone judge, or None when the spec has nothing to watch.
+
+    `progress` is 0..1: fraction of the rectangle's pixels, of the four
+    rally predicates, or whether the bird lifted.
+    """
     spec = prog.get("spec") or {}
     if spec.get("ball") and spec.get("paddle") and spec.get("score") and spec.get("up"):
         live = judge.judge_pong_live(vm, prog["source"], spec)
-        return bool(live.get("smoke_ok")), live.get("detail") or "pong smoke"
+        live["detail"] = live.get("detail") or "pong smoke"
+        return live
     if spec.get("bird") and spec.get("key"):
         live = judge.judge_flappy_live(vm, prog["source"], spec)
-        return bool(live.get("smoke_ok")), live.get("detail") or "hopper smoke"
+        live["detail"] = live.get("detail") or "hopper smoke"
+        return live
     if spec.get("color") and spec.get("w") and spec.get("h") and "x" in spec and "y" in spec:
         live = judge.judge_rect_live(vm, prog["source"], spec)
-        return bool(live.get("smoke_ok")), f"pixels={live.get('pixels', 0)}"
-    return True, ""
+        live["detail"] = f"pixels={live.get('pixels', 0)}"
+        return live
+    return None
+
+
+def smoke_oracle(vm, prog):
+    """The milestone predicate, when the spec carries one. Other programs
+    have already satisfied run_ok."""
+    live = smoke_report(vm, prog)
+    if live is None:
+        return True, ""
+    return bool(live.get("smoke_ok")), live.get("detail") or ""
 
 
 ABI_LABELS = {

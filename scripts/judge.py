@@ -100,6 +100,8 @@ def judge_rect_live(vm, listing, spec):
     text = vm.release(data)
     rep = parse_report(text)
     rep["pixels"] = pixels
+    expect = max(1, int(spec["w"]) * int(spec["h"]))
+    rep["progress"] = max(0.0, min(1.0, pixels / expect))
     rep["smoke_ok"] = bool(rep["run_ok"] and rep["exit"] == "halted" and pixels >= MIN_PIXELS)
     return rep
 
@@ -120,6 +122,7 @@ def judge_pong_live(vm, listing, spec, builtin=None):
         if "loaded" not in loaded:
             rep = parse_report(loaded)
             rep["smoke_ok"] = False
+            rep["progress"] = 0.0
             rep["detail"] = "load did not return"
             return rep
         vm.start_run()
@@ -129,6 +132,7 @@ def judge_pong_live(vm, listing, spec, builtin=None):
         text = vm.release(pending)
         rep = parse_report(text)
         rep["smoke_ok"] = False
+        rep["progress"] = 0.0
         asm = (rep.get("asm") or "").strip()
         rep["detail"] = "did not assemble" + (f": {asm}" if asm else "")
         return rep
@@ -183,6 +187,7 @@ def judge_pong_live(vm, listing, spec, builtin=None):
     text = vm.release(pending)
     rep = parse_report(text)
     rep["smoke_ok"] = bool(moved and lifted and grew and not stuck)
+    rep["progress"] = (int(moved) + int(lifted) + int(grew) + int(not stuck)) / 4
     rep["detail"] = f"moved={int(moved)} paddle={int(lifted)} score={int(grew)} stuck={int(stuck)} score_px={score0}->{score1}"
     # A rally that we then quit has run, whether or not it reached 300.
     # run_ok for a loop is measured separately with judge_loop.
@@ -197,6 +202,7 @@ def judge_flappy_live(vm, listing, spec):
         text = vm.release(pending)
         rep = parse_report(text)
         rep["smoke_ok"] = False
+        rep["progress"] = 0.0
         asm = (rep.get("asm") or "").strip()
         rep["detail"] = "did not assemble" + (f": {asm}" if asm else "")
         return rep
@@ -213,6 +219,7 @@ def judge_flappy_live(vm, listing, spec):
     text = vm.release(pending, timeout=8)
     rep = parse_report(text)
     rep["smoke_ok"] = lifted and rep["exit"] == "halted"
+    rep["progress"] = 1.0 if lifted else 0.0
     rep["detail"] = f"lifted={int(lifted)} y0={None if not b0 else b0[1]} y1={None if not b1 else b1[1]} exit={rep['exit']}"
     return rep
 

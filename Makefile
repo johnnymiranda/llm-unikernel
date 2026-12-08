@@ -144,11 +144,20 @@ $(BUILD)/host/llm_host: $(LLM_SRCS) tools/llm_host.c include/llm.h kernel/llm/ll
 	$(HOST_CC) -std=c11 -D_DEFAULT_SOURCE -O2 -march=x86-64-v3 -fno-math-errno -Wall -Wextra -Werror \
 		-I include -I kernel/llm -o $@ $(LLM_SRCS) tools/llm_host.c
 
+$(BUILD)/tiny.bin: tools/pack_model.py
+	@mkdir -p $(dir $@)
+	python3 tools/pack_model.py --synthetic $@
+
+# scripts/llm_test.py compares the kernel with this host binary. A fresh
+# tree does not have the binary until this target builds it.
+llm_test: $(BUILD)/host/llm_host $(ELF) $(BUILD)/tiny.bin
+	$(MAKE) iso-model MODEL_BIN=$(BUILD)/tiny.bin MODEL_GGUF= MODEL_ISO=$(BUILD)/llm-unikernel-tiny.iso
+	python3 scripts/llm_test.py
+
 # The engine in the kernel against the engine on the host, on a tiny random
 # model: no download, fast enough for CI under TCG. Its ISO has its own name
 # so it never replaces the real model's.
-test-llm: $(BUILD)/host/llm_host $(ELF)
-	python3 tools/pack_model.py --synthetic $(BUILD)/tiny.bin
+test-llm: $(BUILD)/host/llm_host $(BUILD)/tiny.bin $(ELF)
 	$(BUILD)/host/llm_host $(BUILD)/tiny.bin prefillcheck 70
 	$(MAKE) iso-model MODEL_BIN=$(BUILD)/tiny.bin MODEL_GGUF= MODEL_ISO=$(BUILD)/llm-unikernel-tiny.iso
 	python3 scripts/llm_test.py

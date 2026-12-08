@@ -339,18 +339,26 @@ def test_label_hygiene_and_reward():
         fail(f"hygiene target collided with the holdout: {rows}")
     if not any(row["repair"] == "mov r13, 7" for row in rows):
         fail("divisor repair is not mov r13, 7")
-    if grpo.shaped_reward("cap", True, True, True) != 0.5:
-        fail("a capped completion with no labels did not score 0.5")
-    if grpo.shaped_reward("cap", True, True, True, "frame:\nframe:\n") != 0.25:
-        fail("a capped completion with a repeated label did not score 0.25")
+    if grpo.shaped_reward("cap", True, True, True, "start:\n    call halt_guest\n") != 0.2:
+        fail("a capped completion with no draw did not score 0.2")
+    if grpo.shaped_reward("cap", True, True, True, "frame:\nframe:\n") != 0.1:
+        fail("a capped completion with a repeated label did not score 0.1")
     if grpo.duplicate_label_fraction("start:\nframe:\nwide:\n") != 0:
         fail("unique labels counted as duplicates")
-    if [grpo.shaped_reward("im_end", a, b, c) for a, b, c in (
-            (False, False, False), (True, False, False), (True, True, False), (True, True, True)
-    )] != [1, 2, 3, 4]:
-        fail("shaped reward is not a ladder")
-    if grpo.shaped_reward("im_end", True, True, None) != 3:
-        fail("a program with no smoke spec took the smoke point")
+    halt = "start:\n    call vsync\n    call halt_guest\n"
+    body = "start:\n    call fillrect\nframe:\n    jmp frame\n"
+    if grpo.shaped_reward("im_end", True, False, None, halt) != 0.25:
+        fail("a halted stub scored the assemble reward")
+    if grpo.shaped_reward("im_end", False, False, False, body) != 0.75:
+        fail("a drawing that failed to assemble scored the assemble reward")
+    if grpo.shaped_reward("im_end", True, True, None, body) != 2.0:
+        fail("a closed loop with no judge took the smoke point")
+    if grpo.shaped_reward("im_end", True, True, None, body, 0.5) != 2.5:
+        fail("smoke progress did not add to the back-edge reward")
+    if grpo.shaped_reward("im_end", True, False, True, "start:\n    call fillrect\n") != 4.0:
+        fail("a drawing that passed smoke did not score 4")
+    if not grpo.draws(open(os.path.join(ROOT, "training/seeds/tap.s")).read()):
+        fail("tap was not seen to draw")
     if not grpo.batch_is_zero([0, 0]) or grpo.batch_is_zero([0, 1]):
         fail("zero-batch check is wrong")
     if flywheel.run_timeout(300, 0) != 180 or flywheel.run_timeout(300, 240) != 240:
@@ -421,6 +429,25 @@ def test_round5_curriculum():
     if attempts != 4 or zero:
         fail(f"a flat nonzero step was treated as a zero batch: attempts={attempts} zero={zero}")
     print("round 5 curriculum ok")
+
+
+def test_round6_gate_and_resume():
+    halt = "start:\n    call vsync\n    call halt_guest\n"
+    rect = "start:\n    call fillrect\n    call halt_guest\n"
+    if grpo.smoke_ready(True, halt, {"color": 1, "x": 0, "y": 0, "w": 1, "h": 1}):
+        fail("a halt stub was sent to the smoke judge")
+    if not grpo.smoke_ready(True, rect, {"color": 1, "x": 0, "y": 0, "w": 8, "h": 8}):
+        fail("a drawing rectangle was not sent to the smoke judge")
+    if grpo.smoke_ready(True, rect, None):
+        fail("a program with no spec was sent to the smoke judge")
+    with tempfile.TemporaryDirectory() as tmp:
+        with open(os.path.join(tmp, "grpo_step.json"), "w") as f:
+            json.dump({"step": 12, "updates": 7}, f)
+        if grpo.read_resume(tmp) != (12, 7):
+            fail(f"resume sidecar: {grpo.read_resume(tmp)}")
+        if grpo.resume_step(os.path.join(tmp, "missing")) != 0:
+            fail("a missing checkpoint did not resume at step 0")
+    print("round 6 gate and resume ok")
 
 
 def test_guest_timeouts():
@@ -503,6 +530,7 @@ def main():
     test_key_mutations_not_starved()
     test_label_hygiene_and_reward()
     test_round5_curriculum()
+    test_round6_gate_and_resume()
     test_guest_timeouts()
     test_leak_clean()
     test_leak_detects()
