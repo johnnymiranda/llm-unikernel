@@ -3,7 +3,8 @@
 
 A program enters training/out/sft.jsonl only when the host assembler accepts
 it and, unless --no-qemu, the sandbox halts cleanly or reaches the frame cap
-with at least one vsync. A rectangle, a rally, or a hopper whose spec the
+with at least one vsync. A loop whose picture does not change between
+framebuffer dumps is dropped. `--no-motion` keeps it. A rectangle, a rally, or a hopper whose spec the
 smoke judge understands must also pass that judge. Samples come from the packed model at temperature
 when --model-bin is set; everything else is dropped. Held-out text from
 training/holdout.py is rejected if a 5-word gram, a verbatim phrase, or a
@@ -227,7 +228,7 @@ def run_timeout(frames, override=0):
     return 20
 
 
-def oracle_qemu(vm, prog, run_timeout_s=0):
+def oracle_qemu(vm, prog, run_timeout_s=0, check_motion=True):
     frames = RUN_FRAMES.get(prog["kind"], 0)
     rep = None
     for attempt in range(2):
@@ -240,6 +241,14 @@ def oracle_qemu(vm, prog, run_timeout_s=0):
             break
     if not rep["run_ok"]:
         return False, rep
+    if check_motion and prog.get("kind") == "loop":
+        import motion
+        got = motion.picture_moves(vm, prog["source"], min_pixels=1)
+        if not motion.motion_keeps("loop", got["state"]):
+            rep = dict(rep)
+            rep["exit"] = "still"
+            rep["asm"] = f"changed={got['pixels']}"
+            return False, rep
     passed, detail = smoke_oracle(vm, prog)
     if passed:
         return True, rep
@@ -352,19 +361,41 @@ def sample_prompts(programs, rng, n):
     return (first + rest)[:n]
 
 
-def sample_model(bin_path, prompts, n_tok, temp_milli):
+def sample_model(bin_path, prompts, n_tok, temp_milli, k=1, repair=False, motion=None):
+    """Sample up to `k` listings per prompt and keep the first one that assembles.
+
+    `motion(listing)` may reject a picture that does not change. `repair`
+    asks the model for one replacement line after the other candidates fail.
+    """
+    import pick
     host = os.path.join(ROOT, "build", "host", "llm_host")
     if not os.path.exists(host):
         raise SystemExit(f"missing {host}")
+
+    def draw(user, purpose, prompt_tokens=n_tok):
+        budget = 64 if purpose == "repair" else prompt_tokens
+        mode = "sample" if temp_milli else "generate"
+        cmd = [host, bin_path, mode, user, str(budget)]
+        if temp_milli:
+            cmd.append(str(temp_milli))
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        text, stop, rate = dialect.parse_generation(r.stdout)
+        return text, stop, rate, r.returncode
+
     rows = []
     for prompt in prompts:
-        user = dialect.user_text(prompt)
-        r = subprocess.run([host, bin_path, "sample", user, str(n_tok), str(temp_milli)],
-                           capture_output=True, text=True)
-        text, stop, _rate = dialect.parse_generation(r.stdout)
-        listing = dialect.extract_listing(text)
-        rows.append({"prompt": prompt, "text": text, "listing": listing,
-                     "stop": stop, "rc": r.returncode})
+        picked = pick.pick_listing(
+            dialect.user_text(prompt), draw, k=k, repair=repair, motion=motion)
+        rows.append({
+            "prompt": prompt,
+            "text": "",
+            "listing": picked["listing"],
+            "stop": picked["stop"],
+            "rc": picked["rc"],
+            "tries": picked["tries"],
+            "repaired": picked["repaired"],
+            "accepted": picked["accepted"],
+        })
     return rows
 
 
@@ -413,6 +444,12 @@ def main():
     p.add_argument("--sample-prompts", type=int, default=4)
     p.add_argument("--sample-tokens", type=int, default=80)
     p.add_argument("--temp-milli", type=int, default=700)
+    p.add_argument("--sample-k", type=int, default=1,
+                   help="listings sampled per prompt; the first that assembles is kept")
+    p.add_argument("--sample-repair", action="store_true",
+                   help="one repair pass when every sample fails to assemble")
+    p.add_argument("--no-motion", action="store_true",
+                   help="keep a loop whose picture does not change")
     p.add_argument("--out", default=os.path.join(OUT, "sft.jsonl"))
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--run-timeout", type=int, default=0,
@@ -457,7 +494,7 @@ def main():
         try:
             survived = []
             for prog in kept:
-                ok, rep = oracle_qemu(vm, prog, a.run_timeout)
+                ok, rep = oracle_qemu(vm, prog, a.run_timeout, check_motion=not a.no_motion)
                 if ok:
                     survived.append(prog)
                 else:
@@ -493,7 +530,26 @@ def main():
     if a.model_bin:
         sample_note = "ran"
         prompts = sample_prompts(programs, rng, a.sample_prompts)
-        rows = sample_model(a.model_bin, prompts, a.sample_tokens, a.temp_milli)
+        sample_motion = None
+        if not a.no_qemu and not a.no_motion:
+            from guest_vm import GuestVM
+            import motion
+            motion_vm = GuestVM(ISO)
+
+            def sample_motion(listing, vm=motion_vm):
+                got = motion.picture_moves(vm, listing, min_pixels=1)
+                if got["state"] in ("unknown", "asm"):
+                    return None
+                return got["state"] == "move"
+        else:
+            motion_vm = None
+        try:
+            rows = sample_model(
+                a.model_bin, prompts, a.sample_tokens, a.temp_milli,
+                k=a.sample_k, repair=a.sample_repair, motion=sample_motion)
+        finally:
+            if motion_vm is not None:
+                motion_vm.close()
         sample_stops = [row["stop"] for row in rows]
         cap_hits = sum(1 for stop in sample_stops if stop == "cap")
         from guest_vm import GuestVM
@@ -519,7 +575,7 @@ def main():
                         "source": listing,
                         "kind": parent.get("kind") or "loop",
                         "spec": parent.get("spec") or {},
-                    }, a.run_timeout)
+                    }, a.run_timeout, check_motion=not a.no_motion)
                     if not ok:
                         sample_drop += 1
                         continue

@@ -38,6 +38,7 @@ sys.path.insert(0, os.path.join(ROOT, "training"))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
 import catalog  # noqa: E402
+import motion  # noqa: E402
 import dialect  # noqa: E402
 import flywheel  # noqa: E402
 
@@ -136,6 +137,15 @@ _LABEL = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*:")
 
 
 _CHAR = re.compile(r"'([^']*)'")
+_QUOTED = re.compile(r"'[^']*'|\"[^\"]*\"")
+
+
+def _without_quotes(code):
+    """Drop character constants and strings before a name scan.
+
+    `'a'` is one byte, not a label named `a`.
+    """
+    return _QUOTED.sub(" ", code or "")
 
 
 def char_validity(listing):
@@ -181,7 +191,7 @@ def name_coverage(listing):
             code = code[label.end():].strip()
         if not code:
             continue
-        parts = _NAME.findall(code)
+        parts = _NAME.findall(_without_quotes(code))
         if not parts:
             continue
         if len(parts) > 1 and parts[1].lower() == "equ":
@@ -196,8 +206,56 @@ def name_coverage(listing):
     return sum(1 for name in used if name in defined) / len(used)
 
 
+def _defined_names(listing):
+    defined = set()
+    for raw in (listing or "").splitlines():
+        code = raw.split(";", 1)[0].strip()
+        if not code:
+            continue
+        while True:
+            label = _LABEL.match(code)
+            if not label:
+                break
+            defined.add(label.group(1).lower())
+            code = code[label.end():].strip()
+        parts = _NAME.findall(code)
+        if len(parts) > 1 and parts[1].lower() == "equ":
+            defined.add(parts[0].lower())
+    return defined
+
+
+def first_fault(listing):
+    """The first bad character constant or undefined name, or None.
+
+    Definitions are collected first, so a jump to a later label is fine.
+    The line number is 1-based, matching the assembler.
+    """
+    defined = _defined_names(listing)
+    for i, raw in enumerate((listing or "").splitlines(), 1):
+        code = raw.split(";", 1)[0]
+        if '"' in code and not re.search(r"(^|\s)db\s", code, re.I):
+            return i, code.strip(), "bad character constant"
+        for match in _CHAR.finditer(code):
+            if len(match.group(1)) != 1:
+                return i, code.strip(), "bad character constant"
+        body = code.strip()
+        while True:
+            label = _LABEL.match(body)
+            if not label:
+                break
+            body = body[label.end():].strip()
+        parts = _NAME.findall(_without_quotes(body))
+        if len(parts) > 1 and parts[1].lower() == "equ":
+            continue
+        for name in parts[1:]:
+            key = name.lower()
+            if key not in _NOT_A_NAME and key not in defined:
+                return i, code.strip(), f"unknown label '{name}'"
+    return None
+
+
 def shaped_reward(stop, assemble_ok, back_edge, smoke, listing="", progress=0.0,
-                  motion=None, motion_gain=0.0):
+                  motion=None, motion_gain=0.0, copied=False):
     """Assemble pays only after a draw. An incomplete stop scores at most 0.5.
 
     `smoke` is True, False, or None when the prompt has no judge. None does
@@ -219,35 +277,29 @@ def shaped_reward(stop, assemble_ok, back_edge, smoke, listing="", progress=0.0,
     if not painted:
         return 0.5
     if smoke is True:
-        return 4.0
-    if jumped and motion is True:
-        return 2.5 + 0.5 * clip01(motion_gain)
-    if jumped and motion is False:
-        return 1.25
-    if jumped:
-        return 2.0 + gained
-    return 1.0 + gained
+        reward = 4.0
+    elif jumped and motion is True:
+        reward = 2.5 + 0.5 * clip01(motion_gain)
+    elif jumped and motion is False:
+        reward = 1.25
+    elif jumped:
+        reward = 2.0 + gained
+    else:
+        reward = 1.0 + gained
+    # A verbatim training listing on a held-back prompt is a copy. Cap it
+    # under a listing written for this prompt, so a group of copies cannot sit at 4.
+    if copied and reward > 1.0:
+        return 1.0
+    return reward
+
+
+# A moved block of a few hundred pixels. A full-screen clear is far above this.
+MOTION_PIXELS = motion.MOTION_PIXELS
 
 
 def pixel_delta(shot0, shot1):
     """Pixels that differ between two screendumps. None if the sizes disagree."""
-    if not shot0 or not shot1:
-        return None
-    w0, h0, raw0 = shot0
-    w1, h1, raw1 = shot1
-    if w0 != w1 or h0 != h1 or len(raw0) != len(raw1) or len(raw0) < 3:
-        return None
-    a = memoryview(raw0)
-    b = memoryview(raw1)
-    changed = 0
-    for i in range(0, len(a) - 2, 3):
-        if a[i] != b[i] or a[i + 1] != b[i + 1] or a[i + 2] != b[i + 2]:
-            changed += 1
-    return changed
-
-
-# A moved block of a few hundred pixels. A full-screen clear is far above this.
-MOTION_PIXELS = 200
+    return motion.pixel_delta(shot0, shot1)
 
 
 def measure_motion(vm, listing):
@@ -257,36 +309,11 @@ def measure_motion(vm, listing):
     redraws the top of the screen after exit. Returns (moved, gain).
     `moved` is None when the dumps could not be compared.
     """
-    loaded = vm.load(listing)
-    if "loaded" not in loaded:
+    got = motion.picture_moves(vm, listing, min_pixels=MOTION_PIXELS)
+    if got["state"] in ("unknown", "asm"):
         return None, 0.0
-    vm.start_run()
-    pending = vm.pump(0.2)
-    if b"guest-exit" in pending or (b"asm " in pending and b"guest-exit" not in pending):
-        vm.release(pending)
-        return False, 0.0
-    try:
-        shot0 = vm.screendump()
-    except (OSError, TimeoutError, EOFError):
-        vm.release(pending)
-        return None, 0.0
-    pending += vm.pump(0.35)
-    if b"guest-exit" in pending or b"llm-unikernel> " in pending:
-        vm.release(pending)
-        return False, 0.0
-    try:
-        shot1 = vm.screendump()
-    except (OSError, TimeoutError, EOFError):
-        vm.release(pending)
-        return None, 0.0
-    if b"guest-exit" not in pending and b"llm-unikernel> " not in pending:
-        vm.sendkey("esc")
-        pending += vm.pump(1.0)
-    vm.release(pending)
-    delta = pixel_delta(shot0, shot1)
-    if delta is None:
-        return None, 0.0
-    return delta >= MOTION_PIXELS, clip01(delta / 4000.0)
+    gain = clip01(got["pixels"] / 4000.0)
+    return got["state"] == "move", gain
 
 
 def assemble_rate(flags):
@@ -302,10 +329,16 @@ def norm_listing(src):
 
 
 def corpus_listings(rows):
-    """Training programs. Repairs and model samples are not programs."""
+    """Training programs. Repairs, samples, and held-back rows are not copies.
+
+    A held-back program is the GRPO prompt's own answer. Matching it is not
+    the memorized-listing failure.
+    """
     found = set()
     for row in rows or []:
         if row.get("kind") != "program" or row.get("source") == "sample":
+            continue
+        if row.get("split") == "val":
             continue
         text = norm_listing(row.get("program") or "")
         if text:
@@ -477,7 +510,7 @@ def smoke_ready(assemble_ok, listing, spec):
     return bool(assemble_ok and draws(listing) and spec)
 
 
-def score_listing(listing, stop, parent, vm):
+def score_listing(listing, stop, parent, vm, known=None):
     assemble_ok = False
     if listing:
         assemble_ok, _err = flywheel.assemble(listing)
@@ -491,8 +524,11 @@ def score_listing(listing, stop, parent, vm):
     if assemble_ok and back and draws(listing) and vm is not None and kind != "rect":
         motion, motion_gain = measure_motion(vm, listing)
     spec = smoke_spec((parent or {}).get("spec"))
-    # A rectangle has no jmp frame. Score its pixels once it draws.
-    if smoke_ready(assemble_ok, listing, spec) and vm is not None:
+    copied = bool(known) and norm_listing(listing) in known
+    # A frame that did not change cannot pass the rally or hopper judge.
+    # Skip that longer run. A small change still goes to the judge.
+    unchanged = motion is False and motion_gain == 0.0
+    if smoke_ready(assemble_ok, listing, spec) and vm is not None and not unchanged:
         prog = {
             "source": listing,
             "kind": kind or "loop",
@@ -503,13 +539,14 @@ def score_listing(listing, stop, parent, vm):
             smoke = bool(live.get("smoke_ok"))
             progress = live.get("progress") or 0.0
     reward = shaped_reward(
-        stop, assemble_ok, back, smoke, listing or "", progress, motion, motion_gain)
+        stop, assemble_ok, back, smoke, listing or "", progress, motion, motion_gain, copied)
     return {
         "assemble_ok": assemble_ok,
         "back_edge": back,
         "smoke_ok": smoke,
         "progress": progress,
         "motion": motion,
+        "copied": copied,
         "reward": reward,
     }
 
@@ -698,6 +735,7 @@ def run(a):
     for p in ref.parameters():
         p.requires_grad_(False)
     policy.config.use_cache = False
+    known = corpus_listings(rows)
     vm_holder = [None]
     if not a.no_qemu:
         from guest_vm import GuestVM
@@ -705,7 +743,7 @@ def run(a):
 
     def score(listing, stop, parent):
         try:
-            return score_listing(listing, stop, parent, vm_holder[0])
+            return score_listing(listing, stop, parent, vm_holder[0], known)
         except (TimeoutError, EOFError, OSError) as exc:
             print(f"guest failed ({exc}); opening another", flush=True)
             try:
@@ -717,7 +755,7 @@ def run(a):
             if not a.no_qemu:
                 from guest_vm import GuestVM
                 vm_holder[0] = GuestVM(flywheel.ISO)
-            return score_listing(listing, stop, parent, None)
+            return score_listing(listing, stop, parent, None, known)
 
     if start:
         print(f"grpo resume at step {start + 1}/{a.steps} updates {updates}", flush=True)

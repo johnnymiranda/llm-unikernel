@@ -738,3 +738,81 @@ python3 scripts/eval_holdout.py \
 
 If GRPO exits 2 or 3, pack `training/out/qwen3-0.6b-r12-sft` and score it into `training/out/holdout-r12-sft.json`. Resume passes `--resume training/out/qwen3-0.6b-r12-ckpt` and skips the gate. `scripts/gpu_train.sh` selects round 12 once `training/out/qwen3-0.6b-r11-sft/` and `training/out/qwen3-0.6b-r4/` both exist. `TAG=r11` still runs round 11.
 
+## Round 13
+
+Round 12 may still be running. This round does not wait on it, and `scripts/gpu_train.sh` does not select round 13 on its own. `TAG=r13` starts from the same round-4 0.6B checkpoint, one epoch at 1e-5. The holdout prompts stay out of the corpus.
+
+Two of the five round-11 games failed assemble on one local fault: `pong-a` on the undefined label `not_cross`, `flappy-a` on a bad character constant. `pong-b` assembled and ran, and the picture did not change. Rectangles already passed. Greedy best-of-k does not move a failure that every sample repeats. Sampling does, and one repair pass is the lever aimed at a single named line. Round 11 fixed both held-out repairs on the first patch, so a checkpoint that can do that can turn one of those assemble failures into a listing that assembles and runs. It does not by itself make the rally or the hopper pass smoke. The motion filter is what can replace the still frame, and only when another candidate stays on screen and the picture changes. Smoke moves only when that candidate also passes the judge. That is the expected effect. It is not a new holdout score.
+
+Score an existing packed image with the new eval. Point `--model-bin` at `training/out/qwen3-0.6b-r11.bin` and, separately, at `training/out/qwen3-0.6b-r11-sft.bin`.
+
+```sh
+python3 scripts/eval_holdout.py \
+    --model-bin training/out/qwen3-0.6b-r11.bin \
+    --corpus training/out/sft-r11.jsonl \
+    --tokens 160 --game-tokens 3072 \
+    --task-timeout 300 --send-timeout 30 \
+    --candidates 4 --repair-pass --motion --temp-milli 800 \
+    --out training/out/holdout-r11-select.json
+python3 scripts/eval_holdout.py \
+    --model-bin training/out/qwen3-0.6b-r11-sft.bin \
+    --corpus training/out/sft-r11.jsonl \
+    --tokens 160 --game-tokens 3072 \
+    --task-timeout 300 --send-timeout 30 \
+    --candidates 4 --repair-pass --motion --temp-milli 800 \
+    --out training/out/holdout-r11-sft-select.json
+```
+
+`--candidates 1` with no `--repair-pass` and no `--motion` is the previous eval. With `--candidates` above 1 and `--temp-milli 0`, the eval samples at 800 so the draws are not four copies of the greedy listing. The repair pass spends 64 tokens on one replacement line. `--motion` boots a guest per pong and flappy candidate and rejects a picture that does not change.
+
+The same selector is the flywheel's sample stage: `--sample-k` and `--sample-repair`. The sandbox gate compares framebuffer dumps for every loop. A loop that leaves the screen before a second frame, or stays and redraws the same pixels, is dropped. A dump that cannot be compared is kept. Rectangles and halt-on-touch programs are not held to the loop rule. `--no-motion` turns the gate off. `--no-qemu` skips it, which is what the assembler-only count uses.
+
+The assembler keeps 1094 records: 880 generated games, including 36 loops whose branch target `not_cross` is defined and whose mark steps every frame, 908 supervised rows, and 186 held back. Repairs for a still `halt_guest`, for `not_cross` / `no_cross` / `not_hit`, and for multi-byte quotes are in that set. One epoch is 114 optimizer steps.
+
+A row that does not fit in the context is dropped instead of trained as a prefix that never reaches `vsync`. A GRPO listing that matches a supervised program is capped at 1, so a group of memorized games cannot sit at 4 while a listing written for the prompt scores higher. When the picture did not change at all, the rally judge is skipped. Those are the training-script changes. Sequence packing was left out: a block attention mask cannot be checked here, and a wrong mask would train garbage.
+
+The filter is about two hours. The motion gate adds a short second look at each loop on top of the round-11 hour and a half. Supervised training is a few minutes. GRPO is about six hours.
+
+```sh
+TAG=r13 scripts/gpu_train.sh
+```
+
+Or the same stages by hand:
+
+```sh
+make iso
+make build/host/asmc build/host/llm_host
+python3 scripts/flywheel.py --out training/out/sft-r13.jsonl \
+    --max-mutations 16 --loop-copies 1 --seed 1 --run-timeout 180
+( cd training && uv sync )
+uv run --project training python training/train_sft.py \
+    --base training/out/qwen3-0.6b-r4 \
+    --data training/out/sft-r13.jsonl \
+    --out training/out/qwen3-0.6b-r13-sft \
+    --epochs 1 --lr 1e-5 --max-len 4096 --min-opt-steps 0
+uv run --project training python training/grpo.py \
+    --base training/out/qwen3-0.6b-r13-sft \
+    --ref training/out/qwen3-0.6b-r13-sft \
+    --data training/out/sft-r13.jsonl \
+    --out training/out/qwen3-0.6b-r13 \
+    --dump training/out/grpo-samples-r13.jsonl \
+    --steps 32 --group 8 --prompts 2 \
+    --temperature 1.0 --lr 1e-6 --kl 0.05 \
+    --game-tokens 1024 --rect-steps 4 --rect-tokens 192 \
+    --resample 3 --seed 1 --min-assemble 0.5 \
+    --ckpt training/out/qwen3-0.6b-r13-ckpt --ckpt-every 4
+uv run --project training python training/export_q8.py \
+    --hf training/out/qwen3-0.6b-r13 \
+    --out training/out/qwen3-0.6b-r13-q8.gguf --vocab hf
+python3 tools/pack_model.py \
+    training/out/qwen3-0.6b-r13-q8.gguf training/out/qwen3-0.6b-r13.bin
+python3 scripts/eval_holdout.py \
+    --model-bin training/out/qwen3-0.6b-r13.bin \
+    --out training/out/holdout-r13.json \
+    --tokens 160 --game-tokens 3072 \
+    --task-timeout 300 --send-timeout 30 \
+    --corpus training/out/sft-r13.jsonl
+```
+
+A finished stage is left in place. `TAG=r12` still runs round 12.
+

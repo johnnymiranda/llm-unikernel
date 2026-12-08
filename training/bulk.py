@@ -606,6 +606,66 @@ def pixels():
     return out
 
 
+def crosses():
+    """A mark that moves every frame, with the branch target defined.
+
+    The label `not_cross` is in the listing. Character constants are one byte.
+    """
+    keys = ("a", "e", "j", "f", "h", "g")
+    steps = (4, 6, 8, 10, 12, 14)
+    rows = (120, 180, 240, 300, 360, 420)
+    out = []
+    n = 0
+    for key in keys:
+        for step in steps:
+            y0 = rows[n % len(rows)]
+            color, field = take_colors(2, n + 19)
+            lines = [
+                f"MARK equ {hx(color)}",
+                f"FIELD equ {hx(field)}",
+                "mx: dq 0",
+                "my: dq 0",
+                "",
+                "start:",
+                "    mov qword [mx], 40",
+                f"    mov qword [my], {y0}",
+                "frame:",
+                "    mov rdi, 0",
+                "    mov rsi, 0",
+                "    mov rdx, 1024",
+                "    mov rcx, 768",
+                "    mov r8, FIELD",
+                "    call fillrect",
+                "    call getkey",
+                f"    cmp rax, '{key}'",
+                "    jne not_cross",
+                "    add qword [my], 8",
+                "not_cross:",
+                f"    add qword [mx], {step}",
+                "    mov rax, 900",
+                "    cmp qword [mx], rax",
+                "    jl draw",
+                "    mov qword [mx], 40",
+                "draw:",
+                "    mov rdi, [mx]",
+                "    mov rsi, [my]",
+                "    mov rdx, 16",
+                "    mov rcx, 16",
+                "    mov r8, MARK",
+                "    call fillrect",
+                "    call vsync",
+                "    jmp frame",
+            ]
+            prompt = (
+                f"Mark {hx(color)} starts at x=40 y={y0} and steps {step} "
+                f"to the right each frame over field {hx(field)}. "
+                f"Key {key} adds 8 to the row. Label not_cross is defined."
+            )
+            out.append(_prog(f"bulk-cross-{n:03d}", "loop", "\n".join(lines), prompt, {}))
+            n += 1
+    return out
+
+
 def programs():
     """Every generated listing. Deterministic. No held-out color."""
     if BANNED & set(COLORS):
@@ -618,6 +678,7 @@ def programs():
     out.extend(bounces())
     out.extend(walks())
     out.extend(pixels())
+    out.extend(crosses())
     ids = [prog["id"] for prog in out]
     if len(ids) != len(set(ids)):
         raise RuntimeError("bulk ids are not unique")

@@ -237,6 +237,13 @@ def dialect_error_rows():
         (34, "cmp rax, 'quit'", "bad character constant", "cmp rax, 'p'", "char"),
         (35, "jne not_cross", "unknown label 'not_cross'", "jne draw", "nolabel"),
         (36, "jmp not_cross", "unknown label 'not_cross'", "jmp keys", "nolabel"),
+        (37, "call halt_guest", "the picture did not change", "jmp draw", "still"),
+        (38, "jne no_cross", "unknown label 'no_cross'", "jne move", "nolabel"),
+        (39, "jmp cross", "unknown label 'cross'", "jmp hit", "nolabel"),
+        (40, "jne not_hit", "unknown label 'not_hit'", "jne y_hi", "nolabel"),
+        (41, "cmp rax, 'flap'", "bad character constant", "cmp rax, 'f'", "char"),
+        (42, "cmp rax, 'mark'", "bad character constant", "cmp rax, 'm'", "char"),
+        (43, "cmp rax, 'lift'", "bad character constant", "cmp rax, 'l'", "char"),
     ]
     rows = []
     seen = set()
@@ -244,8 +251,9 @@ def dialect_error_rows():
         if repair in seen:
             raise RuntimeError(f"duplicate dialect repair {repair}")
         seen.add(repair)
+        head = "program failed." if kind == "still" else "program did not assemble."
         prompt = (
-            "program did not assemble.\n"
+            f"{head}\n"
             f"line {line_no}: {broken}\n"
             f"{why}\n"
             f"emit a replacement for line {line_no}, nothing else."
