@@ -271,6 +271,16 @@ static const uint8_t *scan_rsdp(uint64_t start, uint64_t end) {
     return 0;
 }
 
+/* The EBDA segment is a 16-bit word at physical 0x40E. A C load of that
+   constant is a pointer below 4 KiB, which the compiler rejects as out of
+   bounds. The address goes in a register so the load is just a mov. */
+static uint16_t bda_ebda_seg(void) {
+    uint16_t seg;
+    uintptr_t addr = 0x40E;
+    __asm__ volatile("movzwl (%1), %k0" : "=r"(seg) : "r"(addr) : "memory");
+    return seg;
+}
+
 static const uint8_t *find_madt(void) {
     if (g_boot && g_boot->acpi_rsdp) {
         const uint8_t *m = madt_from_rsdp((const uint8_t *)(uintptr_t)g_boot->acpi_rsdp);
@@ -278,7 +288,7 @@ static const uint8_t *find_madt(void) {
             return m;
         }
     }
-    uint32_t ebda = (uint32_t)(*(const uint16_t *)(uintptr_t)0x40E) << 4;
+    uint32_t ebda = (uint32_t)bda_ebda_seg() << 4;
     if (ebda >= 0x80000 && ebda < 0xA0000) {
         const uint8_t *m = scan_rsdp(ebda, ebda + 1024);
         if (m) {
