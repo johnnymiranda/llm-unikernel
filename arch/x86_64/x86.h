@@ -17,9 +17,21 @@ static inline void io_wait(void) {
     outb(0x80, 0);
 }
 
+static inline void outl(uint16_t port, uint32_t val) {
+    __asm__ volatile("outl %0, %1" : : "a"(val), "Nd"(port));
+}
+
+static inline uint32_t inl(uint16_t port) {
+    uint32_t v;
+    __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+
 /* Identity-map [phys, phys+length) with 2 MiB pages so the framebuffer (and,
-   later, a high module) is writable. Returns 0 on success. */
+   later, a high module) is writable. Returns 0 on success. The uncached
+   form is for device registers. */
 int arch_map_physical(uint64_t phys, uint64_t length);
+int arch_map_uncached(uint64_t phys, uint64_t length);
 
 struct boot_info;
 void boot_reserve(struct boot_info *bi, uint64_t base, uint64_t length, const char *what);

@@ -58,6 +58,9 @@ struct boot_info {
     struct mem_range reserved[BOOT_MAX_RESERVED];
     int reserved_count;
     uint64_t usable_bytes;
+    /* Multiboot ACPI tag, when the firmware passed one. 0 if it did not.
+       Physical address of an RSDP. The CPU bring-up also scans the BIOS area. */
+    uint64_t acpi_rsdp;
 };
 
 extern const struct boot_info *g_boot;

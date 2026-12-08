@@ -53,7 +53,8 @@ ELF segments are split. Code is read-execute, rodata is read-only, data, page ta
 
 ```
 0x00000000  identity, supervisor. Real mode / firmware.
-0x00008000  reserved for the AP trampoline. Not used. Do not put data here.
+0x00008000  AP trampoline. The BSP copies it here and sends INIT-SIPI-SIPI.
+            Application processors stay on this page's GDT. Do not put data here.
 0x00100000  kernel link address. Linker asserts __image_end <= 16 MiB.
 0x00400000  still the identity map in phase 1.
 ...
@@ -105,7 +106,9 @@ The controller is the whole story. On q35 the same CD-ROM or disk sits on an AHC
    | native EFI stub from the FAT32 image | 1.8 s |
    | native EFI stub, i440fx IDE disk (`qemu` profile) | 62.5 s |
 
-   So a VM that loads the model uses machine type q35, and no in-kernel disk driver is needed to make that fast. On Proxmox: `qm set <vmid> --machine q35`.
+   A VM that loads the model as a firmware module uses machine type q35. On Proxmox: `qm set <vmid> --machine q35`.
+
+   When that module is absent, a disk whose first sector is the load header from `tools/pack_disk.py` is the other way in. The header is three little-endian u64s: the magic `LLMLOAD1`, the payload length, and the first payload sector. The kernel reads the payload 4 MiB at a time straight into the RAM the engine uses and registers it as the module named `model`. A module that is already present wins, so the test image is unchanged. One ordinary store per cache line follows the read. A device write alone does not allocate a cache line, and the weights then run slower than a copy the CPU made. This is not a filesystem. On the 216 MiB bench image the firmware module reaches the prompt in 6.4 s and the headered disk in 0.6 s; prefill and decode do not move.
 
    GRUB on BIOS cannot load a module of 2 GiB or more. It fails as a short read, not as out of memory, which fits a signed 32-bit read size in the i386-pc build (not confirmed in GRUB's source). The EFI build loads 2048 MiB. A 1 GiB module was placed at `0x12a000` (BIOS) and `0x1780000` (UEFI), right after the kernel.
 
@@ -120,7 +123,7 @@ The controller is the whole story. On q35 the same CD-ROM or disk sits on an AHC
 
 3. **A GPT partition on USB or NVMe**, for the laptop, where there is no NVDIMM and a 610 MiB module may or may not survive GRUB. FAT32, so the file can be copied on from another OS. A tiny read-only FAT32 reader plus xHCI mass storage, then NVMe if the weights live on the internal drive. This is phase 12, and it is a lot of driver. It is not a reason to invent a RAM disk now.
 
-The kernel will not grow a full GGUF parser. The host packer (`tools/pack_model.py`, with a 150-line GGUF reader in `tools/gguf.py`) turns the Q8_0 GGUF into the flat image `include/llm.h` describes: a header (shape, special tokens, offsets), each Q8 matrix as a scale array then a quant array, the norms as f32, a precomputed RoPE table, and the tokenizer as raw bytes per token plus a merge table sorted by pair. Qwen3-0.6B packs to 645.5 MiB. The in-kernel quantizer accepts one layout, **Q8_0**: groups of 32 int8 values with an fp16 scale, weight = int8 × scale. Q4_K is smaller and much more code. It is a later option if RAM forces it, not the first format.
+The kernel will not grow a full GGUF parser. The host packer (`tools/pack_model.py`, with a 150-line GGUF reader in `tools/gguf.py`) turns the Q8_0 GGUF into the flat image `include/llm.h` describes: a header (shape, special tokens, offsets), each Q8 matrix as a scale array then a quant array, the norms as f32, a precomputed RoPE table, and the tokenizer as raw bytes per token plus a merge table sorted by pair. Qwen3-0.6B packs to 645.5 MiB. The in-kernel quantizer accepts one layout, **Q8_0**: groups of 32 int8 values with an fp16 scale, weight = int8 × scale. That is the default path. There is no fp32 weight image, so nothing in the kernel is compared against the original bf16. `quant 4` builds a second copy at open (nibble in -8..7 stored as nibble+8, one fp32 scale per 32 weights, scale = max-abs/7) and runs that. It is not Q4_K and not bit-identical. `quant 8` reopens the packed path.
 
 The block family is Qwen3: RMSNorm, grouped-query attention, SwiGLU. Qwen3-0.6B and Qwen3-1.7B share it, so a step up in size is not a second inference engine. The inspiration fine-tuned MiniCPM5-2B. That model is a different block, and supporting it doubles the kernel. We do not start there. See `docs/TRAINING.md` for the fine-tune.
 
@@ -134,9 +137,12 @@ RAM: the 0.6B Q8_0 weights are about 610 MiB. The context cap is the rope table,
 
 - **Weights in place.** The image is a boot module; nothing is copied. Each matrix product quantizes the activations to Q8 per 32-block (scale rounded to fp16, as GGML does) and runs AVX2 integer dot products: `|x|` is computed once per activation, so a weight block costs one `sign`, one `maddubs`, one `madd`, a convert, and an FMA. Decode goes one weight row at a time with two accumulators, which keeps the hardware prefetcher on one sequential stream (16.4 GB/s of weights from one core; four rows per pass managed 11.8, and software prefetch made every variant slower).
 - **Batched prefill.** A prompt goes through in batches of 32 tokens, so each weight row is fetched from memory once per batch and reused from L1; four tokens share each weight-block load. Every token keeps decode's accumulation order, so a batch produces bit-identical logits to one token at a time (`llm_host prefillcheck`, also in `make test-llm`). SiLU and the softmax use an eight-lane `exp` that matches the scalar one bit for bit.
+- **Decode.** On a one-token step the gate and up projections share one activation pass. Each keeps the even/odd block accumulators of the one-token loop, so the logits stay identical to two separate products. With more than one CPU up, each matrix is split by rows (chunks of 16, so neighbors do not share a cache line). One CPU takes the tail and is the same loop as before, so the logits stay bit-identical. The application processors are brought up from the page at `0x8000` and never enable interrupts.
+- **4-bit weights.** `quant 4` requantizes every matrix, including the tied embedding, into the copy described above and reopens the model. Activations stay Q8. The default packed path is unchanged, and `make test-llm` still requires its tokens to match the host bit for bit. The 4-bit path is checked two ways: `llm_host quantcheck` prints the max absolute logit gap against the packed path (teacher-forced on the packed tokens) and the greedy mismatches on the fixed `llmtest` ids and the `llbench` prompt, and the guest `quant 4` then `llmtest` must match the host's 4-bit tokens. On the random tiny model that gap is 1.306 and 87 of 89 greedy tokens differ, because the margins are smaller than the rounding. On the packed 0.6B the same two prompts (24 llmtest steps plus the 65 llbench tokens) reach a max absolute logit gap of 11.000, and 30 of 89 greedy tokens differ.
+- **Benchmark.** The shell command `llbench` times one fixed prompt ("The capital of France is") at temperature 0 and seed 1. It prints guest ticks to the shell prompt, microseconds from kernel entry to that prompt, time to the first token, prefill rate, decode rate over the next 64 tokens, peak bytes (the weight image plus the engine's allocations, including KV chunks taken by the run), the context, the KV bytes actually resident, and the CPU count. `make test-llm` checks those greedy tokens against the host. The harness also records wall time from guest start to the `you>` prompt.
 - **The block.** RMSNorm, Q/K/V, per-head RMSNorm on Q and K (Qwen3's `q_norm`/`k_norm`), NeoX RoPE from the table, grouped-query attention (16 query heads over 8 KV heads) with an f16 KV cache, output projection, SwiGLU. Tied embeddings are the output head.
 - **Tokenizer.** Qwen2's byte-level BPE: the pre-tokenizer regex done as hand-written rules (UTF-8 bytes count as letters), then merges by rank through a binary search of the merge table.
-- **Context.** Chosen at boot from free memory, up to the RoPE table (4096). The cache stores f16, so 4096 positions cost the 448 MiB that 2048 floats used to, and a 4 GiB VM gets the full 4096. The allocator only hands out memory below 4 GiB for now, so RAM above that is unused.
+- **Context.** Chosen at boot from free memory, up to the RoPE table (4096). The cache stores f16, so a full 4096 is the 448 MiB that 2048 floats used to, and a 4 GiB VM is allowed that ceiling. `llm_open` does not allocate it. The first write of a position takes a chunk of 256 positions for that layer, for K and for V. On the 0.6B model, `llbench` at context 4096 keeps 28 MiB resident instead of 448 MiB, and the reported peak drops by the same amount. The shell's warm snapshot is a separate buffer and is not part of that peak. The allocator only hands out memory below 4 GiB for now, so RAM above that is unused. There is no SSE2 path: the engine is built for AVX2, FMA, and F16C, and a second copy of the hot loops would have to stay off that path. A CPU without them still gets the refusal at load.
 
 Checked three ways:
 
@@ -153,7 +159,7 @@ Speed, one core of a Ryzen 7 3800X, measured the way `llama-bench` measures (`ll
 | decode (tg64) | 24.4 tokens/s | 22.0 tokens/s |
 | prefill (pp128) | 73.8 tokens/s | 78.9 tokens/s |
 
-Inside the kernel under KVM, `ask` reports 23.4 tokens/s decode and 69 to 72 tokens/s prefill. Where the prefill gap is: register pressure. Keeping decode's two accumulators per token (for bit-identical logits) leaves room for a 4-token tile; a 2-row by 4-token tile without that constraint, and an eight-block vector scale, were both slower here. The VM reaches the prompt about 5 s after power-on with the 645 MiB module on q35.
+Inside the kernel under KVM, `ask` reports 23.4 tokens/s decode and 69 to 72 tokens/s prefill. Where the prefill gap is: register pressure. Keeping decode's two accumulators per token (for bit-identical logits) leaves room for a 4-token tile; a 2-row by 4-token tile without that constraint, an eight-block vector scale, and walking the four tokens by pointer instead of by index were all slower or inside the noise. Attention on the benchmark prompt is a few milliseconds. The headered disk reaches the prompt in about a second with the 645 MiB image.
 
 The shell: `ask TEXT` answers one question; `chat` keeps a conversation in the KV cache until `/reset` (Esc on an empty line leaves); `temp N` sets the temperature in thousandths (0 is greedy; the default is Qwen3's recommendation for non-thinking mode, 0.7 with top-k 20 and top-p 0.8). Answers stream as they decode; Esc stops one. The chat template puts an empty `<think></think>` block before the answer, which is Qwen3's switch for answering without a reasoning trace.
 
@@ -341,7 +347,7 @@ Drivers, in the order they unblock something:
 | xHCI mass storage | The USB stick that holds the model, once a module no longer fits. |
 | FAT32, read-only, on a GPT partition | Copy the GGUF on from another OS. No journal, no writes. |
 | ACPI: RSDP, XSDT, MADT, FADT, MCFG | LAPIC and I/O APIC from the MADT, reset register from the FADT, PCIe extended config from the MCFG. |
-| APIC timer, then SMP | Replaces the PIT behind `hal_ticks`. INIT-SIPI-SIPI from the page at `0x8000`. |
+| APIC timer, then SMP | The APIC timer already replaces the PIT behind `hal_ticks`. Application processors are started from the page at `0x8000` and split matrix rows. |
 | NVMe | The internal SSD. This machine is not AHCI. NVMe is how the weights survive without the stick. |
 
 Out of scope: Wi-Fi, audio, the I2C touchpad, Thunderbolt enumeration past the xHCI the keyboard and the stick need, suspend.

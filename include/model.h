@@ -12,6 +12,14 @@ void model_chat(void);
 void model_status(void);
 void model_set_temp(const char *arg);
 void model_test(const char *arg);
+/* Fixed prompt, temperature 0, seed 1. Prints guest ticks to the shell
+   prompt, time to the first token, prefill and decode rates, and peak bytes. */
+void model_bench(void);
+/* Close and reopen. 8 is the packed Q8 path. 4 builds the opt-in 4-bit copy. */
+void model_quant(const char *arg);
+/* rdtsc at kernel entry, and again when the shell can take a command. */
+void model_mark_entry(void);
+void model_mark_prompt(void);
 void model_agent(void);
 void model_toolcall(const char *json);
 void model_agentprompt(void);

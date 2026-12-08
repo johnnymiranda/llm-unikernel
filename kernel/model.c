@@ -28,6 +28,12 @@ static int kv_dirty; /* something other than the agent warm-up wrote the KV cach
 static uint32_t temp_milli = 700, top_k = 20, top_p_milli = 800; /* Qwen3's non-thinking defaults */
 static uint64_t rng;
 static char status_text[64];
+static uint64_t peak_bytes; /* model module plus the engine's allocations, including KV taken so far */
+static uint64_t base_bytes; /* the same, before any KV chunk */
+static uint64_t free_before;
+static uint64_t prompt_tick; /* hal_ticks() when the shell can take a command */
+static uint64_t entry_tsc, prompt_tsc;
+static uint64_t tsc_per_us;
 
 static void *alloc_pages(uint64_t bytes) {
     uint64_t pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
@@ -50,6 +56,8 @@ static uint64_t rdtsc(void) {
     return ((uint64_t)hi << 32) | lo;
 }
 
+static int open_model(void);
+
 void model_init(const struct boot_info *info) {
     for (int i = 0; i < info->module_count; i++) {
         if (strcmp(info->modules[i].name, "model") == 0) {
@@ -63,17 +71,29 @@ void model_init(const struct boot_info *info) {
         why = "the engine needs AVX2 and FMA; on Proxmox use CPU type host";
         return;
     }
-    /* K and V are two allocations of half the budget each, so the largest
-       free range bounds it; leave half of RAM for everything else. */
+    llm_set_parallel(hal_ncpus());
+    llm_set_quant(8);
+    open_model();
+}
+
+static int open_model(void) {
+    /* The budget is the KV a full context is allowed to grow to. It is not
+       allocated up front: chunks are taken as tokens are written. The largest
+       free range still bounds a chunk, and half of RAM stays for everything else. */
     uint64_t budget = mem_largest_free() * 2;
     if (budget > mem_free_bytes() / 2) {
         budget = mem_free_bytes() / 2;
     }
+    free_before = mem_free_bytes();
     if (llm_open(&M, (const void *)(uintptr_t)mod->start, mod->end - mod->start, 0, budget,
                  &allocator, &why) != 0) {
         M = 0;
-        return;
+        return -1;
     }
+    /* Chunks of the KV cache are taken later. Leave them out of this base so a
+       shell allocation (the warm snapshot) is not reported as the model's peak. */
+    base_bytes = (mod->end - mod->start) + (free_before - mem_free_bytes());
+    peak_bytes = base_bytes;
     rng = rdtsc() | 1;
     for (int k = 0; k < NSPECIAL; k++) {
         special_id[k] = llm_token_find(M, special_text[k]);
@@ -104,6 +124,33 @@ void model_init(const struct boot_info *info) {
     }
     *s = 0;
     console_status(status_text);
+    return 0;
+}
+
+void model_quant(const char *arg) {
+    int bits = 8;
+    if (!mod) {
+        console_write("quant      no model\n");
+        return;
+    }
+    if (arg && strcmp(arg, "4") == 0) {
+        bits = 4;
+    } else if (!arg || strcmp(arg, "8") != 0) {
+        console_write("usage: quant 4|8\n");
+        return;
+    }
+    if (M) {
+        llm_close(M);
+        M = 0;
+    }
+    pos = 0;
+    kv_dirty = 0;
+    llm_set_quant(bits);
+    if (open_model() != 0) {
+        kprintf("quant      failed: %s\n", why);
+        return;
+    }
+    kprintf("quant      %d\n", bits);
 }
 
 void model_line(void) {
@@ -478,6 +525,147 @@ void model_set_temp(const char *arg) {
     }
     temp_milli = v;
     model_status();
+}
+
+void model_mark_entry(void) {
+    entry_tsc = rdtsc();
+}
+
+void model_mark_prompt(void) {
+    prompt_tick = hal_ticks();
+    prompt_tsc = rdtsc();
+}
+
+/* TSC against the 100 Hz timer, so a short forward is not one tick or zero.
+   Twenty ticks is 200 ms. The ratio is guest cycles per microsecond. */
+static void calibrate_tsc(void) {
+    if (tsc_per_us) {
+        return;
+    }
+    uint64_t t = hal_ticks();
+    while (hal_ticks() == t) {
+        __asm__ volatile("pause");
+    }
+    uint64_t start = hal_ticks();
+    uint64_t c0 = rdtsc();
+    while (hal_ticks() < start + 20) {
+        __asm__ volatile("pause");
+    }
+    uint64_t ticks = hal_ticks() - start;
+    uint64_t us = ticks * 10000ull;
+    tsc_per_us = (rdtsc() - c0) / us;
+    if (tsc_per_us == 0) {
+        tsc_per_us = 1;
+    }
+}
+
+static uint64_t cycles_us(uint64_t c0, uint64_t c1) {
+    return (c1 - c0) / tsc_per_us;
+}
+
+/* tok/s with three decimals, integer only. */
+static void krate(const char *label, uint32_t ntok, uint64_t us) {
+    if (us == 0) {
+        us = 1;
+    }
+    uint64_t milli = (uint64_t)ntok * 1000000000ull / us;
+    kprintf("%s %utok %llu.%03llutok/s ", label, ntok, (unsigned long long)(milli / 1000),
+            (unsigned long long)(milli % 1000));
+}
+
+/* The chat template, same bytes as tools/llm_host.c chat_ids:
+   im_start, "user\n", prompt, im_end, "\n", im_start, "assistant\n",
+   think, "\n\n", think_end, "\n\n". */
+#define BENCH_CAP 256
+#define BENCH_DECODE 64
+static const char BENCH_PROMPT[] = "The capital of France is";
+
+static int push_id(uint32_t *ids, int n, int cap, uint32_t id) {
+    if (n < 0 || n >= cap) {
+        return -1;
+    }
+    ids[n] = id;
+    return n + 1;
+}
+
+static int push_text(uint32_t *ids, int n, int cap, const char *s) {
+    if (n < 0 || n >= cap) {
+        return -1;
+    }
+    int k = llm_encode(M, s, ids + n, cap - n);
+    if (n + k >= cap) {
+        return -1;
+    }
+    return n + k;
+}
+
+static int bench_prompt(uint32_t *ids, int cap) {
+    const struct llm_header *h = llm_info(M);
+    int n = push_id(ids, 0, cap, h->tok_im_start);
+    n = push_text(ids, n, cap, "user\n");
+    n = push_text(ids, n, cap, BENCH_PROMPT);
+    n = push_id(ids, n, cap, h->tok_im_end);
+    n = push_text(ids, n, cap, "\n");
+    n = push_id(ids, n, cap, h->tok_im_start);
+    n = push_text(ids, n, cap, "assistant\n");
+    n = push_id(ids, n, cap, h->tok_think);
+    n = push_text(ids, n, cap, "\n\n");
+    n = push_id(ids, n, cap, h->tok_think_end);
+    n = push_text(ids, n, cap, "\n\n");
+    return n;
+}
+
+/* llbench: greedy on BENCH_PROMPT, seed 1, temperature 0. The first token is
+   the time-to-first-token sample; the next BENCH_DECODE steps are the decode
+   rate. Tokens must match tools/llm_host llbench. */
+void model_bench(void) {
+    if (!ready()) {
+        return;
+    }
+    calibrate_tsc();
+    static uint32_t ids[BENCH_CAP];
+    int n = bench_prompt(ids, BENCH_CAP);
+    if (n < 0 || (uint32_t)n + 1u + BENCH_DECODE > llm_ctx_len(M)) {
+        console_write("llbench prompt does not fit\n");
+        return;
+    }
+    uint64_t saved = rng;
+    rng = 1;
+    pos = 0;
+    uint64_t c0 = rdtsc();
+    if (feed(ids, n) != 0) {
+        rng = saved;
+        console_write("llbench prompt does not fit\n");
+        return;
+    }
+    uint64_t c1 = rdtsc();
+    static uint32_t out[1 + BENCH_DECODE];
+    int k = 0;
+    out[k++] = llm_argmax(M, 0);
+    uint64_t c2 = rdtsc();
+    uint64_t d0 = rdtsc();
+    for (int s = 0; s < BENCH_DECODE && pos < llm_ctx_len(M); s++) {
+        kv_dirty = 1;
+        llm_forward(M, out[k - 1], pos++);
+        out[k++] = llm_argmax(M, 0);
+    }
+    uint64_t d1 = rdtsc();
+    rng = saved;
+    kprintf("llbench shell_cs %llu kboot_us %llu ttft_us %llu ", (unsigned long long)prompt_tick,
+            (unsigned long long)cycles_us(entry_tsc, prompt_tsc),
+            (unsigned long long)cycles_us(c0, c2));
+    krate("prefill", (uint32_t)n, cycles_us(c0, c1));
+    krate("decode", (uint32_t)(k - 1), cycles_us(d0, d1));
+    if (base_bytes + llm_kv_resident(M) > peak_bytes) {
+        peak_bytes = base_bytes + llm_kv_resident(M);
+    }
+    kprintf("peak_b %llu ctx %u kv_b %llu cpus %d seed 1 temp 0\n", (unsigned long long)peak_bytes,
+            llm_ctx_len(M), (unsigned long long)llm_kv_resident(M), hal_ncpus());
+    console_write("llbench tokens");
+    for (int i = 0; i < k; i++) {
+        kprintf(" %u", out[i]);
+    }
+    console_putc('\n');
 }
 
 /* llmtest N ID,ID,... : greedy from raw token ids; prints each id and its
