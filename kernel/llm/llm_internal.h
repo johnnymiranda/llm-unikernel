@@ -36,6 +36,7 @@ struct llm {
     int quant_bits;
     void *q4;
     int nq4;
+    float *vlogits; /* lazy, 8 * vocab, for a verifying prefill */
     struct {
         void *p;
         uint64_t bytes;

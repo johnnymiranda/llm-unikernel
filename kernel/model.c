@@ -133,10 +133,24 @@ void model_quant(const char *arg) {
         console_write("quant      no model\n");
         return;
     }
+    int gate = 0, asym = 0, group = 32;
+    const char *name = 0;
     if (arg && strcmp(arg, "4") == 0) {
         bits = 4;
+    } else if (arg && strcmp(arg, "4gate") == 0) {
+        bits = 4;
+        gate = 1;
+        name = "4gate";
+    } else if (arg && strcmp(arg, "4asym") == 0) {
+        bits = 4;
+        asym = 1;
+        name = "4asym";
+    } else if (arg && strcmp(arg, "4g16") == 0) {
+        bits = 4;
+        group = 16;
+        name = "4g16";
     } else if (!arg || strcmp(arg, "8") != 0) {
-        console_write("usage: quant 4|8\n");
+        console_write("usage: quant 4|4gate|4asym|4g16|8\n");
         return;
     }
     if (M) {
@@ -145,12 +159,19 @@ void model_quant(const char *arg) {
     }
     pos = 0;
     kv_dirty = 0;
+    llm_set_q4_gate(gate);
+    llm_set_q4_asym(asym);
+    llm_set_q4_group(group);
     llm_set_quant(bits);
     if (open_model() != 0) {
         kprintf("quant      failed: %s\n", why);
         return;
     }
-    kprintf("quant      %d\n", bits);
+    if (name) {
+        kprintf("quant      %s\n", name);
+    } else {
+        kprintf("quant      %d\n", bits);
+    }
 }
 
 void model_line(void) {
@@ -666,6 +687,145 @@ void model_bench(void) {
         kprintf(" %u", out[i]);
     }
     console_putc('\n');
+}
+
+/* Draft k tokens with the 4-bit copy, then one packed batch accepts the
+   matching prefix. A miss writes the packed argmax and both caches step
+   from there, so the emitted ids are the packed greedy sequence. */
+void model_spec(const char *arg) {
+    if (!ready()) {
+        return;
+    }
+    int k = 4;
+    if (arg) {
+        while (*arg == ' ') {
+            arg++;
+        }
+        if (*arg >= '1' && *arg <= '8' && arg[1] == 0) {
+            k = *arg - '0';
+        } else if (*arg) {
+            console_write("usage: specbench K    K is 1..8\n");
+            return;
+        }
+    }
+    calibrate_tsc();
+    static uint32_t ids[BENCH_CAP];
+    int n = bench_prompt(ids, BENCH_CAP);
+    if (n < 0 || (uint32_t)n + 1u + BENCH_DECODE > llm_ctx_len(M)) {
+        console_write("specbench prompt does not fit\n");
+        return;
+    }
+    uint64_t free0 = mem_free_bytes();
+    llm_set_q4_asym(0);
+    llm_set_q4_gate(0);
+    llm_set_q4_keep(0, 0);
+    llm_set_quant(4);
+    struct llm *draft = 0;
+    /* The same context as the target. A zero length is read as "fit the
+       budget", and a zero budget collapses that to 64, so the draft would
+       stop updating while the bench still has tokens left. */
+    if (llm_open(&draft, (const void *)(uintptr_t)mod->start, mod->end - mod->start, llm_ctx_len(M), 0,
+                 &allocator, &why) != 0) {
+        llm_set_quant(8);
+        kprintf("specbench draft: %s\n", why);
+        return;
+    }
+    uint64_t draft_bytes = free0 - mem_free_bytes();
+    llm_set_quant(8);
+    uint64_t saved = rng;
+    rng = 1;
+    pos = 0;
+    uint64_t c0 = rdtsc();
+    if (feed(ids, n) != 0) {
+        rng = saved;
+        llm_close(draft);
+        console_write("specbench prompt does not fit\n");
+        return;
+    }
+    llm_prefill(draft, ids, (uint32_t)n, 0);
+    uint64_t c1 = rdtsc();
+    static uint32_t out[1 + BENCH_DECODE];
+    out[0] = llm_argmax(M, 0);
+    uint64_t c2 = rdtsc();
+    uint64_t d0 = rdtsc();
+    llm_forward(M, out[0], pos);
+    llm_forward(draft, out[0], pos);
+    pos++;
+    int produced = 0, acc_n = 0, prop_n = 0;
+    while (produced < BENCH_DECODE && pos < llm_ctx_len(M)) {
+        int room = BENCH_DECODE - produced;
+        int kd = k < room ? k : room;
+        if (pos + (uint32_t)kd > llm_ctx_len(M)) {
+            kd = (int)(llm_ctx_len(M) - pos);
+        }
+        if (kd < 1) {
+            break;
+        }
+        uint32_t drafts[8];
+        for (int i = 0; i < kd; i++) {
+            drafts[i] = llm_argmax(draft, 0);
+            llm_forward(draft, drafts[i], pos + (uint32_t)i);
+        }
+        uint32_t pred = llm_argmax(M, 0);
+        uint32_t preds[8];
+        if (llm_forward_verify(M, drafts, (uint32_t)kd, pos, preds) != 0) {
+            for (int i = 0; i < kd; i++) {
+                llm_forward(M, drafts[i], pos + (uint32_t)i);
+                preds[i] = llm_argmax(M, 0);
+            }
+        }
+        int acc = 0;
+        uint32_t fix = pred;
+        if (pred == drafts[0]) {
+            acc = 1;
+            for (int i = 0; i < kd - 1; i++) {
+                if (preds[i] == drafts[i + 1]) {
+                    acc++;
+                } else {
+                    fix = preds[i];
+                    break;
+                }
+            }
+        }
+        prop_n += kd;
+        acc_n += acc;
+        for (int i = 0; i < acc; i++) {
+            out[1 + produced] = drafts[i];
+            produced++;
+            pos++;
+        }
+        if (acc < kd && produced < BENCH_DECODE) {
+            out[1 + produced] = fix;
+            produced++;
+            /* The last emitted token needs no further forward; the timer
+               would otherwise count a step the plain bench does not. */
+            if (produced < BENCH_DECODE && pos + 1 < llm_ctx_len(M)) {
+                kv_dirty = 1;
+                llm_forward(M, fix, pos);
+                llm_forward(draft, fix, pos);
+                pos++;
+            }
+        }
+    }
+    uint64_t d1 = rdtsc();
+    rng = saved;
+    kprintf("specbench k %d accept %d/%d shell_cs %llu kboot_us %llu ttft_us %llu ", k, acc_n, prop_n,
+            (unsigned long long)prompt_tick, (unsigned long long)cycles_us(entry_tsc, prompt_tsc),
+            (unsigned long long)cycles_us(c0, c2));
+    krate("prefill", (uint32_t)n, cycles_us(c0, c1));
+    krate("decode", (uint32_t)produced, cycles_us(d0, d1));
+    uint64_t peak = base_bytes + draft_bytes + llm_kv_resident(M) + llm_kv_resident(draft);
+    if (peak > peak_bytes) {
+        peak_bytes = peak;
+    }
+    kprintf("peak_b %llu ctx %u kv_b %llu cpus %d seed 1 temp 0\n", (unsigned long long)peak_bytes,
+            llm_ctx_len(M), (unsigned long long)llm_kv_resident(M), hal_ncpus());
+    console_write("specbench tokens");
+    for (int i = 0; i < 1 + produced; i++) {
+        kprintf(" %u", out[i]);
+    }
+    console_putc('\n');
+    llm_close(draft);
 }
 
 /* llmtest N ID,ID,... : greedy from raw token ids; prints each id and its

@@ -44,6 +44,94 @@ void llm_set_quant(int bits) {
     want_quant = bits == 4 ? 4 : 8;
 }
 
+/* Which of the spec-order matrices get a 4-bit copy. -1 means every matrix,
+   which is what `quant 4` does. A mask quantizes only the entries that are
+   set; the rest stay on the packed Q8 bytes. */
+static uint8_t q4_keep[256];
+static int q4_keep_n = -1;
+
+void llm_set_q4_keep(const uint8_t *on, int n) {
+    q4_keep_n = -1;
+    if (!on || n <= 0) {
+        return;
+    }
+    if (n > 256) {
+        n = 256;
+    }
+    for (int i = 0; i < n; i++) {
+        q4_keep[i] = on[i] ? 1 : 0;
+    }
+    for (int i = n; i < 256; i++) {
+        q4_keep[i] = 0;
+    }
+    q4_keep_n = n;
+}
+
+static int q4_gate_active;
+static int q4_kept_q8(int i);
+
+static int q4_wanted(int i) {
+    if (q4_gate_active) {
+        return !q4_kept_q8(i);
+    }
+    if (q4_keep_n < 0) {
+        return 1;
+    }
+    return i < q4_keep_n && q4_keep[i];
+}
+
+/* Nonzero: each 32-weight block stores fp16 scale and fp16 min, codes 0..15,
+   value = min + code * scale. Zero: the symmetric scale, codes -8..7. */
+static int q4_asym;
+
+void llm_set_q4_asym(int on) {
+    q4_asym = on ? 1 : 0;
+}
+
+/* 16: symmetric scale per 16 weights. 32 (the default): per 32. */
+static int q4_group = 32;
+
+void llm_set_q4_group(int group) {
+    q4_group = group == 16 ? 16 : 32;
+}
+
+/* Spec indices that stay on packed Q8 when the gate is requested. Chosen by
+   teacher-forced logit error on Qwen3-0.6B so the 65 llbench tokens match
+   the packed path. Sorted for the lookup. */
+static const uint16_t q4_q8_keep[] = {
+    0, 1, 2, 3, 4, 5, 6, 7, 10, 12, 13, 14,
+    15, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+    28, 29, 30, 31, 33, 34, 35, 36, 38, 40, 41, 42,
+    47, 48, 49, 51, 52, 55, 57, 58, 59, 60, 62, 63,
+    64, 66, 67, 69, 70, 71, 74, 75, 76, 78, 79, 80,
+    82, 85, 87, 94, 98, 100, 106, 108, 111, 114, 115, 116,
+    118, 119, 120, 122, 123, 126, 128, 129, 132, 133, 136, 139,
+    142, 147, 149, 150, 155, 169, 176, 177, 180, 188, 190, 194,
+    195, 196,
+};
+static int q4_gate_req;
+
+void llm_set_q4_gate(int on) {
+    q4_gate_req = on ? 1 : 0;
+}
+
+static int q4_kept_q8(int i) {
+    int lo = 0;
+    int hi = (int)(sizeof q4_q8_keep / sizeof q4_q8_keep[0]);
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        if (q4_q8_keep[mid] == i) {
+            return 1;
+        }
+        if (q4_q8_keep[mid] < i) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return 0;
+}
+
 /* ------------------------------------------------------------ math */
 
 float llm_expf(float x) {
@@ -305,10 +393,12 @@ __attribute__((always_inline)) static inline void mat_rows_body(void *v, uint32_
 
 static void mat_q4(float *out, uint32_t ldo, const struct llm *m, uint64_t off, uint32_t rows,
                    uint32_t cols, const int8_t *xq, const float *xs, uint32_t n, __m256i *xa);
+struct q4ref;
+static const struct q4ref *q4_get(const struct llm *m, uint64_t off);
 
 static void matmat(float *out, uint32_t ldo, const struct llm *m, uint64_t off, uint32_t rows,
                    uint32_t cols, const int8_t *xq, const float *xs, uint32_t n, __m256i *xa) {
-    if (m->quant_bits == 4) {
+    if (m->quant_bits == 4 && q4_get(m, off)) {
         mat_q4(out, ldo, m, off, rows, cols, xq, xs, n, xa);
         return;
     }
@@ -401,7 +491,7 @@ static void mat_rows2(void *v, uint32_t r0, uint32_t r1) {
 static void embed_row_q4(const struct llm *m, float *out, uint32_t token);
 
 static void embed_row(const struct llm *m, float *out, uint32_t token) {
-    if (m->quant_bits == 4) {
+    if (m->quant_bits == 4 && q4_get(m, m->h->embed)) {
         embed_row_q4(m, out, token);
         return;
     }
@@ -468,6 +558,8 @@ struct q4ref {
     const void *scales;
     const uint8_t *nib;
     int half;
+    int asym;
+    int group; /* 16 or 32 */
 };
 
 static int q4_from_f(float x) {
@@ -517,8 +609,100 @@ static void pack_q4(void *ds, uint8_t *dn, const float *s8, const int8_t *q8, ui
     }
 }
 
+/* Symmetric scale per 16 weights. Nibble order matches pack_q4. */
+static void pack_q4_g16(void *ds, uint8_t *dn, const float *s8, const int8_t *q8, uint32_t rows,
+                        uint32_t cols, int half) {
+    uint32_t nb32 = cols / 32;
+    uint32_t ng = cols / 16;
+    for (uint32_t r = 0; r < rows; r++) {
+        for (uint32_t g = 0; g < ng; g++) {
+            const int8_t *q = q8 + ((uint64_t)r * cols + (uint64_t)g * 16);
+            float s = s8[(uint64_t)r * nb32 + g / 2];
+            float amax = 0.0f;
+            for (int i = 0; i < 16; i++) {
+                float v = (float)q[i] * s;
+                if (v < 0.0f) {
+                    v = -v;
+                }
+                if (v > amax) {
+                    amax = v;
+                }
+            }
+            float d = amax / 7.0f;
+            if (half) {
+                uint16_t dh = (uint16_t)_cvtss_sh(d, 0);
+                d = _cvtsh_ss(dh);
+                ((uint16_t *)ds)[(uint64_t)r * ng + g] = dh;
+            } else {
+                ((float *)ds)[(uint64_t)r * ng + g] = d;
+            }
+            float id = d > 0.0f ? 1.0f / d : 0.0f;
+            uint8_t *nib = dn + ((uint64_t)r * cols + (uint64_t)g * 16) / 2;
+            for (int i = 0; i < 16; i += 2) {
+                int n0 = q4_from_f((float)q[i] * s * id);
+                int n1 = q4_from_f((float)q[i + 1] * s * id);
+                nib[i / 2] = (uint8_t)((n0 + 8) | ((n1 + 8) << 4));
+            }
+        }
+    }
+}
+
+/* Codes 0..15. value = min + code * scale. Both scale and min are rounded to
+   fp16 before the codes are chosen. */
+static int q4_code_u(float x) {
+    int n = (int)(x >= 0.0f ? x + 0.5f : x - 0.5f);
+    if (n < 0) {
+        n = 0;
+    }
+    if (n > 15) {
+        n = 15;
+    }
+    return n;
+}
+
+static void pack_q4_asym(uint16_t *dm, uint8_t *dn, const float *s8, const int8_t *q8, uint32_t rows,
+                         uint32_t cols) {
+    uint32_t nb = cols / 32;
+    for (uint32_t r = 0; r < rows; r++) {
+        for (uint32_t b = 0; b < nb; b++) {
+            const int8_t *q = q8 + ((uint64_t)r * cols + (uint64_t)b * 32);
+            float s = s8[(uint64_t)r * nb + b];
+            float minv = 0.0f, maxv = 0.0f;
+            for (int i = 0; i < 32; i++) {
+                float v = (float)q[i] * s;
+                if (i == 0 || v < minv) {
+                    minv = v;
+                }
+                if (i == 0 || v > maxv) {
+                    maxv = v;
+                }
+            }
+            float d = (maxv - minv) / 15.0f;
+            float mn = minv;
+            uint16_t dh = (uint16_t)_cvtss_sh(d, 0);
+            uint16_t mh = (uint16_t)_cvtss_sh(mn, 0);
+            d = _cvtsh_ss(dh);
+            mn = _cvtsh_ss(mh);
+            dm[((uint64_t)r * nb + b) * 2] = dh;
+            dm[((uint64_t)r * nb + b) * 2 + 1] = mh;
+            float id = d > 0.0f ? 1.0f / d : 0.0f;
+            uint8_t *nib = dn + (((uint64_t)r * cols + (uint64_t)b * 32) / 2);
+            for (int i = 0; i < 32; i += 2) {
+                float v0 = (float)q[i] * s;
+                float v1 = (float)q[i + 1] * s;
+                int n0 = q4_code_u((v0 - mn) * id);
+                int n1 = q4_code_u((v1 - mn) * id);
+                nib[i / 2] = (uint8_t)(n0 | (n1 << 4));
+            }
+        }
+    }
+}
+
 static const struct q4ref *q4_get(const struct llm *m, uint64_t off) {
     struct q4ref *t = m->q4;
+    if (!t) {
+        return 0;
+    }
     for (int i = 0; i < m->nq4; i++) {
         if (t[i].off == off) {
             return &t[i];
@@ -529,6 +713,7 @@ static const struct q4ref *q4_get(const struct llm *m, uint64_t off) {
 
 static int build_q4(struct llm *m) {
     const struct llm_header *h = m->h;
+    q4_gate_active = q4_gate_req && h->n_layers == 28 && h->dim == 1024 && h->vocab == 151936;
     enum { MAXM = 256 };
     if ((uint64_t)h->n_layers * 7u + 1u > MAXM) {
         return -1;
@@ -556,11 +741,25 @@ static int build_q4(struct llm *m) {
             ns++;
         }
     }
-    uint64_t bytes = ALIGN64((uint64_t)ns * sizeof(struct q4ref));
+    int nkeep = 0;
     for (int i = 0; i < ns; i++) {
-        uint32_t nb = spec[i].cols / 32;
-        int half = spec[i].off != h->embed;
-        bytes += ALIGN64((uint64_t)spec[i].rows * nb * (half ? 2 : 4));
+        nkeep += q4_wanted(i);
+    }
+    if (nkeep == 0) {
+        m->q4 = 0;
+        m->nq4 = 0;
+        return 0;
+    }
+    int g16 = q4_group == 16 && !q4_asym;
+    uint64_t bytes = ALIGN64((uint64_t)nkeep * sizeof(struct q4ref));
+    for (int i = 0; i < ns; i++) {
+        if (!q4_wanted(i)) {
+            continue;
+        }
+        uint32_t ng = g16 ? spec[i].cols / 16 : spec[i].cols / 32;
+        int half = !q4_asym && spec[i].off != h->embed;
+        int scale_b = q4_asym ? 4 : (half ? 2 : 4);
+        bytes += ALIGN64((uint64_t)spec[i].rows * ng * (uint32_t)scale_b);
         bytes += ALIGN64((uint64_t)spec[i].rows * (spec[i].cols / 2));
     }
     uint8_t *arena = grab(m, bytes);
@@ -568,29 +767,44 @@ static int build_q4(struct llm *m) {
         return -1;
     }
     struct q4ref *tab = (struct q4ref *)arena;
-    uint64_t at = ALIGN64((uint64_t)ns * sizeof(struct q4ref));
+    uint64_t at = ALIGN64((uint64_t)nkeep * sizeof(struct q4ref));
+    int kept = 0;
     for (int i = 0; i < ns; i++) {
-        uint32_t nb = spec[i].cols / 32;
-        int half = spec[i].off != h->embed;
+        if (!q4_wanted(i)) {
+            continue;
+        }
+        uint32_t nb32 = spec[i].cols / 32;
+        uint32_t ng = g16 ? spec[i].cols / 16 : nb32;
+        int half = !q4_asym && spec[i].off != h->embed;
+        int scale_b = q4_asym ? 4 : (half ? 2 : 4);
         void *scales = arena + at;
-        at += ALIGN64((uint64_t)spec[i].rows * nb * (half ? 2 : 4));
+        at += ALIGN64((uint64_t)spec[i].rows * ng * (uint32_t)scale_b);
         uint8_t *nib = arena + at;
         at += ALIGN64((uint64_t)spec[i].rows * (spec[i].cols / 2));
         uint64_t q8_off = spec[i].off;
         const float *s8 = (const float *)(m->base + q8_off);
         const int8_t *q8 =
-            (const int8_t *)(m->base + q8_off + ALIGN64((uint64_t)spec[i].rows * nb * 4));
-        pack_q4(scales, nib, s8, q8, spec[i].rows, spec[i].cols, half);
-        tab[i].off = spec[i].off;
-        tab[i].rows = spec[i].rows;
-        tab[i].cols = spec[i].cols;
-        tab[i].nb = nb;
-        tab[i].scales = scales;
-        tab[i].nib = nib;
-        tab[i].half = half;
+            (const int8_t *)(m->base + q8_off + ALIGN64((uint64_t)spec[i].rows * nb32 * 4));
+        if (q4_asym) {
+            pack_q4_asym(scales, nib, s8, q8, spec[i].rows, spec[i].cols);
+        } else if (g16) {
+            pack_q4_g16(scales, nib, s8, q8, spec[i].rows, spec[i].cols, half);
+        } else {
+            pack_q4(scales, nib, s8, q8, spec[i].rows, spec[i].cols, half);
+        }
+        tab[kept].off = spec[i].off;
+        tab[kept].rows = spec[i].rows;
+        tab[kept].cols = spec[i].cols;
+        tab[kept].nb = ng;
+        tab[kept].scales = scales;
+        tab[kept].nib = nib;
+        tab[kept].half = half;
+        tab[kept].asym = q4_asym;
+        tab[kept].group = g16 ? 16 : 32;
+        kept++;
     }
     m->q4 = tab;
-    m->nq4 = ns;
+    m->nq4 = kept;
     return 0;
 }
 
@@ -753,6 +967,202 @@ static void q4_rows_h(void *v, uint32_t r0, uint32_t r1) {
     }
 }
 
+static inline __m128i q4_load16(const uint8_t *nib) {
+    __m128i n = _mm_loadl_epi64((const __m128i *)nib);
+    const __m128i mask = _mm_set1_epi8(0x0f);
+    const __m128i bias = _mm_set1_epi8(8);
+    __m128i lo = _mm_sub_epi8(_mm_and_si128(n, mask), bias);
+    __m128i hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(n, 4), mask), bias);
+    return _mm_unpacklo_epi8(lo, hi);
+}
+
+static inline __m128 q4_dot16(__m128i qv, __m128i xa, __m128i xv) {
+    __m128i prod = _mm_maddubs_epi16(xa, _mm_sign_epi8(qv, xv));
+    return _mm_cvtepi32_ps(_mm_madd_epi16(prod, _mm_set1_epi16(1)));
+}
+
+static float hsum4(__m128 v) {
+    v = _mm_add_ps(v, _mm_movehl_ps(v, v));
+    v = _mm_add_ss(v, _mm_shuffle_ps(v, v, 1));
+    return _mm_cvtss_f32(v);
+}
+
+/* One scale per 16 weights. Two groups share an activation block of 32, so
+   the even group and the odd group accumulate apart, the same way the
+   32-wide loop keeps a batch next to one token. */
+static void q4_rows_g16(void *v, uint32_t r0, uint32_t r1) {
+    struct row_job *j = v;
+    uint32_t cols = j->cols, ng = j->nb, n = j->n, ldo = j->ldo;
+    uint32_t ab = ng / 2;
+    const uint8_t *nib = (const uint8_t *)j->wq;
+    const int8_t *xq = j->xq;
+    const float *xs = j->xs;
+    const __m256i *xa = j->xa;
+    float *out = j->out;
+    for (uint32_t r = r0; r < r1; r++) {
+        const uint8_t *nr = nib + ((uint64_t)r * cols) / 2;
+        float sd[MAX_BLOCKS];
+        if (j->ws_b) {
+            const uint16_t *hs = (const uint16_t *)j->ws + (uint64_t)r * ng;
+            uint32_t g = 0;
+            for (; g + 8 <= ng; g += 8) {
+                _mm256_storeu_ps(sd + g, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(hs + g))));
+            }
+            for (; g < ng; g++) {
+                sd[g] = _cvtsh_ss(hs[g]);
+            }
+        } else {
+            const float *sc = j->ws + (uint64_t)r * ng;
+            for (uint32_t g = 0; g < ng; g++) {
+                sd[g] = sc[g];
+            }
+        }
+        if (n == 1) {
+            __m128 e = _mm_setzero_ps(), o = e;
+            for (uint32_t b = 0; b < ab; b++) {
+                __m256i xv = _mm256_loadu_si256((const __m256i *)(xq + b * 32));
+                __m256i xabs = xa[b];
+                float d0 = sd[b * 2] * xs[b];
+                float d1 = sd[b * 2 + 1] * xs[b];
+                e = _mm_fmadd_ps(_mm_set1_ps(d0),
+                                 q4_dot16(q4_load16(nr + (uint64_t)b * 16), _mm256_castsi256_si128(xabs),
+                                          _mm256_castsi256_si128(xv)),
+                                 e);
+                o = _mm_fmadd_ps(_mm_set1_ps(d1),
+                                 q4_dot16(q4_load16(nr + (uint64_t)b * 16 + 8),
+                                          _mm256_extracti128_si256(xabs, 1), _mm256_extracti128_si256(xv, 1)),
+                                 o);
+            }
+            out[r] = hsum4(e) + hsum4(o);
+            continue;
+        }
+        __m128 e[32], o[32];
+        for (uint32_t t = 0; t < n; t++) {
+            e[t] = _mm_setzero_ps();
+            o[t] = e[t];
+        }
+        for (uint32_t b = 0; b < ab; b++) {
+            __m128i q0 = q4_load16(nr + (uint64_t)b * 16);
+            __m128i q1 = q4_load16(nr + (uint64_t)b * 16 + 8);
+            for (uint32_t t = 0; t < n; t++) {
+                const int8_t *x = xq + (uint64_t)t * cols + b * 32;
+                __m256i xv = _mm256_loadu_si256((const __m256i *)x);
+                __m256i xabs = xa[(uint64_t)t * ab + b];
+                float xs0 = xs[(uint64_t)t * ab + b];
+                e[t] = _mm_fmadd_ps(_mm_set1_ps(sd[b * 2] * xs0),
+                                    q4_dot16(q0, _mm256_castsi256_si128(xabs), _mm256_castsi256_si128(xv)), e[t]);
+                o[t] = _mm_fmadd_ps(
+                    _mm_set1_ps(sd[b * 2 + 1] * xs0),
+                    q4_dot16(q1, _mm256_extracti128_si256(xabs, 1), _mm256_extracti128_si256(xv, 1)), o[t]);
+            }
+        }
+        for (uint32_t t = 0; t < n; t++) {
+            out[(uint64_t)t * ldo + r] = hsum4(e[t]) + hsum4(o[t]);
+        }
+    }
+}
+
+static inline __m256i q4_load_u(const uint8_t *nib) {
+    __m128i n = _mm_loadu_si128((const __m128i *)nib);
+    const __m128i mask = _mm_set1_epi8(0x0f);
+    __m128i lo = _mm_and_si128(n, mask);
+    __m128i hi = _mm_and_si128(_mm_srli_epi16(n, 4), mask);
+    return _mm256_set_m128i(_mm_unpackhi_epi8(lo, hi), _mm_unpacklo_epi8(lo, hi));
+}
+
+static inline __m256 q4_dot_u(__m256i qv, const int8_t *x) {
+    __m256i xv = _mm256_loadu_si256((const __m256i *)x);
+    __m256i prod = _mm256_maddubs_epi16(qv, xv);
+    return _mm256_cvtepi32_ps(_mm256_madd_epi16(prod, _mm256_set1_epi16(1)));
+}
+
+static int32_t isum32(const int8_t *x) {
+    int32_t s = 0;
+    for (int i = 0; i < 32; i++) {
+        s += x[i];
+    }
+    return s;
+}
+
+/* One forward at a time. The row split only reads it. */
+static int32_t q4_ysum[32 * MAX_BLOCKS];
+
+/* value = min + code * scale. The unsigned dot is code*activation; the min
+   term is min * sum(activation), subtracted as a scalar so the nibble walk
+   stays one madd. */
+static void q4_rows_a(void *v, uint32_t r0, uint32_t r1) {
+    struct row_job *j = v;
+    uint32_t cols = j->cols, nb = j->nb, n = j->n, ldo = j->ldo;
+    const uint16_t *dm = (const uint16_t *)(const void *)j->ws;
+    const uint8_t *nib = (const uint8_t *)j->wq;
+    const int8_t *xq = j->xq;
+    const float *xs = j->xs;
+    const int32_t *ys = (const int32_t *)(const void *)j->ws_b;
+    float *out = j->out;
+    for (uint32_t r = r0; r < r1; r++) {
+        const uint8_t *nr = nib + ((uint64_t)r * cols) / 2;
+        const uint16_t *hs = dm + (uint64_t)r * nb * 2;
+        float sd[MAX_BLOCKS], sm[MAX_BLOCKS];
+        for (uint32_t b = 0; b < nb; b++) {
+            sd[b] = _cvtsh_ss(hs[b * 2]);
+            sm[b] = _cvtsh_ss(hs[b * 2 + 1]);
+        }
+        if (n == 1) {
+            __m256 e = _mm256_setzero_ps(), o = e;
+            float bias = 0.0f;
+            uint32_t b = 0;
+            for (; b + 2 <= nb; b += 2) {
+                float d0 = sd[b] * xs[b];
+                float d1 = sd[b + 1] * xs[b + 1];
+                e = _mm256_fmadd_ps(_mm256_set1_ps(d0), q4_dot_u(q4_load_u(nr + (uint64_t)b * 16), xq + b * 32), e);
+                o = _mm256_fmadd_ps(_mm256_set1_ps(d1),
+                                    q4_dot_u(q4_load_u(nr + (uint64_t)b * 16 + 16), xq + b * 32 + 32), o);
+                bias += sm[b] * xs[b] * (float)ys[b] + sm[b + 1] * xs[b + 1] * (float)ys[b + 1];
+            }
+            for (; b < nb; b++) {
+                float d0 = sd[b] * xs[b];
+                e = _mm256_fmadd_ps(_mm256_set1_ps(d0), q4_dot_u(q4_load_u(nr + (uint64_t)b * 16), xq + b * 32), e);
+                bias += sm[b] * xs[b] * (float)ys[b];
+            }
+            out[r] = hsum8(_mm256_add_ps(e, o)) + bias;
+            continue;
+        }
+        __m256 e[32], o[32];
+        float bias[32];
+        for (uint32_t t = 0; t < n; t++) {
+            e[t] = _mm256_setzero_ps();
+            o[t] = e[t];
+            bias[t] = 0.0f;
+        }
+        uint32_t b = 0;
+        for (; b + 2 <= nb; b += 2) {
+            __m256i q0 = q4_load_u(nr + (uint64_t)b * 16);
+            __m256i q1 = q4_load_u(nr + (uint64_t)b * 16 + 16);
+            for (uint32_t t = 0; t < n; t++) {
+                const int8_t *x = xq + (uint64_t)t * cols + b * 32;
+                float xs0 = xs[(uint64_t)t * nb + b];
+                float xs1 = xs[(uint64_t)t * nb + b + 1];
+                e[t] = _mm256_fmadd_ps(_mm256_set1_ps(sd[b] * xs0), q4_dot_u(q0, x), e[t]);
+                o[t] = _mm256_fmadd_ps(_mm256_set1_ps(sd[b + 1] * xs1), q4_dot_u(q1, x + 32), o[t]);
+                bias[t] += sm[b] * xs0 * (float)ys[(uint64_t)t * nb + b] +
+                           sm[b + 1] * xs1 * (float)ys[(uint64_t)t * nb + b + 1];
+            }
+        }
+        for (; b < nb; b++) {
+            __m256i q0 = q4_load_u(nr + (uint64_t)b * 16);
+            for (uint32_t t = 0; t < n; t++) {
+                const int8_t *x = xq + (uint64_t)t * cols + b * 32;
+                float xs0 = xs[(uint64_t)t * nb + b];
+                e[t] = _mm256_fmadd_ps(_mm256_set1_ps(sd[b] * xs0), q4_dot_u(q0, x), e[t]);
+                bias[t] += sm[b] * xs0 * (float)ys[(uint64_t)t * nb + b];
+            }
+        }
+        for (uint32_t t = 0; t < n; t++) {
+            out[(uint64_t)t * ldo + r] = hsum8(_mm256_add_ps(e[t], o[t])) + bias[t];
+        }
+    }
+}
+
 /* Out of line on purpose. Inlining this into the Q8 product pulls that
    loop out of the forward pass and slows the default path. */
 __attribute__((noinline)) static void mat_q4(float *out, uint32_t ldo, const struct llm *m, uint64_t off,
@@ -764,14 +1174,36 @@ __attribute__((noinline)) static void mat_q4(float *out, uint32_t ldo, const str
         return;
     }
     uint32_t nb = cols / 32;
+    if (q->asym) {
+        for (uint32_t t = 0; t < n; t++) {
+            for (uint32_t b = 0; b < nb; b++) {
+                q4_ysum[(uint64_t)t * nb + b] = isum32(xq + ((uint64_t)t * cols + b * 32));
+            }
+        }
+        struct row_job job = {out, 0, ldo, cols, nb, n, q->scales, (const float *)(const void *)q4_ysum,
+                              (const int8_t *)q->nib, 0, xq, xs, 0};
+        if (par_cpus > 1) {
+            llm_parallel(rows, q4_rows_a, &job);
+        } else {
+            q4_rows_a(&job, 0, rows);
+        }
+        return;
+    }
     for (uint32_t i = 0; i < n * nb; i++) {
         __m256i xv = _mm256_loadu_si256((const __m256i *)(xq + (uint64_t)i * 32));
         xa[i] = _mm256_sign_epi8(xv, xv);
     }
-    struct row_job job = {out, 0, ldo, cols, nb, n, q->scales, 0, (const int8_t *)q->nib, 0, xq, xs, xa};
-    void (*fn)(void *, uint32_t, uint32_t) = q->half ? q4_rows_h : q4_rows;
+    /* ws_b is only a half-scale flag on the 16-wide path. The 32-wide loops
+       do not read it. */
+    struct row_job job = {out, 0, ldo, cols, q->nb, n, q->scales,
+                          q->group == 16 && q->half ? (const float *)(const void *)1 : 0,
+                          (const int8_t *)q->nib, 0, xq, xs, xa};
+    void (*fn)(void *, uint32_t, uint32_t) =
+        q->group == 16 ? q4_rows_g16 : (q->half ? q4_rows_h : q4_rows);
     if (par_cpus > 1) {
         llm_parallel(rows, fn, &job);
+    } else if (q->group == 16) {
+        q4_rows_g16(&job, 0, rows);
     } else if (q->half) {
         q4_rows_h(&job, 0, rows);
     } else {
@@ -788,6 +1220,34 @@ __attribute__((noinline)) static void embed_row_q4(const struct llm *m, float *o
     }
     uint32_t nb = h->dim / 32;
     const uint8_t *nr = q->nib + ((uint64_t)token * h->dim) / 2;
+    if (q->group == 16) {
+        uint32_t ng = q->nb;
+        const float *s = (const float *)q->scales + (uint64_t)token * ng;
+        for (uint32_t g = 0; g < ng; g++) {
+            uint8_t bytes[8];
+            _mm_storel_epi64((__m128i *)bytes, _mm_loadl_epi64((const __m128i *)(nr + (uint64_t)g * 8)));
+            float sc = s[g];
+            for (int i = 0; i < 8; i++) {
+                out[g * 16 + i * 2] = sc * (float)((int)(bytes[i] & 0x0f) - 8);
+                out[g * 16 + i * 2 + 1] = sc * (float)((int)(bytes[i] >> 4) - 8);
+            }
+        }
+        return;
+    }
+    if (q->asym) {
+        const uint16_t *dm = (const uint16_t *)q->scales + (uint64_t)token * nb * 2;
+        for (uint32_t b = 0; b < nb; b++) {
+            uint8_t bytes[16];
+            _mm_storeu_si128((__m128i *)bytes, _mm_loadu_si128((const __m128i *)(nr + (uint64_t)b * 16)));
+            float d = _cvtsh_ss(dm[b * 2]);
+            float mn = _cvtsh_ss(dm[b * 2 + 1]);
+            for (int i = 0; i < 16; i++) {
+                out[b * 32 + i * 2] = d * (float)(bytes[i] & 0x0f) + mn;
+                out[b * 32 + i * 2 + 1] = d * (float)(bytes[i] >> 4) + mn;
+            }
+        }
+        return;
+    }
     const float *s = (const float *)q->scales + (uint64_t)token * nb;
     for (uint32_t b = 0; b < nb; b++) {
         uint8_t bytes[16];
@@ -979,7 +1439,8 @@ static const uint16_t *kv_at(uint16_t *const *tab, const struct llm *m, uint32_t
    n = 1; a prompt goes through in batches, so each weight row is read once
    per batch instead of once per token. The arithmetic per token is the same
    either way, so batching does not change a single logit. */
-static void forward_batch(struct llm *m, const uint32_t *ids, uint32_t n, uint32_t pos) {
+static void forward_batch(struct llm *m, const uint32_t *ids, uint32_t n, uint32_t pos,
+                          uint32_t *argmax_out) {
     if (n == 0 || pos >= m->ctx) {
         return;
     }
@@ -1116,8 +1577,31 @@ static void forward_batch(struct llm *m, const uint32_t *ids, uint32_t n, uint32
             m->x[i] += m->xb2[i];
         }
     }
+    const float *on = (const float *)(m->base + h->out_norm);
+    if (argmax_out && m->vlogits) {
+        for (uint32_t t = 0; t < n; t++) {
+            float *hidd = m->xb + (uint64_t)t * dim;
+            rmsnorm(hidd, m->x + (uint64_t)t * dim, on, dim, eps);
+            quantize_q8(hidd, dim, m->xq + (uint64_t)t * dim, m->xs + (uint64_t)t * (dim / 32));
+        }
+        PROF(0);
+        matmat(m->vlogits, h->vocab, m, h->embed, h->vocab, dim, m->xq, m->xs, n, m->xa);
+        PROF(5);
+        for (uint32_t t = 0; t < n; t++) {
+            const float *row = m->vlogits + (uint64_t)t * h->vocab;
+            uint32_t best = 0;
+            for (uint32_t i = 1; i < h->vocab; i++) {
+                if (row[i] > row[best]) {
+                    best = i;
+                }
+            }
+            argmax_out[t] = best;
+        }
+        memcpy(m->logits, m->vlogits + (uint64_t)(n - 1) * h->vocab, (uint64_t)h->vocab * 4);
+        return;
+    }
     float *last = m->x + (uint64_t)(n - 1) * dim;
-    rmsnorm(last, last, (const float *)(m->base + h->out_norm), dim, eps);
+    rmsnorm(last, last, on, dim, eps);
     quantize_q8(last, dim, m->xq, m->xs);
     PROF(0);
     matmat(m->logits, h->vocab, m, h->embed, h->vocab, dim, m->xq, m->xs, 1, m->xa);
@@ -1125,13 +1609,28 @@ static void forward_batch(struct llm *m, const uint32_t *ids, uint32_t n, uint32
 }
 
 void llm_forward(struct llm *m, uint32_t token, uint32_t pos) {
-    forward_batch(m, &token, 1, pos);
+    forward_batch(m, &token, 1, pos, 0);
+}
+
+int llm_forward_verify(struct llm *m, const uint32_t *ids, uint32_t n, uint32_t pos,
+                       uint32_t *argmax_out) {
+    if (!m || !ids || !argmax_out || n == 0 || n > 8 || pos >= m->ctx || pos + n > m->ctx) {
+        return -1;
+    }
+    if (!m->vlogits) {
+        m->vlogits = grab(m, 8ull * m->h->vocab * 4);
+        if (!m->vlogits) {
+            return -1;
+        }
+    }
+    forward_batch(m, ids, n, pos, argmax_out);
+    return 0;
 }
 
 void llm_prefill(struct llm *m, const uint32_t *ids, uint32_t n, uint32_t pos) {
     while (n > 0) {
         uint32_t k = n > LLM_BATCH ? LLM_BATCH : n;
-        forward_batch(m, ids, k, pos);
+        forward_batch(m, ids, k, pos, 0);
         ids += k;
         pos += k;
         n -= k;

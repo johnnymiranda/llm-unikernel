@@ -76,17 +76,76 @@ static int chat_ids(struct llm *m, const struct llm_header *h, const char *promp
     return n;
 }
 
+/* llbench prompt. Teacher-forced max abs logit along the packed tokens, and
+   greedy mismatches when each path picks its own next token. */
+static void ll_gap(struct llm *q8, struct llm *alt, const struct llm_header *h, const uint32_t *prompt,
+                   int np, int *milli, int *mis, int *tot) {
+    float maxd = 0.0f;
+    int bad = 0, nmis = 0, ntot = 0;
+    llm_prefill(q8, prompt, (uint32_t)np, 0);
+    llm_prefill(alt, prompt, (uint32_t)np, 0);
+    int pos = np;
+    for (int s = 0; s < 65; s++) {
+        uint32_t ta = llm_argmax(q8, 0);
+        uint32_t tb = llm_argmax(alt, 0);
+        ntot++;
+        nmis += ta != tb;
+        if (s + 1 == 65 || pos >= (int)llm_ctx_len(q8)) {
+            break;
+        }
+        llm_forward(q8, ta, (uint32_t)pos);
+        llm_forward(alt, tb, (uint32_t)pos);
+        pos++;
+    }
+    llm_prefill(q8, prompt, (uint32_t)np, 0);
+    llm_prefill(alt, prompt, (uint32_t)np, 0);
+    pos = np;
+    for (int s = 0; s < 65; s++) {
+        for (uint32_t v = 0; v < h->vocab; v++) {
+            float x = q8->logits[v], y = alt->logits[v];
+            if (x != x || y != y) {
+                bad = 1;
+            }
+            float d = x - y;
+            if (d < 0.0f) {
+                d = -d;
+            }
+            if (d > maxd) {
+                maxd = d;
+            }
+        }
+        if (s + 1 == 65 || pos >= (int)llm_ctx_len(q8)) {
+            break;
+        }
+        uint32_t ta = llm_argmax(q8, 0);
+        llm_forward(q8, ta, (uint32_t)pos);
+        llm_forward(alt, ta, (uint32_t)pos);
+        pos++;
+    }
+    *milli = bad ? -1 : (int)(maxd * 1000.0f + 0.5f);
+    *mis = nmis;
+    *tot = ntot;
+}
+
 int main(int argc, char **argv) {
-    /* q4llbench / q4llmtest run the same command on the opt-in 4-bit weights. */
-    if (argc >= 3 && strncmp(argv[2], "q4", 2) == 0) {
+    /* q4gatellbench uses the baked Q8 keep-list. q4llbench is every matrix. */
+    if (argc >= 3 && strncmp(argv[2], "q4gate", 6) == 0) {
+        llm_set_q4_gate(1);
+        llm_set_quant(4);
+        argv[2] += 6;
+    } else if (argc >= 3 && strncmp(argv[2], "q4", 2) == 0) {
+        llm_set_q4_gate(0);
         llm_set_quant(4);
         argv[2] += 2;
     }
     int llbench = argc >= 3 && strcmp(argv[2], "llbench") == 0;
     int quantcheck = argc >= 3 && strcmp(argv[2], "quantcheck") == 0;
-    if (argc < 4 && !llbench && !quantcheck) {
+    int tensorerr = argc >= 3 && strcmp(argv[2], "tensorerr") == 0;
+    int gate = argc >= 3 && strcmp(argv[2], "gate") == 0;
+    if (argc < 4 && !llbench && !quantcheck && !tensorerr && !gate) {
         fprintf(stderr, "usage: llm_host MODEL tokenize TEXT | generate PROMPT N | "
-                        "sample PROMPT N TEMP_MILLI | raw IDS N | llbench | quantcheck\n");
+                        "sample PROMPT N TEMP_MILLI | raw IDS N | llbench | quantcheck | "
+                        "tensorerr START END\n");
         return 2;
     }
     int fd = open(argv[1], O_RDONLY);
@@ -221,6 +280,193 @@ int main(int argc, char **argv) {
             llm_forward(m, tok, n + s);
         }
         printf("\n");
+        return 0;
+    }
+    if (gate) {
+        /* gate sym|asym [drop i,i,...]. drop leaves those specs on packed Q8.
+           The figure is the llbench gate: 65 greedy tokens and the teacher-forced
+           max absolute logit. */
+        if (argc < 4 || (strcmp(argv[3], "sym") != 0 && strcmp(argv[3], "asym") != 0 &&
+                         strcmp(argv[3], "g16") != 0)) {
+            fprintf(stderr, "usage: llm_host MODEL gate sym|asym|g16 [drop i,i,...]\n");
+            return 2;
+        }
+        int nspec = 1 + (int)h->n_layers * 7;
+        uint8_t on[256];
+        memset(on, 1, sizeof on);
+        if (argc >= 6 && strcmp(argv[4], "drop") == 0) {
+            for (char *p = argv[5]; *p;) {
+                int i = (int)strtol(p, &p, 10);
+                if (i >= 0 && i < nspec) {
+                    on[i] = 0;
+                }
+                if (*p == ',') {
+                    p++;
+                }
+            }
+        }
+        llm_set_q4_asym(strcmp(argv[3], "asym") == 0);
+        llm_set_q4_group(strcmp(argv[3], "g16") == 0 ? 16 : 32);
+        llm_set_q4_keep(on, nspec);
+        llm_set_quant(4);
+        struct llm *q4;
+        if (llm_open(&q4, img, st.st_size, HOST_CTX, 0, &a, &why) != 0) {
+            fprintf(stderr, "llm_open q4: %s\n", why);
+            return 1;
+        }
+        uint32_t prompt[HOST_CTX];
+        int np = chat_ids(m, h, "The capital of France is", prompt);
+        if (np < 0) {
+            fprintf(stderr, "prompt does not fit\n");
+            return 1;
+        }
+        int milli = 0, mis = 0, tot = 0;
+        ll_gap(m, q4, h, prompt, np, &milli, &mis, &tot);
+        printf("gate %s max_abs_milli %d greedy_mismatch %d/%d\n", argv[3], milli, mis, tot);
+        llm_close(q4);
+        llm_set_q4_asym(0);
+        llm_set_q4_group(32);
+        llm_set_q4_keep(0, 0);
+        llm_set_quant(8);
+        llm_close(m);
+        return 0;
+    }
+    if (strcmp(argv[2], "spec") == 0) {
+        /* Same greedy sequence as llbench. A 4-bit draft proposes k tokens and
+           one packed batch checks them. */
+        int k = argc >= 4 ? atoi(argv[3]) : 4;
+        if (k < 1 || k > 8) {
+            fprintf(stderr, "usage: llm_host MODEL spec K    K is 1..8\n");
+            return 2;
+        }
+        llm_set_q4_asym(0);
+        llm_set_q4_gate(0);
+        llm_set_q4_keep(0, 0);
+        llm_set_quant(4);
+        struct llm *draft;
+        if (llm_open(&draft, img, st.st_size, HOST_CTX, 0, &a, &why) != 0) {
+            fprintf(stderr, "llm_open draft: %s\n", why);
+            return 1;
+        }
+        uint32_t prompt[HOST_CTX];
+        int np = chat_ids(m, h, "The capital of France is", prompt);
+        if (np < 0) {
+            fprintf(stderr, "prompt does not fit\n");
+            return 1;
+        }
+        llm_prefill(m, prompt, (uint32_t)np, 0);
+        llm_prefill(draft, prompt, (uint32_t)np, 0);
+        uint32_t out[1 + 64];
+        out[0] = llm_argmax(m, 0);
+        uint32_t pos = (uint32_t)np;
+        llm_forward(m, out[0], pos);
+        llm_forward(draft, out[0], pos);
+        pos++;
+        int produced = 0, acc_n = 0, prop_n = 0;
+        double t0 = now();
+        while (produced < 64 && pos < llm_ctx_len(m)) {
+            int room = 64 - produced;
+            int kd = k < room ? k : room;
+            uint32_t drafts[8], preds[8];
+            for (int i = 0; i < kd; i++) {
+                drafts[i] = llm_argmax(draft, 0);
+                llm_forward(draft, drafts[i], pos + (uint32_t)i);
+            }
+            uint32_t pred = llm_argmax(m, 0);
+            if (llm_forward_verify(m, drafts, (uint32_t)kd, pos, preds) != 0) {
+                fprintf(stderr, "verify failed\n");
+                return 1;
+            }
+            int acc = 0;
+            uint32_t fix = pred;
+            if (pred == drafts[0]) {
+                acc = 1;
+                for (int i = 0; i < kd - 1; i++) {
+                    if (preds[i] == drafts[i + 1]) {
+                        acc++;
+                    } else {
+                        fix = preds[i];
+                        break;
+                    }
+                }
+            }
+            prop_n += kd;
+            acc_n += acc;
+            for (int i = 0; i < acc; i++) {
+                out[1 + produced] = drafts[i];
+                produced++;
+                pos++;
+            }
+            if (acc < kd && produced < 64) {
+                out[1 + produced] = fix;
+                produced++;
+                if (produced < 64 && pos + 1 < llm_ctx_len(m)) {
+                    llm_forward(m, fix, pos);
+                    llm_forward(draft, fix, pos);
+                    pos++;
+                }
+            }
+        }
+        double dt = now() - t0;
+        printf("spec k %d accept %d/%d decode %.2f tok/s\n", k, acc_n, prop_n, produced / dt);
+        printf("llbench tokens");
+        for (int i = 0; i < 1 + produced; i++) {
+            printf(" %u", out[i]);
+        }
+        printf("\n");
+        llm_close(draft);
+        llm_set_quant(8);
+        llm_close(m);
+        return 0;
+    }
+    if (tensorerr) {
+        /* Quantize one spec at a time (0 = tied embedding, then 7 per layer:
+           q, k, v, o, gate, up, down) and report the llbench teacher-forced
+           gap and greedy mismatches against the packed path. */
+        if (argc < 5) {
+            fprintf(stderr, "usage: llm_host MODEL tensorerr START END\n");
+            return 2;
+        }
+        int start = atoi(argv[3]);
+        int end = atoi(argv[4]);
+        uint32_t prompt[HOST_CTX];
+        int np = chat_ids(m, h, "The capital of France is", prompt);
+        if (np < 0) {
+            fprintf(stderr, "prompt does not fit\n");
+            return 1;
+        }
+        const char *kinds[] = {"q", "k", "v", "o", "gate", "up", "down"};
+        for (int idx = start; idx <= end; idx++) {
+            uint8_t on[256];
+            memset(on, 0, sizeof on);
+            if (idx >= 0 && idx < 256) {
+                on[idx] = 1;
+            }
+            llm_set_q4_asym(0);
+            llm_set_q4_keep(on, 256);
+            llm_set_quant(4);
+            struct llm *q4;
+            double t0 = now();
+            if (llm_open(&q4, img, st.st_size, HOST_CTX, 0, &a, &why) != 0) {
+                fprintf(stderr, "llm_open q4: %s\n", why);
+                return 1;
+            }
+            int milli = 0, mis = 0, tot = 0;
+            ll_gap(m, q4, h, prompt, np, &milli, &mis, &tot);
+            const char *name = "embed";
+            int layer = -1;
+            if (idx > 0) {
+                layer = (idx - 1) / 7;
+                name = kinds[(idx - 1) % 7];
+            }
+            printf("tensorerr %d layer %d %s max_abs_milli %d greedy_mismatch %d/%d %.1fs\n", idx,
+                   layer, name, milli, mis, tot, now() - t0);
+            fflush(stdout);
+            llm_close(q4);
+        }
+        llm_set_quant(8);
+        llm_set_q4_keep(0, 0);
+        llm_close(m);
         return 0;
     }
     if (quantcheck) {

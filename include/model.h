@@ -15,6 +15,9 @@ void model_test(const char *arg);
 /* Fixed prompt, temperature 0, seed 1. Prints guest ticks to the shell
    prompt, time to the first token, prefill and decode rates, and peak bytes. */
 void model_bench(void);
+/* Same prompt and greedy tokens as model_bench. A 4-bit draft proposes k
+   tokens and one packed batch checks them. Output matches the packed path. */
+void model_spec(const char *arg);
 /* Close and reopen. 8 is the packed Q8 path. 4 builds the opt-in 4-bit copy. */
 void model_quant(const char *arg);
 /* rdtsc at kernel entry, and again when the shell can take a command. */

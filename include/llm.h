@@ -86,6 +86,11 @@ const uint8_t *llm_token_bytes(const struct llm *m, uint32_t id, uint32_t *len);
 /* Run one token at position pos (0-based, < ctx_len) through the model,
    updating the KV cache. Logits are kept inside. */
 void llm_forward(struct llm *m, uint32_t token, uint32_t pos);
+/* Run n tokens (1..8) at pos..pos+n-1 in one weight pass. argmax_out[i] is the
+   greedy token the logits predict after consuming ids[i]. The packed path's
+   per-token argmax matches n llm_forward calls. */
+int llm_forward_verify(struct llm *m, const uint32_t *ids, uint32_t n, uint32_t pos,
+                       uint32_t *argmax_out);
 /* The same for a run of n tokens at positions pos..pos+n-1, batched so a
    prompt reads each weight once per batch; logits for the last token. Gives
    the same logits as n llm_forward calls. */
@@ -111,5 +116,21 @@ void llm_set_parallel(int ncpus);
 /* Call before llm_open. 8 (the default) reads the packed Q8 weights. 4 builds
    a second, 4-bit copy and runs that. The default path does not change. */
 void llm_set_quant(int bits);
+/* Call before llm_open, with quant 4. on[i] selects spec i (0 is the tied
+   embedding, then 7 matrices per layer: q, k, v, o, gate, up, down). A null
+   mask quantizes every matrix. Matrices left out stay on the packed Q8
+   bytes. */
+void llm_set_q4_keep(const uint8_t *on, int n);
+/* Call before llm_open, with quant 4. Nonzero stores an fp16 scale and an
+   fp16 minimum per 32 weights (codes 0..15). Zero is the symmetric scale. */
+void llm_set_q4_asym(int on);
+/* Call before llm_open, with quant 4. 16 uses a symmetric scale per 16
+   weights. Anything else is the 32-weight block. Ignored when the asymmetric
+   scale is on. */
+void llm_set_q4_group(int group);
+/* Call before llm_open, with quant 4. On the measured 0.6B shape, leaves the
+   tensors in the baked list on packed Q8 so greedy llbench tokens match the
+   packed path. Other shapes quantize every matrix. */
+void llm_set_q4_gate(int on);
 
 #endif

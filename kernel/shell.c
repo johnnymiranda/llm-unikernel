@@ -76,7 +76,8 @@ static void help(void) {
     console_write("ask X    one question to the model, answer streamed (esc stops)\n");
     console_write("chat     talk to the model; /reset clears it, esc on an empty line leaves\n");
     console_write("model    model shape, context, sampling; temp N sets temperature x1000\n");
-    console_write("quant 4|8  reload weights; 8 is the packed path, 4 is the opt-in\n");
+    console_write("quant 4|4gate|4asym|4g16|8  8 is packed; 4gate keeps measured Q8 tensors\n");
+    console_write("specbench K  llbench tokens via a 4-bit draft, K checked per packed pass\n");
     console_write("agent    the model with tools, and it can write its own in assembly\n");
     console_write("tools    list the tools; toolcall JSON runs one without the model\n");
     console_write("notes    saved notes and standing instructions\n");
@@ -174,6 +175,8 @@ static void run_command(char *line) {
         model_quant(arg);
     } else if (strcmp(cmd, "llbench") == 0) {
         model_bench();
+    } else if (strcmp(cmd, "specbench") == 0) {
+        model_spec(arg);
     } else if (strcmp(cmd, "load") == 0) {
         int n = guest_load_user();
         kprintf("loaded     %d lines as program user\n", n);
