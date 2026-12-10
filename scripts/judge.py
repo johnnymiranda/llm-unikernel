@@ -106,7 +106,8 @@ def judge_rect_live(vm, listing, spec):
 
 def judge_loop(vm, listing, frames=300):
     vm.load(listing)
-    text = vm.run(frames, timeout=max(30, frames // 5 + 20))
+    # A 300-frame guest on a slow emulator can outlive a 90 second read.
+    text = vm.run(frames, timeout=max(180 if frames >= 300 else 30, frames // 5 + 20))
     return parse_report(text)
 
 
@@ -128,7 +129,8 @@ def judge_pong_live(vm, listing, spec, builtin=None):
         text = vm.release(pending)
         rep = parse_report(text)
         rep["smoke_ok"] = False
-        rep["detail"] = "did not assemble"
+        asm = (rep.get("asm") or "").strip()
+        rep["detail"] = "did not assemble" + (f": {asm}" if asm else "")
         return rep
     ball0, shot = _shot_bbox(vm, spec["ball"])
     pending += vm.pump(0.25)
@@ -195,7 +197,8 @@ def judge_flappy_live(vm, listing, spec):
         text = vm.release(pending)
         rep = parse_report(text)
         rep["smoke_ok"] = False
-        rep["detail"] = "did not assemble"
+        asm = (rep.get("asm") or "").strip()
+        rep["detail"] = "did not assemble" + (f": {asm}" if asm else "")
         return rep
     b0, _ = _shot_bbox(vm, spec["bird"])
     for _ in range(8):

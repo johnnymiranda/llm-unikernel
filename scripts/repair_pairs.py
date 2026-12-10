@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Harvest repair pairs from the real sandbox (docs/TRAINING.md, source 4).
 
-Take known-good seeds (guest/rect.s, guest/pong.s), break one line at a time,
+Take the short closed-loop games, break one line at a time,
 send each broken listing to the kernel with `load` and the original line as
 its scripted `;patch`, and run `repair user`. The kernel runs it in ring 3,
 records the fault (vector, CR2, line), applies the patch, reruns, and prints
@@ -24,7 +24,10 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ISO = os.path.join(ROOT, "build", "llm-unikernel.iso")
-SEEDS = ["rect", "pong"]
+SEEDS = [
+    ("tap", os.path.join(ROOT, "training", "seeds", "tap.s")),
+    ("swing", os.path.join(ROOT, "training", "seeds", "swing.s")),
+]
 
 # One-line breakages of `mov REG, IMM`. Seeds never touch r15, which the
 # sandbox zeroes at entry, so [r15] is a null dereference and r15 a zero
@@ -40,9 +43,90 @@ MUTATIONS = [
 MOV_IMM = re.compile(r"^(\s*)mov\s+(r[a-z0-9]+),\s*([^\[\],]+?)\s*(;.*)?$")
 
 
-def mutants(name, text, per_seed):
+def _with_patch(lines, idx, new_text):
+    broken = list(lines)
+    broken[idx] = new_text
+    body = "\n".join(l for l in broken if not l.startswith(";patch"))
+    return body.rstrip("\n") + f"\n;patch {idx + 1}: {lines[idx].strip()}\n"
+
+
+def label_mutations(lines):
+    """A duplicated `frame` and a data label renamed to the ABI name `ticks`."""
+    for i, line in enumerate(lines):
+        if line.startswith("wide:"):
+            yield "reserved", i + 1, _with_patch(lines, i, "ticks: dq 0")
+            break
+    for i, line in enumerate(lines):
+        if line.strip() == "mark:":
+            yield "duplabel", i + 1, _with_patch(lines, i, "frame:")
+            break
+
+
+def mov_sites(lines, per_seed):
+    """Divisor setups first, then other mov immediates. Not a rectangle's opening."""
+    movs = [i for i, line in enumerate(lines) if MOV_IMM.match(line)]
+    first = [i for i in movs if re.search(r"\bmov\s+r13\s*,", lines[i], re.I)]
+    rest = [i for i in movs if i not in first]
+    return (first + rest)[:per_seed]
+
+
+def hygiene_rows(name, text):
+    """Training pairs for the two label faults and for a nonzero divisor.
+
+    The held-out line `mov r13, 9` is not a target. The prompt matches the
+    kernel's assemble and divide wording so the replacement is one line.
+    """
     lines = text.split("\n")
-    sites = [i for i, l in enumerate(lines) if MOV_IMM.match(l)][:per_seed]
+    rows = []
+    for kind, line_no, listing in label_mutations(lines):
+        original = lines[line_no - 1].strip()
+        broken = listing.split("\n")[line_no - 1].strip()
+        if kind == "reserved":
+            why = "label name is a register, keyword, or ABI name: 'ticks'"
+        else:
+            why = "label defined twice: 'frame'"
+        prompt = (
+            "program did not assemble.\n"
+            f"line {line_no}: {broken}\n"
+            f"{why}\n"
+            f"emit a replacement for line {line_no}, nothing else."
+        )
+        rows.append({
+            "kind": "repair",
+            "prompt": prompt,
+            "repair": original,
+            "source": "repair",
+            "seed": name,
+            "mutation": kind,
+        })
+    for i, line in enumerate(lines):
+        match = re.match(r"\s*mov\s+r13\s*,\s*([0-9]+)\s*$", line)
+        if not match or match.group(1) == "9":
+            continue
+        prompt = (
+            "program failed.\n"
+            f"line {i + 1}: div r13\n"
+            "vector DE\n"
+            "the divisor is zero, or the quotient does not fit.\n"
+            f"emit a replacement for line {i + 1}, nothing else."
+        )
+        rows.append({
+            "kind": "repair",
+            "prompt": prompt,
+            "repair": line.strip(),
+            "source": "repair",
+            "seed": name,
+            "mutation": "divzero",
+        })
+        break
+    return rows
+
+
+def mutants(name, text, per_seed):
+    del name
+    lines = text.split("\n")
+    yield from label_mutations(lines)
+    sites = mov_sites(lines, per_seed)
     for i in sites:
         m = MOV_IMM.match(lines[i])
         indent, reg, imm = m.group(1), m.group(2), m.group(3)
@@ -116,8 +200,8 @@ def main():
     with tempfile.TemporaryDirectory() as tmp, open(args.out, "w") as out:
         k = Kernel(tmp)
         try:
-            for seed in SEEDS:
-                with open(os.path.join(ROOT, "guest", seed + ".s")) as f:
+            for seed, path in SEEDS:
+                with open(path) as f:
                     text = f.read()
                 for kind, line, listing in mutants(seed, text, args.per_seed):
                     log = k.repair(listing)

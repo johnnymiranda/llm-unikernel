@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""One GRPO step on the flywheel prompts, scored by the QEMU oracle.
+
+The reward is a ladder. A completion scores 0 when it hits the token cap.
+Stopping before the cap is 1, assembling is 2, a back-edge to `frame` is 3,
+and `smoke_ok` is 4. `smoke_ok` is still the bar for keeping a checkpoint.
+A batch whose every reward is 0 is written out and the run stops before
+any update.
+
+The policy starts from the SFT checkpoint. A frozen copy of that same
+checkpoint is the KL reference. No second model size is trained.
+
+    uv run python grpo.py --base out/qwen3-0.6b-r4 --data out/sft-r4.jsonl \\
+        --out out/qwen3-0.6b-r4-grpo --game-tokens 3072
+"""
+
+import argparse
+import json
+import os
+import random
+import re
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "training"))
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+
+import catalog  # noqa: E402
+import dialect  # noqa: E402
+import flywheel  # noqa: E402
+
+ASSISTANT_OPEN = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+JUMP = re.compile(
+    r"^[ \t]*(jmp|je|jne|jz|jnz|jl|jle|jg|jge|ja|jae|jb|jbe)\s+frame\s*$",
+    re.I | re.M,
+)
+FRAME = re.compile(r"^[ \t]*frame:", re.M)
+
+
+def has_back_edge(src):
+    """True when `jmp frame` (or a conditional) targets an earlier `frame:`."""
+    if not src:
+        return False
+    defined = None
+    for i, line in enumerate(src.splitlines()):
+        if FRAME.match(line):
+            defined = i
+            break
+    if defined is None:
+        return False
+    for i, line in enumerate(src.splitlines()):
+        if i > defined and JUMP.match(line):
+            return True
+    return False
+
+
+def shaped_reward(stop, assemble_ok, back_edge, smoke):
+    """Ladder. `smoke` is True, False, or None when the prompt has no judge.
+
+    None does not add the last point and does not take one away: a bounce
+    has a back-edge and no ball for the rally judge to watch.
+    """
+    if stop not in ("im_end", "eot"):
+        return 0
+    if not assemble_ok:
+        return 1
+    if not back_edge:
+        return 2
+    if smoke is None or not smoke:
+        return 3
+    return 4
+
+
+def batch_is_zero(rewards):
+    return bool(rewards) and all(r == 0 for r in rewards)
+
+
+def group_advantages(rewards, group):
+    """Standardize inside each prompt's samples. A flat group stays at 0."""
+    out = []
+    size = max(1, group)
+    for i in range(0, len(rewards), size):
+        chunk = rewards[i:i + size]
+        mean = sum(chunk) / len(chunk)
+        var = sum((r - mean) ** 2 for r in chunk) / len(chunk)
+        sd = var ** 0.5
+        for r in chunk:
+            out.append(0.0 if sd < 1e-8 else (r - mean) / sd)
+    return out
+
+
+def smoke_spec(spec):
+    spec = spec or {}
+    if spec.get("ball") and spec.get("paddle") and spec.get("score") and spec.get("up"):
+        return spec
+    if spec.get("bird") and spec.get("key"):
+        return spec
+    if spec.get("color") and spec.get("w") and spec.get("h") and "x" in spec and "y" in spec:
+        return spec
+    return None
+
+
+def choose_prompts(rows, n, rng, parents=None):
+    """Prompts the smoke judge understands come first."""
+    parents = parents or []
+    first, rest, seen = [], [], set()
+    for row in rows:
+        if row.get("kind") != "program" or row.get("source") == "sample":
+            continue
+        prompt = row.get("prompt")
+        if not prompt or prompt in seen:
+            continue
+        seen.add(prompt)
+        parent = flywheel.program_for_prompt(parents, prompt) or {}
+        (first if smoke_spec(parent.get("spec")) else rest).append(prompt)
+    rng.shuffle(first)
+    rng.shuffle(rest)
+    return (first + rest)[:n]
+
+
+def score_listing(listing, stop, parent, vm):
+    assemble_ok = False
+    if listing:
+        assemble_ok, _err = flywheel.assemble(listing)
+    back = has_back_edge(listing) if assemble_ok else False
+    smoke = None
+    spec = smoke_spec((parent or {}).get("spec"))
+    if assemble_ok and back and spec is not None and vm is not None:
+        prog = {
+            "source": listing,
+            "kind": (parent or {}).get("kind") or "loop",
+            "spec": spec,
+        }
+        smoke, _detail = flywheel.smoke_oracle(vm, prog)
+    reward = shaped_reward(stop, assemble_ok, back, smoke)
+    return {
+        "assemble_ok": assemble_ok,
+        "back_edge": back,
+        "smoke_ok": smoke,
+        "reward": reward,
+    }
+
+
+def dump_samples(path, rows):
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    with open(path, "w") as f:
+        for row in rows:
+            f.write(json.dumps(row) + "\n")
+
+
+def _prompt_ids(tok, prompt):
+    pre = "<|im_start|>user\n" + dialect.user_text(prompt) + ASSISTANT_OPEN
+    return tok(pre, add_special_tokens=False)["input_ids"]
+
+
+def _generate(model, tok, prompt_ids, max_new, temperature, dev):
+    import torch
+    eos = tok.convert_tokens_to_ids("<|im_end|>")
+    model.eval()
+    if getattr(model, "is_gradient_checkpointing", False):
+        model.gradient_checkpointing_disable()
+    was = model.config.use_cache
+    model.config.use_cache = True
+    x = torch.tensor([prompt_ids], device=dev)
+    with torch.no_grad():
+        y = model.generate(
+            x,
+            max_new_tokens=max_new,
+            do_sample=temperature > 0,
+            temperature=temperature if temperature > 0 else 1.0,
+            eos_token_id=eos,
+            pad_token_id=eos,
+        )
+    gen = y[0].tolist()[len(prompt_ids):]
+    hit_eos = bool(gen) and gen[-1] == eos
+    if hit_eos:
+        stop = "im_end"
+    elif len(gen) >= max_new:
+        stop = "cap"
+    else:
+        stop = "im_end"
+    shown = gen[:-1] if hit_eos else gen
+    text = tok.decode(shown, skip_special_tokens=False)
+    model.config.use_cache = was
+    return gen, stop, text
+
+
+def _token_logprobs(model, ids, prompt_len, dev):
+    import torch
+    x = torch.tensor([ids], device=dev)
+    logits = model(input_ids=x).logits[0, prompt_len - 1:-1]
+    target = torch.tensor(ids[prompt_len:], device=dev)
+    logp = torch.log_softmax(logits.float(), dim=-1)
+    return logp.gather(1, target.unsqueeze(1)).squeeze(1)
+
+
+def _update(policy, ref, samples, advantages, dev, lr, kl_coef):
+    import torch
+    params = [p for p in policy.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
+    policy.gradient_checkpointing_enable()
+    policy.config.use_cache = False
+    policy.train()
+    opt.zero_grad()
+    saw = False
+    for sample, adv in zip(samples, advantages):
+        if abs(adv) < 1e-8 or not sample["gen_ids"]:
+            continue
+        ids = sample["prompt_ids"] + sample["gen_ids"]
+        prompt_len = len(sample["prompt_ids"])
+        if prompt_len < 1 or prompt_len >= len(ids):
+            continue
+        pol = _token_logprobs(policy, ids, prompt_len, dev)
+        with torch.no_grad():
+            base = _token_logprobs(ref, ids, prompt_len, dev)
+        mean_pol = pol.mean()
+        kl = (pol - base).mean()
+        loss = -float(adv) * mean_pol + kl_coef * kl
+        loss.backward()
+        saw = True
+    if not saw:
+        print("grpo advantages are flat; no update", flush=True)
+        return False
+    torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
+    opt.step()
+    print("grpo optimizer step 1", flush=True)
+    return True
+
+
+def _load_rows(path):
+    rows = []
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                rows.append(json.loads(line))
+    return rows
+
+
+def _parents():
+    return [flywheel.load_seed(spec) for spec in catalog.SEEDS]
+
+
+def run(a):
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    if not torch.cuda.is_available():
+        raise SystemExit("GRPO wants CUDA. The reward is the QEMU oracle on the same machine.")
+    rows = _load_rows(a.data)
+    rng = random.Random(a.seed)
+    parents = _parents()
+    prompts = choose_prompts(rows, a.prompts, rng, parents)
+    if not prompts:
+        raise SystemExit(f"no program prompts in {a.data}")
+    tok = AutoTokenizer.from_pretrained(a.base)
+    policy = AutoModelForCausalLM.from_pretrained(a.base, dtype=torch.float32)
+    ref = AutoModelForCausalLM.from_pretrained(a.ref or a.base, dtype=torch.bfloat16)
+    dev = "cuda"
+    policy.to(dev)
+    ref.to(dev)
+    ref.eval()
+    for p in ref.parameters():
+        p.requires_grad_(False)
+    policy.config.use_cache = False
+    vm = None
+    if not a.no_qemu:
+        from guest_vm import GuestVM
+        vm = GuestVM(flywheel.ISO)
+    try:
+        for step in range(a.steps):
+            samples = []
+            rewards = []
+            flat = []
+            for prompt in prompts:
+                parent = flywheel.program_for_prompt(parents, prompt) or {}
+                prompt_ids = _prompt_ids(tok, prompt)
+                for _ in range(a.group):
+                    gen_ids, stop, text = _generate(
+                        policy, tok, prompt_ids, a.game_tokens, a.temperature, dev)
+                    listing = dialect.extract_listing(text) or ""
+                    scored = score_listing(listing, stop, parent, vm)
+                    rewards.append(scored["reward"])
+                    row = {
+                        "prompt": prompt,
+                        "stop": stop,
+                        "listing": listing,
+                        "reward": scored["reward"],
+                        "assemble_ok": scored["assemble_ok"],
+                        "back_edge": scored["back_edge"],
+                        "smoke_ok": scored["smoke_ok"],
+                        "step": step,
+                    }
+                    flat.append(row)
+                    samples.append({
+                        "prompt_ids": prompt_ids,
+                        "gen_ids": gen_ids,
+                    })
+                    print(f"sample reward {scored['reward']} stop {stop} "
+                          f"assemble {scored['assemble_ok']} back {scored['back_edge']} "
+                          f"smoke {scored['smoke_ok']}", flush=True)
+            dump_samples(a.dump, flat)
+            if batch_is_zero(rewards):
+                print(f"grpo batch scored 0. samples: {a.dump}", flush=True)
+                return 2
+            advantages = group_advantages(rewards, a.group)
+            _update(policy, ref, samples, advantages, dev, a.lr, a.kl)
+            if step + 1 < a.steps:
+                prompts = choose_prompts(rows, a.prompts, rng, parents) or prompts
+    finally:
+        if vm:
+            vm.close()
+    os.makedirs(a.out, exist_ok=True)
+    policy = policy.to(dtype=torch.bfloat16)
+    policy.save_pretrained(a.out, safe_serialization=True)
+    tok.save_pretrained(a.out)
+    print(f"weights in {a.out}")
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--base", required=True, help="SFT checkpoint to continue from")
+    p.add_argument("--ref", help="frozen KL checkpoint; default is --base")
+    p.add_argument("--data", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--dump", default=os.path.join(ROOT, "training", "out", "grpo-samples.jsonl"))
+    p.add_argument("--prompts", type=int, default=4)
+    p.add_argument("--group", type=int, default=4)
+    p.add_argument("--steps", type=int, default=1)
+    p.add_argument("--game-tokens", type=int, default=3072)
+    p.add_argument("--temperature", type=float, default=0.7)
+    p.add_argument("--lr", type=float, default=1e-6)
+    p.add_argument("--kl", type=float, default=0.02)
+    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--no-qemu", action="store_true",
+                   help="score assemble and the back-edge only")
+    a = p.parse_args()
+    return run(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -132,5 +132,108 @@ What round 1 did not teach:
 scripts/gpu_train.sh
 ```
 
-Run that from a checkout that already has `training/out/qwen3-0.6b.bin` and `training/out/qwen3-0.6b/`. Do not start it on CPU. The script writes three holdout files: `training/out/holdout-r1-3072.json` (the round-1 checkpoint scored again at 3072), `training/out/holdout-r2.json` (the 0.6B round 2), and `training/out/holdout-1.7b-r2.json` (the 1.7B fine-tune on the same JSONL). Read `cap_hits` in each file before comparing `smoke_ok`. A 7B model is still not the next step.
+Run that from a checkout that already has `training/out/qwen3-0.6b.bin` and `training/out/qwen3-0.6b/`, and does not yet have the round-2 weights. Do not start it on CPU. The script writes three holdout files: `training/out/holdout-r1-3072.json` (the round-1 checkpoint scored again at 3072), `training/out/holdout-r2.json` (the 0.6B round 2), and `training/out/holdout-1.7b-r2.json` (the 1.7B fine-tune on the same JSONL). Read `cap_hits` in each file before comparing `smoke_ok`. A 7B model is still not the next step.
+
+Measured 5 Dec 2026, from the tree before volley and the smoke gate. The flywheel kept 0 of 8 samples (7 cap, 1 `<|im_end|>`) and wrote 108 records: 53 programs and 55 repair rows, 8 distinct repair lines. Both fine-tunes were 100 optimizer steps, 7.41 epochs, max length 4096. 0.6B loss 0.034 in 89 s. 1.7B was fp32, loss 0.028 in 1085 s, peak 32147 of 32607 MiB. Holdout is greedy at 3072 tokens for pong and flappy.
+
+| Metric | Round 1 at 3072 | 0.6B round 2 | 1.7B round 2 |
+| --- | --- | --- | --- |
+| `assemble_ok` | 2/5 | 3/5 | 2/5 |
+| `run_ok` | 2/5 | 3/5 | 2/5 |
+| `smoke_ok` | 2/5 | 2/5 | 2/5 |
+| `patch_at_1` | 1/2 | 1/2 | 1/2 |
+| `cap_hits` | 3/7 | 2/7 | 0/7 |
+| leak | `0xF0C020`, `spc` | clean | clean |
+
+`smoke_ok` is still the two rectangles. 0.6B `pong-b` assembled, stopped on `<|im_end|>` at 21 lines, and halted after one vsync with nothing drawn. 0.6B `pong-a` and `flappy-a` hit the cap. 1.7B stopped on `<|im_end|>` for every prompt, and its pong and flappy listings (128, 168, and 114 lines) did not assemble. Both models answered `repair-div` with `mov rdx, 80`, which is one of the repeated rectangle repairs. `repair-null` passed with a line other than the reference. The judge only checks that the first repair round stopped faulting.
+
+Packed bins, not committed. 0.6B round 1 sha256 `95a7d310795540d0de5fc53493c98fd7e667524e8b50ae7fe86b85f291aa87e8`. 0.6B round 2 sha256 `4cdd4661753988ee22323efdc05c5fce54c8512435e139a5997ce5fb5530cdbb`. 1.7B round 2 sha256 `95857122e0dba79844cdfd9dc454b7a0d88bcbd0f5218107d5e7947ed95c5a1c`.
+
+Phase 7 stays met: 0.6B round 2 beats round 1 on `assemble_ok` and `run_ok`. Pong `smoke_ok` is still 0, so phase 8 is open. The 1.7B run did not beat the 0.6B checkpoint, so it is not the model to continue.
+
+## Round 3
+
+Continue from the 0.6B round-2 weights. Do not train 1.7B again.
+
+The flywheel is the one on this tree: volley, bounce, lifter, and hopper are in the set, samples are drawn from the round-2 bin at 3072 tokens, and a rectangle, a rally, or a hopper is kept only when `smoke_ok` passes. Repair rows are collapsed to one copy of each distinct line. Training is two epochs with `--min-opt-steps 0`, so the run is not stretched to 100 steps. The holdout JSON stores the assembler error and the listing.
+
+```sh
+scripts/gpu_train.sh
+```
+
+That command is round 3 when `training/out/qwen3-0.6b-r2.bin` and `training/out/qwen3-0.6b-r2/` are already present and round 3 is not. It writes `training/out/qwen3-0.6b-r3.bin` and `training/out/holdout-r3.json`.
+
+Measured from that round. One SFT from the round-2 weights, 2 epochs, 17 steps, loss 0.167 to 0.0054. The flywheel kept 0 of 8 samples. Repairs went from 55 fixed pairs to 8 distinct lines, 68 records. Holdout matched round 2, so the checkpoint stays unpromoted. sha256 `1d6ce4f9624de6658c4b3bff1ee2b37d4cb5c1671194d376a5377b124521786b`.
+
+| Metric | 0.6B round 2 | 0.6B round 3 |
+| --- | --- | --- |
+| `assemble_ok` | 3/5 | 3/5 |
+| `run_ok` | 3/5 | 3/5 |
+| `smoke_ok` | 2/5 | 2/5 |
+| `patch_at_1` | 1/2 | 1/2 |
+| `cap_hits` | 2/7 | 2/7 |
+| leak | clean | clean |
+
+`pong-a` hit the cap at 329 lines and defined `ry_done` twice. `pong-b` assembled, stopped, and drew three rectangles with one `vsync` and `halt_guest`. `flappy-a` hit the cap at 415 lines and used `ticks` as a label. `repair-div` answered `mov rdi, 40`.
+
+## Round 4
+
+Do not train 1.7B. One SFT epoch from the round-3 weights, then GRPO. `smoke_ok` is the promotion gate: keep the packed bin when a holdout game passes it, and when `assemble_ok` and `run_ok` both beat 3/5.
+
+The set adds `training/seeds/tap.s` and `training/seeds/swing.s`, closed loops of 91 lines: draw, read `w` and `s`, move, `jmp frame`, then the data. `guest/pong.s`, `training/seeds/rally.s`, and `training/seeds/volley.s` stay in the set once. Key retargets of those three are not written. The dialect prefix says a game jumps back to its `frame` label and that the reply ends after the data section.
+
+Rows with a duplicate label or a label that is a register, keyword, or ABI name are dropped. Repair targets come from the short games: a duplicated `frame`, a `ticks` label renamed back, and `mov r13, 7` / `mov r13, 5`. The held-out line `mov r13, 9` stays out of the set.
+
+GRPO samples the SFT checkpoint. The reward is 0 on a token cap, 1 for stopping, 2 for assembling, 3 for a back-edge to `frame`, and 4 for `smoke_ok`. A batch of all zeros is written to `training/out/grpo-samples.jsonl` and the run stops without an update. The SFT directory is still there. `runframes` waits 180 seconds unless `--run-timeout` says otherwise. A still picture stays at 20 seconds.
+
+From a fresh checkout that already has `training/out/qwen3-0.6b-r3.bin` and `training/out/qwen3-0.6b-r3/`:
+
+```sh
+make iso
+make build/host/asmc build/host/llm_host
+python3 scripts/flywheel.py --out training/out/sft-r4.jsonl \
+    --model-bin training/out/qwen3-0.6b-r3.bin \
+    --sample-tokens 3072 --sample-prompts 8 \
+    --run-timeout 180
+( cd training && uv sync )
+uv run --project training python training/train_sft.py \
+    --base training/out/qwen3-0.6b-r3 \
+    --data training/out/sft-r4.jsonl \
+    --out training/out/qwen3-0.6b-r4 \
+    --epochs 1 --max-len 4096 --min-opt-steps 0
+uv run --project training python training/grpo.py \
+    --base training/out/qwen3-0.6b-r4 \
+    --ref training/out/qwen3-0.6b-r4 \
+    --data training/out/sft-r4.jsonl \
+    --out training/out/qwen3-0.6b-r4-grpo \
+    --dump training/out/grpo-samples.jsonl \
+    --game-tokens 3072
+uv run --project training python training/export_q8.py \
+    --hf training/out/qwen3-0.6b-r4-grpo \
+    --out training/out/qwen3-0.6b-r4-q8.gguf \
+    --vocab hf
+python3 tools/pack_model.py \
+    training/out/qwen3-0.6b-r4-q8.gguf training/out/qwen3-0.6b-r4.bin
+python3 scripts/eval_holdout.py \
+    --model-bin training/out/qwen3-0.6b-r4.bin \
+    --out training/out/holdout-r4.json \
+    --tokens 160 --game-tokens 3072 \
+    --corpus training/out/sft-r4.jsonl
+```
+
+If GRPO prints `grpo batch scored 0`, stop there and read `training/out/grpo-samples.jsonl`. `scripts/gpu_train.sh` is the same sequence when the round-3 weights are already present. That script's GRPO step is one update (`--steps` defaults to 1).
+
+Measured from that run. The checkpoint is not promoted. SFT was 8 optimizer steps on 61 records. GRPO was one step, 4 prompts by 4 samples: 11 rewards at 0, one at 1, and 4 at 2 on the same rectangle prompt. Game groups were flat.
+
+| Metric | Round 3 | Round 4 SFT | Round 4 GRPO |
+| --- | --- | --- | --- |
+| `assemble_ok` | 3/5 | 3/5 | 3/5 |
+| `run_ok` | 3/5 | 3/5 | 3/5 |
+| `smoke_ok` | 2/5 | 2/5 | 2/5 |
+| `patch_at_1` | 1/2 | 1/2 | 1/2 |
+| `cap_hits` | 2/7 | 2/7 | 2/7 |
+
+`pong-b` is still three rectangles, one `vsync`, and `halt_guest`. `flappy-a` no longer uses `ticks` as a label. It repeats `frame:` and `wide:` until the cap. `repair-div` produced no line.
+
+A serial write now times out instead of blocking, and each model-eval task boots its own guest. `--task-timeout` defaults to 300 seconds. `--send-timeout` defaults to 30 seconds.
 
