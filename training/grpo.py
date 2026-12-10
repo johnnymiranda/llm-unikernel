@@ -1,17 +1,24 @@
 #!/usr/bin/env python3
-"""One GRPO step on the flywheel prompts, scored by the QEMU oracle.
+"""GRPO on the flywheel prompts, scored by the QEMU oracle.
 
-The reward is a ladder. A completion scores 0 when it hits the token cap.
-Stopping before the cap is 1, assembling is 2, a back-edge to `frame` is 3,
-and `smoke_ok` is 4. `smoke_ok` is still the bar for keeping a checkpoint.
-A batch whose every reward is 0 is written out and the run stops before
-any update.
+A completion that hits the token cap scores 0.5 * (1 - duplicate-label
+fraction). One that stops scores the ladder: 1, then 2 for assembling, 3
+for a back-edge to `frame`, 4 for `smoke_ok`. `smoke_ok` is still the bar
+for keeping a checkpoint. A batch whose every reward is 0 is written out
+and the run stops before any update. A flat step is redrawn up to
+`--resample` times and then counted.
+
+`--rect-steps` draws rectangles at `--rect-tokens`. Later steps draw the
+short loops at `--game-tokens`. Pong, rally, and volley are not prompts.
 
 The policy starts from the SFT checkpoint. A frozen copy of that same
 checkpoint is the KL reference. No second model size is trained.
 
-    uv run python grpo.py --base out/qwen3-0.6b-r4 --data out/sft-r4.jsonl \\
-        --out out/qwen3-0.6b-r4-grpo --game-tokens 3072
+    uv run python grpo.py --base out/qwen3-0.6b-r4 --ref out/qwen3-0.6b-r4 \\
+        --data out/sft-r5.jsonl --out out/qwen3-0.6b-r5 \\
+        --steps 32 --group 8 --prompts 2 --temperature 0.9 \\
+        --lr 5e-6 --kl 0.02 --game-tokens 512 \\
+        --rect-steps 8 --rect-tokens 128 --resample 3
 """
 
 import argparse
@@ -35,6 +42,36 @@ JUMP = re.compile(
     re.I | re.M,
 )
 FRAME = re.compile(r"^[ \t]*frame:", re.M)
+DROPPED = {"pong", "rally", "volley"}
+UPWEIGHT = {"tap", "swing", "bounce", "walker", "hopper"}
+
+
+def program_base(ident):
+    return (ident or "").split(".", 1)[0]
+
+
+def seed_by_id(ident):
+    base = program_base(ident)
+    for spec in catalog.SEEDS:
+        if spec["id"] == base:
+            return spec
+    return None
+
+
+def duplicate_label_fraction(src):
+    """Extra label occurrences over the label count. No labels scores 0."""
+    names = flywheel.LABEL_LINE.findall(src or "")
+    if not names:
+        return 0.0
+    seen = set()
+    extra = 0
+    for name in names:
+        key = name.lower()
+        if key in seen:
+            extra += 1
+        else:
+            seen.add(key)
+    return extra / len(names)
 
 
 def has_back_edge(src):
@@ -54,14 +91,15 @@ def has_back_edge(src):
     return False
 
 
-def shaped_reward(stop, assemble_ok, back_edge, smoke):
-    """Ladder. `smoke` is True, False, or None when the prompt has no judge.
+def shaped_reward(stop, assemble_ok, back_edge, smoke, listing=""):
+    """Ladder once the completion stops. A cap scores the label penalty.
 
-    None does not add the last point and does not take one away: a bounce
-    has a back-edge and no ball for the rally judge to watch.
+    `smoke` is True, False, or None when the prompt has no judge. None does
+    not add the last point and does not take one away: a bounce has a
+    back-edge and no ball for the rally judge to watch.
     """
     if stop not in ("im_end", "eot"):
-        return 0
+        return 0.5 * (1.0 - duplicate_label_fraction(listing))
     if not assemble_ok:
         return 1
     if not back_edge:
@@ -73,6 +111,12 @@ def shaped_reward(stop, assemble_ok, back_edge, smoke):
 
 def batch_is_zero(rewards):
     return bool(rewards) and all(r == 0 for r in rewards)
+
+
+def step_is_flat(rewards, group):
+    if not rewards:
+        return True
+    return all(abs(a) < 1e-8 for a in group_advantages(rewards, group))
 
 
 def group_advantages(rewards, group):
@@ -89,6 +133,23 @@ def group_advantages(rewards, group):
     return out
 
 
+def collect_step(draw, group, resamples):
+    """Redraw a flat step up to `resamples` extra times, then count it.
+
+    Returns samples, rewards, rows, attempts, zero_batch. `zero_batch` is
+    true when every redraw scored 0.
+    """
+    last = ([], [], [], 0)
+    for attempt in range(resamples + 1):
+        samples, rewards, rows = draw()
+        last = (samples, rewards, rows, attempt + 1)
+        if not step_is_flat(rewards, group):
+            return (*last, False)
+        if batch_is_zero(rewards) and attempt == resamples:
+            return (*last, True)
+    return (*last, False)
+
+
 def smoke_spec(spec):
     spec = spec or {}
     if spec.get("ball") and spec.get("paddle") and spec.get("score") and spec.get("up"):
@@ -98,6 +159,72 @@ def smoke_spec(spec):
     if spec.get("color") and spec.get("w") and spec.get("h") and "x" in spec and "y" in spec:
         return spec
     return None
+
+
+def phase_budget(step, rect_steps, rect_tokens, loop_tokens):
+    """Steps 1..rect_steps are rectangles. The rest are short loops."""
+    if rect_steps > 0 and step < rect_steps:
+        return "rect", rect_tokens
+    return "loop", loop_tokens
+
+
+def prompt_weight(row):
+    spec = seed_by_id(row.get("id"))
+    if spec is None:
+        return 1
+    return int(spec.get("weight") or 1)
+
+
+def row_phase(row):
+    if row.get("kind") != "program" or row.get("source") == "sample":
+        return None
+    spec = seed_by_id(row.get("id"))
+    if spec is None or spec.get("loss") is False or spec.get("long"):
+        return None
+    if program_base(row.get("id")) in DROPPED:
+        return None
+    if spec.get("kind") == "rect":
+        return "rect"
+    if program_base(row.get("id")) in UPWEIGHT:
+        return "loop"
+    if spec.get("curriculum") and spec.get("kind") in ("loop", "halt"):
+        return "loop"
+    return None
+
+
+def weighted_sample(pairs, n, rng):
+    """Sample up to n prompts without replacement, proportional to weight."""
+    pool = [(prompt, weight) for prompt, weight in pairs if weight > 0]
+    picked = []
+    while pool and len(picked) < n:
+        total = sum(weight for _, weight in pool)
+        mark = rng.random() * total
+        acc = 0.0
+        for i, (prompt, weight) in enumerate(pool):
+            acc += weight
+            if acc >= mark:
+                picked.append(prompt)
+                pool.pop(i)
+                break
+        else:
+            prompt, _weight = pool[-1]
+            picked.append(prompt)
+            pool.pop()
+    return picked
+
+
+def prompts_for_phase(rows, phase, n, rng):
+    """One row per prompt. Copies do not multiply the weight."""
+    pool = {}
+    for row in rows:
+        if row_phase(row) != phase:
+            continue
+        prompt = row.get("prompt")
+        if not prompt or prompt in pool:
+            continue
+        pool[prompt] = (row, prompt_weight(row))
+    picked = weighted_sample([(prompt, weight) for prompt, (_row, weight) in pool.items()], n, rng)
+    return [pool[prompt][0] for prompt in picked]
 
 
 def choose_prompts(rows, n, rng, parents=None):
@@ -132,7 +259,7 @@ def score_listing(listing, stop, parent, vm):
             "spec": spec,
         }
         smoke, _detail = flywheel.smoke_oracle(vm, prog)
-    reward = shaped_reward(stop, assemble_ok, back, smoke)
+    reward = shaped_reward(stop, assemble_ok, back, smoke, listing or "")
     return {
         "assemble_ok": assemble_ok,
         "back_edge": back,
@@ -141,9 +268,9 @@ def score_listing(listing, stop, parent, vm):
     }
 
 
-def dump_samples(path, rows):
+def dump_samples(path, rows, append=False):
     os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
-    with open(path, "w") as f:
+    with open(path, "a" if append else "w") as f:
         for row in rows:
             f.write(json.dumps(row) + "\n")
 
@@ -194,7 +321,21 @@ def _token_logprobs(model, ids, prompt_len, dev):
     return logp.gather(1, target.unsqueeze(1)).squeeze(1)
 
 
-def _update(policy, ref, samples, advantages, dev, lr, kl_coef):
+def _parent_for(row, parents):
+    parent = flywheel.program_for_prompt(parents, row.get("prompt")) or {}
+    spec = row.get("spec") if isinstance(row.get("spec"), dict) else None
+    kind = row.get("task_kind") or parent.get("kind")
+    if spec is None and not parent:
+        return {}
+    merged = dict(parent)
+    if spec is not None:
+        merged["spec"] = spec
+    if kind:
+        merged["kind"] = kind
+    return merged
+
+
+def _update(policy, ref, samples, advantages, dev, lr, kl_coef, step):
     import torch
     params = [p for p in policy.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
@@ -223,7 +364,7 @@ def _update(policy, ref, samples, advantages, dev, lr, kl_coef):
         return False
     torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
     opt.step()
-    print("grpo optimizer step 1", flush=True)
+    print(f"grpo optimizer step {step + 1}", flush=True)
     return True
 
 
@@ -250,9 +391,6 @@ def run(a):
     rows = _load_rows(a.data)
     rng = random.Random(a.seed)
     parents = _parents()
-    prompts = choose_prompts(rows, a.prompts, rng, parents)
-    if not prompts:
-        raise SystemExit(f"no program prompts in {a.data}")
     tok = AutoTokenizer.from_pretrained(a.base)
     policy = AutoModelForCausalLM.from_pretrained(a.base, dtype=torch.float32)
     ref = AutoModelForCausalLM.from_pretrained(a.ref or a.base, dtype=torch.bfloat16)
@@ -263,53 +401,92 @@ def run(a):
     for p in ref.parameters():
         p.requires_grad_(False)
     policy.config.use_cache = False
-    vm = None
+    vm_holder = [None]
     if not a.no_qemu:
         from guest_vm import GuestVM
-        vm = GuestVM(flywheel.ISO)
+        vm_holder[0] = GuestVM(flywheel.ISO)
+
+    def score(listing, stop, parent):
+        try:
+            return score_listing(listing, stop, parent, vm_holder[0])
+        except (TimeoutError, EOFError, OSError) as exc:
+            print(f"guest failed ({exc}); opening another", flush=True)
+            try:
+                if vm_holder[0] is not None:
+                    vm_holder[0].close()
+            except Exception:
+                pass
+            vm_holder[0] = None
+            if not a.no_qemu:
+                from guest_vm import GuestVM
+                vm_holder[0] = GuestVM(flywheel.ISO)
+            return score_listing(listing, stop, parent, None)
+
+    updates = 0
     try:
         for step in range(a.steps):
-            samples = []
-            rewards = []
-            flat = []
-            for prompt in prompts:
-                parent = flywheel.program_for_prompt(parents, prompt) or {}
-                prompt_ids = _prompt_ids(tok, prompt)
-                for _ in range(a.group):
-                    gen_ids, stop, text = _generate(
-                        policy, tok, prompt_ids, a.game_tokens, a.temperature, dev)
-                    listing = dialect.extract_listing(text) or ""
-                    scored = score_listing(listing, stop, parent, vm)
-                    rewards.append(scored["reward"])
-                    row = {
-                        "prompt": prompt,
-                        "stop": stop,
-                        "listing": listing,
-                        "reward": scored["reward"],
-                        "assemble_ok": scored["assemble_ok"],
-                        "back_edge": scored["back_edge"],
-                        "smoke_ok": scored["smoke_ok"],
-                        "step": step,
-                    }
-                    flat.append(row)
-                    samples.append({
-                        "prompt_ids": prompt_ids,
-                        "gen_ids": gen_ids,
-                    })
-                    print(f"sample reward {scored['reward']} stop {stop} "
-                          f"assemble {scored['assemble_ok']} back {scored['back_edge']} "
-                          f"smoke {scored['smoke_ok']}", flush=True)
-            dump_samples(a.dump, flat)
-            if batch_is_zero(rewards):
+            if a.rect_steps > 0:
+                phase, budget = phase_budget(step, a.rect_steps, a.rect_tokens, a.game_tokens)
+                picked = prompts_for_phase(rows, phase, a.prompts, rng)
+                jobs = [(row["prompt"], _parent_for(row, parents)) for row in picked]
+            else:
+                phase, budget = "any", a.game_tokens
+                prompts = choose_prompts(rows, a.prompts, rng, parents)
+                jobs = [(prompt, flywheel.program_for_prompt(parents, prompt) or {})
+                        for prompt in prompts]
+            if not jobs:
+                raise SystemExit(f"no {phase} prompts in {a.data}")
+            print(f"grpo step {step + 1}/{a.steps} phase {phase} tokens {budget} "
+                  f"prompts {len(jobs)}", flush=True)
+
+            def draw(jobs=jobs, budget=budget, step=step, phase=phase):
+                samples, rewards, flat = [], [], []
+                for prompt, parent in jobs:
+                    prompt_ids = _prompt_ids(tok, prompt)
+                    for _ in range(a.group):
+                        gen_ids, stop, text = _generate(
+                            policy, tok, prompt_ids, budget, a.temperature, dev)
+                        listing = dialect.extract_listing(text) or ""
+                        scored = score(listing, stop, parent)
+                        rewards.append(scored["reward"])
+                        flat.append({
+                            "prompt": prompt,
+                            "stop": stop,
+                            "listing": listing,
+                            "reward": scored["reward"],
+                            "assemble_ok": scored["assemble_ok"],
+                            "back_edge": scored["back_edge"],
+                            "smoke_ok": scored["smoke_ok"],
+                            "step": step,
+                            "phase": phase,
+                            "tokens": budget,
+                        })
+                        samples.append({
+                            "prompt_ids": prompt_ids,
+                            "gen_ids": gen_ids,
+                        })
+                        print(f"sample reward {scored['reward']} stop {stop} "
+                              f"assemble {scored['assemble_ok']} back {scored['back_edge']} "
+                              f"smoke {scored['smoke_ok']}", flush=True)
+                return samples, rewards, flat
+
+            samples, rewards, flat, attempts, zero = collect_step(draw, a.group, a.resample)
+            print(f"grpo step {step + 1} attempts {attempts}", flush=True)
+            dump_samples(a.dump, flat, append=step > 0)
+            if zero:
                 print(f"grpo batch scored 0. samples: {a.dump}", flush=True)
                 return 2
+            if step_is_flat(rewards, a.group):
+                print(f"grpo step {step + 1} flat after {attempts} draws; counting it",
+                      flush=True)
+                continue
             advantages = group_advantages(rewards, a.group)
-            _update(policy, ref, samples, advantages, dev, a.lr, a.kl)
-            if step + 1 < a.steps:
-                prompts = choose_prompts(rows, a.prompts, rng, parents) or prompts
+            if _update(policy, ref, samples, advantages, dev, a.lr, a.kl, step):
+                updates += 1
     finally:
-        if vm:
-            vm.close()
+        if vm_holder[0] is not None:
+            vm_holder[0].close()
+    print(f"grpo updates {updates} of {a.steps}", flush=True)
     os.makedirs(a.out, exist_ok=True)
     policy = policy.to(dtype=torch.bfloat16)
     policy.save_pretrained(a.out, safe_serialization=True)
@@ -328,7 +505,13 @@ def main():
     p.add_argument("--prompts", type=int, default=4)
     p.add_argument("--group", type=int, default=4)
     p.add_argument("--steps", type=int, default=1)
-    p.add_argument("--game-tokens", type=int, default=3072)
+    p.add_argument("--game-tokens", type=int, default=3072,
+                   help="token cap for loop steps, and for every step when --rect-steps is 0")
+    p.add_argument("--rect-steps", type=int, default=0,
+                   help="first N steps sample rectangles at --rect-tokens; 0 keeps one prompt mix")
+    p.add_argument("--rect-tokens", type=int, default=128)
+    p.add_argument("--resample", type=int, default=3,
+                   help="extra draws of a flat step before it is counted")
     p.add_argument("--temperature", type=float, default=0.7)
     p.add_argument("--lr", type=float, default=1e-6)
     p.add_argument("--kl", type=float, default=0.02)

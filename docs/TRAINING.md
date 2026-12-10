@@ -237,3 +237,52 @@ Measured from that run. The checkpoint is not promoted. SFT was 8 optimizer step
 
 A serial write now times out instead of blocking, and each model-eval task boots its own guest. `--task-timeout` defaults to 300 seconds. `--send-timeout` defaults to 30 seconds.
 
+## Round 5
+
+Continue from `training/out/qwen3-0.6b-r4`, the round-4 SFT checkpoint. That directory is both the policy and the KL reference. Do not train 1.7B, and do not run another SFT epoch.
+
+`guest/pong.s`, `training/seeds/rally.s`, and `training/seeds/volley.s` stay on disk for the self-test and are left out of the loss. `tap`, `swing`, `bounce`, `walker`, and `hopper` are written four times. The flywheel does not sample the previous checkpoint.
+
+GRPO runs 32 steps, group 8, 2 prompts, temperature 0.9, learning rate 5e-6, KL 0.02. Steps 1-8 sample rectangles at 128 tokens. Steps 9-32 sample the short loops at 512 tokens. A capped sample scores `0.5 * (1 - duplicate-label fraction)`. A completion that stops still scores the ladder: stop, assemble, back-edge to `frame`, `smoke_ok`. A flat step is redrawn up to 3 times and then counted. A batch of all zeros is written to `training/out/grpo-samples-r5.jsonl` and the run stops without saving. Holdout generation stays at 3072 tokens. Promote when a holdout game passes `smoke_ok` and `assemble_ok` and `run_ok` both beat 3/5.
+
+From a checkout that already has `training/out/qwen3-0.6b-r4/`:
+
+```sh
+make iso
+make build/host/asmc build/host/llm_host
+python3 scripts/flywheel.py --out training/out/sft-r5.jsonl \
+    --max-mutations 6 --seed 1 --run-timeout 180
+( cd training && uv sync )
+uv run --project training python training/grpo.py \
+    --base training/out/qwen3-0.6b-r4 \
+    --ref training/out/qwen3-0.6b-r4 \
+    --data training/out/sft-r5.jsonl \
+    --out training/out/qwen3-0.6b-r5 \
+    --dump training/out/grpo-samples-r5.jsonl \
+    --steps 32 \
+    --group 8 \
+    --prompts 2 \
+    --temperature 0.9 \
+    --lr 5e-6 \
+    --kl 0.02 \
+    --game-tokens 512 \
+    --rect-steps 8 \
+    --rect-tokens 128 \
+    --resample 3 \
+    --seed 1
+uv run --project training python training/export_q8.py \
+    --hf training/out/qwen3-0.6b-r5 \
+    --out training/out/qwen3-0.6b-r5-q8.gguf \
+    --vocab hf
+python3 tools/pack_model.py \
+    training/out/qwen3-0.6b-r5-q8.gguf training/out/qwen3-0.6b-r5.bin
+python3 scripts/eval_holdout.py \
+    --model-bin training/out/qwen3-0.6b-r5.bin \
+    --out training/out/holdout-r5.json \
+    --tokens 160 --game-tokens 3072 \
+    --task-timeout 300 --send-timeout 30 \
+    --corpus training/out/sft-r5.jsonl
+```
+
+`scripts/gpu_train.sh` runs this sequence when `training/out/qwen3-0.6b-r4/` is already present. `TAG=r4` still runs round 4.
+

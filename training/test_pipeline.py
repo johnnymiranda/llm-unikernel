@@ -280,10 +280,17 @@ def test_key_mutations_not_starved():
     pong = flywheel.load_seed(next(s for s in catalog.SEEDS if s["id"] == "pong"))
     if flywheel.mutate(pong, __import__("random").Random(0), 6):
         fail("long pong was copied at full length")
-    for name in ("rally", "volley"):
-        prog = flywheel.load_seed(next(s for s in catalog.SEEDS if s["id"] == name))
-        if prog.get("copies") != 1 or flywheel.mutate(prog, __import__("random").Random(0), 6):
-            fail(f"{name} is not a single copy")
+    for name in ("pong", "rally", "volley"):
+        spec = next(s for s in catalog.SEEDS if s["id"] == name)
+        prog = flywheel.load_seed(spec)
+        if flywheel.trainable_seed(spec) or spec.get("loss") is not False:
+            fail(f"{name} is still in the loss")
+        if flywheel.mutate(prog, __import__("random").Random(0), 6):
+            fail(f"{name} was copied at full length")
+    for name in ("tap", "swing", "bounce", "walker", "hopper"):
+        spec = next(s for s in catalog.SEEDS if s["id"] == name)
+        if spec.get("copies") != 4 or spec.get("weight") != 4 or not flywheel.trainable_seed(spec):
+            fail(f"{name} is not upweighted: copies={spec.get('copies')} weight={spec.get('weight')}")
     nlines = len(tap["source"].splitlines())
     if not 60 <= nlines <= 95:
         fail(f"tap is {nlines} lines")
@@ -332,8 +339,12 @@ def test_label_hygiene_and_reward():
         fail(f"hygiene target collided with the holdout: {rows}")
     if not any(row["repair"] == "mov r13, 7" for row in rows):
         fail("divisor repair is not mov r13, 7")
-    if grpo.shaped_reward("cap", True, True, True) != 0:
-        fail("a capped completion scored")
+    if grpo.shaped_reward("cap", True, True, True) != 0.5:
+        fail("a capped completion with no labels did not score 0.5")
+    if grpo.shaped_reward("cap", True, True, True, "frame:\nframe:\n") != 0.25:
+        fail("a capped completion with a repeated label did not score 0.25")
+    if grpo.duplicate_label_fraction("start:\nframe:\nwide:\n") != 0:
+        fail("unique labels counted as duplicates")
     if [grpo.shaped_reward("im_end", a, b, c) for a, b, c in (
             (False, False, False), (True, False, False), (True, True, False), (True, True, True)
     )] != [1, 2, 3, 4]:
@@ -354,6 +365,62 @@ def test_label_hygiene_and_reward():
     if picked != [tap["prompts"][0]]:
         fail(f"GRPO skipped the game prompt: {picked}")
     print("label hygiene and shaped reward ok")
+
+
+def test_round5_curriculum():
+    if grpo.phase_budget(0, 8, 128, 512) != ("rect", 128):
+        fail("step 1 is not a rectangle at 128 tokens")
+    if grpo.phase_budget(7, 8, 128, 512) != ("rect", 128):
+        fail("step 8 is not a rectangle at 128 tokens")
+    if grpo.phase_budget(8, 8, 128, 512) != ("loop", 512):
+        fail("step 9 is not a short loop at 512 tokens")
+    if grpo.phase_budget(31, 8, 128, 512) != ("loop", 512):
+        fail("step 32 is not a short loop at 512 tokens")
+    rows = []
+    for spec in catalog.SEEDS:
+        rows.append({
+            "kind": "program",
+            "prompt": spec["prompts"][0],
+            "source": "seed",
+            "id": spec["id"],
+            "task_kind": spec["kind"],
+            "spec": spec.get("spec") or {},
+        })
+    rect_ids = {row["id"] for row in grpo.prompts_for_phase(rows, "rect", 8, __import__("random").Random(0))}
+    if "rect" not in rect_ids or rect_ids & {"tap", "pong", "rally", "volley", "hopper", "walker"}:
+        fail(f"rectangle phase picked a game: {rect_ids}")
+    loop_ids = {row["id"] for row in grpo.prompts_for_phase(rows, "loop", 8, __import__("random").Random(0))}
+    if not {"tap", "swing", "bounce", "walker", "hopper"} <= loop_ids:
+        fail(f"loop phase dropped a short game: {loop_ids}")
+    if loop_ids & {"pong", "rally", "volley", "rect", "column", "spark"}:
+        fail(f"loop phase picked a dropped or still program: {loop_ids}")
+    heavy = 0
+    for i in range(200):
+        picked = grpo.weighted_sample([("tap", 4), ("lifter", 1)], 1, __import__("random").Random(i))
+        if picked == ["tap"]:
+            heavy += 1
+    if heavy < 140:
+        fail(f"weight 4 was not preferred: {heavy}/200")
+    state = {"n": 0}
+
+    def flat_then_split():
+        state["n"] += 1
+        if state["n"] < 3:
+            return ["s"], [0.5, 0.5], [{"n": state["n"]}]
+        return ["s"], [0.5, 0.0], [{"n": state["n"]}]
+
+    _samples, rewards, _rows, attempts, zero = grpo.collect_step(flat_then_split, 2, 3)
+    if attempts != 3 or zero or rewards != [0.5, 0.0]:
+        fail(f"flat step was not redrawn: attempts={attempts} zero={zero} rewards={rewards}")
+    _samples, _rewards, _rows, attempts, zero = grpo.collect_step(
+        lambda: ([], [0, 0], []), 2, 3)
+    if attempts != 4 or not zero:
+        fail(f"an all-zero step stopped early: attempts={attempts} zero={zero}")
+    _samples, _rewards, _rows, attempts, zero = grpo.collect_step(
+        lambda: ([], [0.5, 0.5], []), 2, 3)
+    if attempts != 4 or zero:
+        fail(f"a flat nonzero step was treated as a zero batch: attempts={attempts} zero={zero}")
+    print("round 5 curriculum ok")
 
 
 def test_guest_timeouts():
@@ -415,9 +482,16 @@ def test_flywheel_no_qemu_leak():
                            capture_output=True, text=True)
         if r.returncode != 0:
             fail(f"flywheel --no-qemu failed\n{r.stdout}\n{r.stderr}")
-        n = sum(1 for _ in open(out))
-        if n < len(catalog.SEEDS):
-            fail(f"flywheel wrote {n} rows")
+        rows = [json.loads(line) for line in open(out) if line.strip()]
+        if len(rows) < len(catalog.SEEDS):
+            fail(f"flywheel wrote {len(rows)} rows")
+        ids = [row.get("id") for row in rows]
+        if any(i in ("pong", "rally", "volley") or (isinstance(i, str) and (
+                i.startswith("pong.") or i.startswith("rally.") or i.startswith("volley.")))
+               for i in ids):
+            fail(f"long games stayed in the loss: {sorted(set(ids))}")
+        if ids.count("tap") != 4:
+            fail(f"tap copies: {ids.count('tap')}")
         # The report's leak block is on stdout.
         if "clean=True" not in r.stdout:
             fail(f"flywheel leak check did not pass:\n{r.stdout}")
@@ -428,6 +502,7 @@ def main():
     test_added_tokens_round_trip()
     test_key_mutations_not_starved()
     test_label_hygiene_and_reward()
+    test_round5_curriculum()
     test_guest_timeouts()
     test_leak_clean()
     test_leak_detects()
